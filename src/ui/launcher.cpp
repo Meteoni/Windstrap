@@ -42,6 +42,7 @@ struct ModulePage {
     std::wstring controller_detail, unreachable;
     bool enabled = true, own_process = false, injected = false;
     std::wstring notice;
+    ULONGLONG saved_at = 0; // When the notice said that settings were saved.
     std::map<std::string, FieldVisibility> visibility;
 
     std::string id() const { return definition.at("id").get<std::string>(); }
@@ -414,6 +415,11 @@ struct SettingsWindow {
 
     void poll() {
         for (auto& page : pages) {
+            // Go back to the live status after a moment.
+            if (page.saved_at && GetTickCount64() - page.saved_at > 4000) {
+                page.saved_at = 0;
+                if (page.notice.starts_with(L"Settings saved.")) page.notice.clear();
+            }
             try {
                 auto controller = load_json(page.directory / L"controller.json");
                 auto state = controller.value("state", "");
@@ -460,7 +466,10 @@ struct SettingsWindow {
         if (!co_await confirm(view.XamlRoot(), label("Quit " + name + "?"), discard ? L"You have unsaved settings changes." : L"",
             L"Quit", L"Cancel", discard ? ContentDialogButton::Close : ContentDialogButton::Primary)) co_return;
         window_layout.on_message(handle, WM_CLOSE, 0);
-        if (!ask_host(host, HostAction::quit)) co_return;
+        if (!ask_host(host, HostAction::quit)) {
+            MessageBoxW(handle, L"The app did not respond.", label(name).c_str(), MB_ICONERROR);
+            co_return;
+        }
         closing = true;
         window.Close();
     }
@@ -1383,7 +1392,7 @@ void SettingsWindow::render_advanced(const Entry& entry, StackPanel panel) {
     };
     auto restart = [&](ModulePage& page) {
         auto control = button(L"Restart", [this, &page, tell] {
-            if (!ask_host(host, HostAction::restart, page.id())) tell(L"Turn the module on before restarting it.");
+            if (!ask_host(host, HostAction::restart, page.id())) tell(page.enabled ? L"Could not restart the module." : L"Turn the module on before restarting it.");
             else poll();
         });
         set_accessible_name(control, L"Restart " + page.name());
@@ -1603,6 +1612,7 @@ void SettingsWindow::apply(ModulePage& page) {
         page.notice = result == 5 ? L"Settings saved." : result == 2 ? L"Settings saved. The module is off."
             : result == 4 ? L"Settings saved, but the module could not use them. " + wide(load_json(page.directory / L"controller.json").value("detail", ""))
             : L"Settings saved, but the app did not respond.";
+        page.saved_at = result == 5 || result == 2 ? GetTickCount64() : 0;
     } catch (const std::exception& error) { page.notice = L"Could not save settings. " + wide(error.what()); }
     refresh_status();
 }

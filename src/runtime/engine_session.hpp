@@ -115,18 +115,18 @@ public:
             const auto source = folder == L"64" ? modules : modules / folder;
             auto copy = [&](const std::wstring& from, const std::wstring& to) {
                 auto destination = data / L"Mods" / folder / to;
+                if (fs::exists(destination) && read_file(destination) == read_file(source / from)) return;
                 fs::create_directories(destination.parent_path());
                 auto temporary = destination;
                 temporary += L".tmp";
                 fs::copy_file(source / from, temporary, fs::copy_options::overwrite_existing);
                 fs::rename(temporary, destination);
             };
-            if (!fs::exists(data / L"Mods" / folder / target.library)) copy(wide(id) + L".dll", target.library);
+            copy(wide(id) + L".dll", target.library);
             // Mods find the DLLs they bring beside them, as in Windhawk.
             for (const auto& dependency : strings(definition.at("dependencies"))) {
                 target.files.insert(dependency);
-                const auto installed = data / L"Mods" / folder / dependency;
-                if (fs::exists(source / dependency) && (!fs::exists(installed) || read_file(installed) != read_file(source / dependency))) copy(dependency, dependency);
+                if (fs::exists(source / dependency)) copy(dependency, dependency);
             }
         }
         return target;

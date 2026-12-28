@@ -101,7 +101,12 @@ struct TrayHost {
             }
             throw std::runtime_error("The app is starting or being rebuilt");
         }
-        fs::create_directories(state);
+        try {
+            fs::create_directories(state);
+            save_json(state / L"host.json", load_host_state());
+        } catch (const std::exception&) {
+            throw std::runtime_error(utf8(name) + " can't save changes in its folder. Move it to another one.");
+        }
         job.reset(CreateJobObjectW(nullptr, nullptr));
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -541,9 +546,10 @@ struct TrayHost {
                 auto preferences = read_worker_preferences(module->state);
                 preferences["logging"] = mode;
                 save_json(module->state / L"preferences.json", preferences);
-                apply_engine({}, &*module);
-                return 1;
             } catch (const std::exception&) { return 0; }
+            try { apply_engine({}, &*module); }
+            catch (const std::exception&) {} // Saved, and the module's status says what is wrong.
+            return 1;
         }
         if (action == HostAction::processes) {
             // Which other processes a module may enter. Only the options named in the request change.
@@ -553,9 +559,10 @@ struct TrayHost {
                 auto preferences = read_worker_preferences(module->state);
                 for (auto key : {"include", "exclude", "customOnly", "criticalPatterns"}) if (lists.contains(key)) preferences[key] = lists[key];
                 save_json(module->state / L"preferences.json", preferences);
-                apply_engine({}, &*module);
-                return 1;
             } catch (const std::exception&) { return 0; }
+            try { apply_engine({}, &*module); }
+            catch (const std::exception&) {}
+            return 1;
         }
         if (action != HostAction::apply) return 0;
         module->applied = GetTickCount64();

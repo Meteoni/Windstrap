@@ -318,6 +318,7 @@ def verify_engine(app, target, output, bundle):
         last("changed", 77, label)
     app.apply("injected-probe", Label="line\nbreak")
     assert app.state("injected-probe") == "stopped" and "line breaks" in app.read("injected-probe", "controller.json")["detail"]
+    assert app.ask(PROCESSES, 'injected-probe {"exclude": []}') == 1, "Other options must still be saved"
     app.ask(DISABLE, "injected-probe")
     unloaded()
     app.apply("injected-probe", Label="quoted text")
@@ -509,6 +510,8 @@ def main():
         # Off at launch, and the only module that names this program.
         pipeline.write_json(bundle / "data" / "header-lifecycle" / "preferences.json",
                             {"enabled": False, "logging": "mod", "include": ["windstrap-other.exe"]})
+        installed = next((bundle / "data/engine/Mods/64").glob("legacy-tool_*.dll"))
+        installed.write_bytes(b"damaged")
         app = App(bundle, "Runtime Test")
         until("second start", lambda: output.read_text(encoding="utf-8").splitlines()[-1].startswith("loaded"))
         until("module icon", lambda: "icon 1: 1" in app.log("tray-menu") and not app.has_icon())
@@ -522,7 +525,7 @@ def main():
         until("status", lambda: app.reported() == running)
         app.ask(ENABLE, "header-lifecycle")
         until("status after turning on another module", lambda: app.reported() == running | {"header-lifecycle"})
-        passed("the status of every module after turning on one that was off at launch")
+        passed("the status of every module after turning on one that was off at launch, and a repaired DLL")
         app.process.kill()
         until("unloaded after a crash", lambda: not loaded(target.pid, bundle))
         assert output.read_text(encoding="utf-8").splitlines()[-1].startswith("unloaded") and target.poll() is None

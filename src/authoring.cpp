@@ -122,13 +122,13 @@ static std::string source_as_utf8(std::string_view source) {
 static Json parse_utf8_source(const fs::path& support, std::string_view source, const std::string& language = "en") {
     const auto core_path = support / L"windhawk-core.dll";
     HMODULE core = LoadLibraryExW(core_path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!core) win_error("Load the upstream authoring parser");
+    if (!core) win_error("Cannot load windhawk-core.dll");
     auto release_core = [](std::remove_pointer_t<HMODULE>* module) { FreeLibrary(module); };
     std::unique_ptr<std::remove_pointer_t<HMODULE>, decltype(release_core)> library(core, release_core);
     auto invoke = reinterpret_cast<char*(*)(const char*)>(GetProcAddress(core, "WhCoreInvokeStateless"));
     auto release = reinterpret_cast<void(*)(char*)>(GetProcAddress(core, "WhCoreFree"));
     auto info = reinterpret_cast<char*(*)()>(GetProcAddress(core, "WhCoreGetInfoJson"));
-    if (!invoke || !release || !info) throw std::runtime_error("Incompatible Windhawk core parser ABI");
+    if (!invoke || !release || !info) throw std::runtime_error("Cannot load windhawk-core.dll");
     std::unique_ptr<char, decltype(release)> version(info(), release);
     if (!version || std::string_view(version.get()).find(upstream_tag) == std::string_view::npos) {
         throw std::runtime_error(std::string("Windstrap needs the parser from Windhawk ") + upstream_tag);
@@ -357,7 +357,7 @@ static std::vector<std::wstring> compiler_args(const Architecture& arch, const J
         if (option.starts_with(L"-o") || option.starts_with(L"--output") || option.starts_with(L"@") ||
             option.starts_with(L"-Xlinker") || option.starts_with(L"--for-linker") ||
             (option.starts_with(L"-Wl,") && option.find(L",-o") != std::wstring::npos)) {
-            throw std::runtime_error("Compiler option conflicts with a controlled build output: " + utf8(option));
+            throw std::runtime_error("Unsupported compiler option: " + utf8(option));
         }
     }
     std::vector<std::wstring> args{L"--driver-mode=g++", arch.target, L"-std=c++23", L"-fuse-ld=lld", L"-stdlib=libc++",
@@ -427,7 +427,7 @@ static void brand_icon(const fs::path& application, const fs::path& icon, std::s
     if (EndUpdateResourceW(update, FALSE)) return;
     const auto error = GetLastError();
     // Another program, such as an antivirus, can still be reading the copied file.
-    if (!retries || (error != ERROR_OPEN_FAILED && error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED)) win_error("Commit launcher icon", error);
+    if (!retries || (error != ERROR_OPEN_FAILED && error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED)) win_error("Cannot write the app's icon", error);
     Sleep(50);
     brand_icon(application, icon, manifest, retries - 1);
 }
@@ -479,7 +479,7 @@ static void move_folder(const fs::path& from, const fs::path& to) {
     for (int attempt = 0;; ++attempt) {
         if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH)) return;
         DWORD error = GetLastError();
-        if (attempt == 60 || (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION)) win_error("Publish output directory", error);
+        if (attempt == 60 || (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION)) win_error("Cannot replace the app's folder", error);
         Sleep(100);
     }
 }
@@ -639,7 +639,9 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
         }
         auto privilege = admin ? "requireAdministrator" : "asInvoker";
         auto host_manifest = std::string(R"(<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0"><trustInfo xmlns="urn:schemas-microsoft-com:asm.v3"><security><requestedPrivileges><requestedExecutionLevel level=")")
-            + privilege + R"(" uiAccess="false"/></requestedPrivileges></security></trustInfo></assembly>)";
+            + privilege + R"(" uiAccess="false"/></requestedPrivileges></security></trustInfo>)"
+            R"(<compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1"><application><supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/></application></compatibility>)"
+            R"(<application xmlns="urn:schemas-microsoft-com:asm.v3"><windowsSettings><dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness></windowsSettings></application></assembly>)";
         brand_icon(stage / filename, app_icon, host_manifest);
         if (!icon.empty()) brand_icon(payload / filename, app_icon);
         fs::create_directories(payload / L"runtime");
@@ -717,8 +719,7 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
                     if (exit_code) throw std::runtime_error("Clang compilation failed for " + utf8(arch.exported));
                     const auto dll_bytes = read_file(dll);
                     const auto built = inspect_pe(dll_bytes, arch.machine);
-
-                    if (built.delay_loads) throw std::runtime_error("Delay-loaded DLL dependencies require explicit compatibility support");
+                    if (built.delay_loads) throw std::runtime_error("Delay-loaded DLLs aren't supported");
                     if (first) {
                         image = built;
                         hash = sha256(dll_bytes);

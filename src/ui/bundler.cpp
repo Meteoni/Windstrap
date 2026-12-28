@@ -449,7 +449,7 @@ struct BundlerWindow {
         for (const auto& file : fs::directory_iterator(data, error)) {
             if (file.path().filename().wstring().starts_with(L"project") && file.path().extension() == L".json") next = file.path();
         }
-        switch_project(next);
+        open_or_explain(next); // Starts over if this was the only profile.
     }
 
     std::wstring folder_name() const {
@@ -595,7 +595,7 @@ struct BundlerWindow {
         if (parsed_sources.size() > before) page = project["modules"].back().at("source").get<std::string>();
         render();
         save_project();
-        if (!invalid.empty()) notice(L"Choose original .wh.cpp files. Skipped " + invalid.front());
+        if (!invalid.empty()) notice(invalid.front() + L" isn't a .wh.cpp file.");
         else if (!repeated.empty()) notice(repeated.front() + L" is already in this app.", InfoBarSeverity::Informational);
     }
 
@@ -1257,8 +1257,8 @@ struct BundlerWindow {
         else if (parsed.contains("error")) problem(wide(parsed.at("error").get<std::string>()), button(L"Try again", [this, index] { read_source(index); render(); }));
         else if (build_failed(index)) problem(build_error, button(L"View build log", [this] { open(build_log); }));
         for (const auto& include : metadata.value("include", std::vector<std::string>{})) {
-            if (include == "windhawk-mod-uiaccess.exe" || include == "windhawk-mod-elevated.exe") {
-                body.Children().Append(secondary(L"This mod declares a higher-privilege Windhawk host. Administrator mode applies to the entire bundle."));
+            if (!project.value("administrator", false) && (include == "windhawk-mod-uiaccess.exe" || include == "windhawk-mod-elevated.exe")) {
+                body.Children().Append(secondary(L"Windhawk runs this mod with higher privileges. If it doesn't work, turn on Require administrator privileges."));
                 break;
             }
         }

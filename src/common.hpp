@@ -47,6 +47,7 @@ inline std::string read_file(const fs::path& path) {
 
 inline void write_file(const fs::path& path, std::string_view contents) {
     std::ofstream output(path, std::ios::binary | std::ios::trunc);
+    if (!output) throw std::runtime_error("Cannot write " + utf8(path.wstring()));
     output.exceptions(std::ios::badbit | std::ios::failbit);
     output.write(contents.data(), static_cast<std::streamsize>(contents.size()));
     output.close();
@@ -59,7 +60,7 @@ inline void save_json(const fs::path& path, const Json& value) {
     for (int attempt = 0;; ++attempt) {
         if (MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return;
         DWORD error = GetLastError();
-        if (attempt == 4 || (error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED)) win_error("Commit JSON file", error);
+        if (attempt == 4 || (error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED)) win_error(("Cannot write " + utf8(path.wstring())).c_str(), error);
         Sleep(10);
     }
 }
