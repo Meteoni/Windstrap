@@ -10,10 +10,10 @@ After [building Windstrap](#build-windstrap-from-source), open **Windstrap.exe**
 
 1. Drop your `.wh.cpp` files in the window or choose **Add mods…**.
 2. On the **App** page, set the name and icon.
-3. Under **Output**, choose a folder. Compiling mods takes [Windhawk](https://windhawk.net/)'s own compiler, which is part of the optional development tools in its installer. Windstrap finds it if Windhawk is running or installed. Otherwise, choose the folder Windhawk is in.
+3. Under **Output**, choose a folder. Compiling mods takes [Windhawk](https://windhawk.net/)'s own compiler, which is part of the optional development tools in its installer. Windstrap finds it if Windhawk is running or installed. Otherwise, choose the folder Windhawk is in. **Reset** goes back to finding it automatically.
 4. Choose **Bundle**.
 
-Select a module in the sidebar to rename it, change its icon, or preview its settings. Icons can be built-in Fluent icons or an imported `.svg` or `.png`. The app icon can be an `.ico` or `.svg`. **Home page background** puts an image, or the wallpaper of whoever uses the app, behind the top of the Home page.
+Select a module in the sidebar to rename it, change its icon, or preview its settings. Icons can be built-in Fluent icons or an imported `.svg` or `.png`. The app icon can be an `.ico` or `.svg`. **Home page background** puts an image, or the wallpaper of whoever uses the app, behind the top of the Home page. An app with a single entry has no Home page.
 
 **Require administrator privileges** elevates the app and everything it runs. Leave it off unless a mod needs it, as mods for system processes such as `dwm.exe` do.
 
@@ -83,7 +83,7 @@ A profile is a JSON project file, and the command-line bundler builds the same f
 - `groups` combines modules, and `tray.settingsIn` adds Settings to a module's tray menu, at the bottom unless `tray.settingsAt` is `top`. See [combined-demo.json](examples/combined-demo.json).
 - `presentation.sections` and `presentation.fields` arrange and label settings by their original key, and `defaults` changes their defaults. See [desktop-tools.json](examples/desktop-tools.json).
 
-Windstrap keeps its profiles, compiler choice, and build logs in `data` beside `Windstrap.exe`. Bundles go to `Documents\Windstrap Bundles` by default. Bundling again keeps `data` and any files you added, and stops if a file it needs to write would replace one of yours. A failed build leaves the previous app usable.
+Windstrap keeps its profiles, compiler choice, and build logs in `data` beside `Windstrap.exe`. Bundles go to `Documents\Windstrap Bundles` by default. Bundling again keeps `data` and any files you added, and stops if a file it needs to write would replace one of yours. A failed or canceled build leaves the previous app usable. If Windstrap is closed abruptly while it replaces the app, it puts the previous one back the next time you open the profile or bundle it.
 
 Set `WINDHAWK_KIT_STARTUP_LOG=1` to write a startup trace to `data/winui-startup.log`.
 

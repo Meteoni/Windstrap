@@ -11,11 +11,13 @@
         <TextBlock x:Name="PageTitle" FontSize="26" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
         <TextBlock x:Name="PageDetail" FontSize="13" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
       </StackPanel>
-      <StackPanel x:Name="Commands" Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Top" Margin="0,3,0,0"/>
+      <ContentControl x:Name="CommandsHost" Grid.Column="1" IsTabStop="False" VerticalAlignment="Top" Margin="0,3,0,0">
+        <StackPanel x:Name="Commands" Orientation="Horizontal" Spacing="6"/>
+      </ContentControl>
     </Grid>
     <Grid x:Name="Body" Grid.Row="1">
     <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-    <Border x:Name="SidePane" Grid.Column="1"/>
+    <ContentControl x:Name="SideHost" Grid.Column="1" IsTabStop="False" VerticalContentAlignment="Stretch"><Border x:Name="SidePane"/></ContentControl>
     <ScrollViewer x:Name="PageScroll" VerticalScrollBarVisibility="Auto">
       <Grid MaxWidth="1000" Margin="0,0,4,1">
         <StackPanel x:Name="Page" Spacing="6"/>
@@ -56,10 +58,15 @@
             <Button x:Name="ResetIcon" Grid.Column="4" Content="Reset" AutomationProperties.Name="Reset app icon"/>
           </Grid>
           <Grid x:Name="BackdropCard" Style="{StaticResource Card}">
-            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
             <TextBlock Style="{StaticResource Label}" Text="Home page background"/>
-            <TextBlock x:Name="BackdropLabel" Grid.Column="1" MaxWidth="180" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
-            <DropDownButton x:Name="Backdrop" Grid.Column="2" Content="Choose…" AutomationProperties.Name="Choose Home page background">
+            <Border Grid.Column="1" CornerRadius="3" VerticalAlignment="Center">
+              <Image x:Name="BackdropPreview" Width="40" Height="24" Stretch="UniformToFill" Visibility="Collapsed" AutomationProperties.Name="Home page background preview"/>
+            </Border>
+            <TextBlock x:Name="BackdropLabel" Grid.Column="2" MaxWidth="180" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+            <DropDownButton x:Name="Backdrop" Grid.Column="3" Content="Choose…" AutomationProperties.Name="Choose Home page background">
               <DropDownButton.Flyout>
                 <MenuFlyout Placement="BottomEdgeAlignedRight">
                   <MenuFlyoutItem x:Name="BackdropNone" Text="None"/>
@@ -71,7 +78,10 @@
           </Grid>
           <Grid Style="{StaticResource Card}">
             <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-            <TextBlock Style="{StaticResource Label}" Text="Require administrator privileges"/>
+            <StackPanel Spacing="2" VerticalAlignment="Center">
+              <TextBlock Style="{StaticResource Label}" Text="Require administrator privileges"/>
+              <TextBlock x:Name="AdministratorNote" FontSize="13" TextWrapping="Wrap" Visibility="Collapsed" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+            </StackPanel>
             <ToggleSwitch x:Name="Administrator" Grid.Column="1" MinWidth="0" OnContent="" OffContent="" Margin="0,-4,-12,-4" AutomationProperties.Name="Require administrator privileges"/>
           </Grid>
           <Grid Style="{StaticResource Card}">
@@ -87,20 +97,25 @@
           <Grid Style="{StaticResource Card}">
             <Grid.ColumnDefinitions><ColumnDefinition Width="2*"/><ColumnDefinition Width="3*"/></Grid.ColumnDefinitions>
             <TextBlock Style="{StaticResource Label}" Text="Folder"/>
-            <Grid Grid.Column="1" ColumnSpacing="6">
-              <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-              <TextBox x:Name="Output" AutomationProperties.Name="Output folder"/>
-              <Button x:Name="Browse" Grid.Column="1" Content="Browse…" AutomationProperties.Name="Browse for output folder"/>
-            </Grid>
+            <StackPanel Grid.Column="1" Spacing="4">
+              <Grid ColumnSpacing="6">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                <TextBox x:Name="Output" AutomationProperties.Name="Output folder"/>
+                <Button x:Name="Browse" Grid.Column="1" Content="Browse…" AutomationProperties.Name="Browse for output folder"/>
+                <Button x:Name="ResetOutput" Grid.Column="2" Content="Reset" AutomationProperties.Name="Reset output folder"/>
+              </Grid>
+              <TextBlock x:Name="OutputFeedback" FontSize="13" Visibility="Collapsed" TextWrapping="Wrap" Foreground="{ThemeResource SystemFillColorCriticalBrush}"/>
+            </StackPanel>
           </Grid>
           <Grid Style="{StaticResource Card}">
             <Grid.ColumnDefinitions><ColumnDefinition Width="2*"/><ColumnDefinition Width="3*"/></Grid.ColumnDefinitions>
             <TextBlock Style="{StaticResource Label}" Text="Compiler"/>
             <StackPanel Grid.Column="1" Spacing="4">
               <Grid ColumnSpacing="6">
-                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                 <TextBox x:Name="CompilerPath" PlaceholderText="Windhawk folder" AutomationProperties.Name="Compiler path"/>
                 <Button x:Name="SelectCompiler" Grid.Column="1" Content="Browse…" AutomationProperties.Name="Browse for compiler"/>
+                <Button x:Name="ResetCompiler" Grid.Column="2" Content="Reset" AutomationProperties.Name="Reset compiler"/>
               </Grid>
               <TextBlock x:Name="CompilerFeedback" FontSize="13" Visibility="Collapsed" TextWrapping="Wrap" MaxLines="3" TextTrimming="CharacterEllipsis"/>
               <HyperlinkButton x:Name="GetWindhawk" Content="Get Windhawk" NavigateUri="https://windhawk.net/" Padding="0,2" Visibility="Collapsed"/>
@@ -129,10 +144,13 @@
       </StackPanel>
     </Grid>
     <Grid x:Name="Footer" Grid.Row="2" ColumnSpacing="8" MaxWidth="1000">
+      <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
       <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-      <TextBlock x:Name="Status" Margin="1,0,0,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
-      <Button x:Name="StatusAction" Grid.Column="1" Visibility="Collapsed"/>
-      <Button x:Name="Build" Grid.Column="2" Content="Bundle" MinWidth="88" Style="{StaticResource AccentButtonStyle}"/>
+      <InfoBar x:Name="Notice" Grid.ColumnSpan="3" Margin="0,0,0,8" Visibility="Collapsed"/>
+      <ProgressBar x:Name="Progress" Grid.ColumnSpan="3" Margin="0,0,0,8" IsIndeterminate="True" Visibility="Collapsed" AutomationProperties.Name="Bundling"/>
+      <TextBlock x:Name="Status" Grid.Row="1" Margin="1,0,0,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+      <Button x:Name="Cancel" Grid.Row="1" Grid.Column="1" Content="Cancel" Visibility="Collapsed"/>
+      <Button x:Name="Build" Grid.Row="1" Grid.Column="2" Content="Bundle" MinWidth="88" Style="{StaticResource AccentButtonStyle}"/>
     </Grid>
   </Grid>
 </NavigationView>

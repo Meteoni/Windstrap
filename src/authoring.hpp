@@ -8,10 +8,13 @@ inline constexpr const char* upstream_tag = "2.0.0-alpha.8";
 inline constexpr const char* upstream_commit = "7413a57a3f964a6e0e11f491f388da103d947a5d";
 // The Clang version of the pinned Windhawk release, which bundles are tested with.
 inline constexpr auto tested_compiler = "20.1.3";
-// The clang++.exe in a Windhawk folder, a compiler folder, or its bin folder. Files are returned as they are.
+// The clang++.exe in a Windhawk folder, a compiler folder, or its bin folder. Other paths are returned as they are.
 fs::path compiler_in(const fs::path& path);
+// The compiler to use. Without one, this is a Windhawk folder that lacks it, or nothing.
 fs::path compiler_for_project(const Json& project, const fs::path& project_directory, const fs::path& data_directory);
-std::string compiler_version(const fs::path& compiler, const fs::path& support, const fs::path& diagnostics = {});
+// Why a path can't be a compiler, or nothing if it can.
+std::string compiler_problem(const fs::path& compiler);
+std::string compiler_version(const fs::path& compiler, const fs::path& support, const fs::path& diagnostics = {}, HANDLE cancel = nullptr);
 Json parse_source(const fs::path& support, std::string_view source, const std::string& language = "en");
 std::string new_app_id();
 
@@ -29,6 +32,17 @@ struct ModuleBuildError : std::runtime_error {
         : std::runtime_error(message), source(std::move(source)), log(std::move(log)) {}
 };
 
+struct AppRunning : std::runtime_error { AppRunning() : std::runtime_error("The app is running.") {} };
+
+bool valid_app_name(const std::string& name);
+// Why the project's output folder can't be used, or nothing if it can.
+std::string output_problem(const Json& project, const fs::path& project_directory);
+// Put back or clean up what a build that ended abruptly left beside the output.
+void recover_output(const Json& project, const fs::path& project_directory);
+// Ask the app in the output folder to quit. Throws if it keeps running.
+void quit_output(const Json& project, const fs::path& project_directory, HANDLE cancel);
+
+// Setting the cancel event stops the build, unless it is already publishing.
 void bundle(const Json& project, const fs::path& project_directory, const fs::path& kit_directory,
-    const std::function<void(std::wstring_view)>& progress);
+    const std::function<void(std::wstring_view)>& progress, HANDLE cancel = nullptr);
 }  // namespace kit

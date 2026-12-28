@@ -192,6 +192,26 @@ inline void set_accessible_name(const DependencyObject& control, std::wstring_vi
     Automation::AutomationProperties::SetName(control, value);
 }
 
+// Ask a question. Escape, and another dialog that is already open, count as no.
+inline Windows::Foundation::IAsyncOperation<bool> confirm(XamlRoot root, hstring title, hstring detail, hstring yes, hstring no,
+    ContentDialogButton preferred = ContentDialogButton::Close) {
+    ContentDialog dialog;
+    dialog.XamlRoot(root);
+    dialog.Title(box_value(title));
+    if (!detail.empty()) dialog.Content(paragraph(detail));
+    dialog.PrimaryButtonText(yes);
+    dialog.CloseButtonText(no);
+    dialog.DefaultButton(preferred);
+    try { co_return co_await dialog.ShowAsync() == ContentDialogResult::Primary; }
+    catch (const hresult_error&) { co_return false; }
+}
+
+inline fs::path desktop_wallpaper() {
+    wchar_t path[MAX_PATH]{};
+    SystemParametersInfoW(SPI_GETDESKWALLPAPER, ARRAYSIZE(path), path, 0);
+    return path;
+}
+
 inline constexpr Thickness single_line_padding{8, 4, 8, 6};
 
 inline FontIcon glyph(const std::string& value) {

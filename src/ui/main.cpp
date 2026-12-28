@@ -17,6 +17,11 @@ void startup_trace(std::string_view message) {
     } catch (const std::exception&) {}
 }
 
+// XAML does not let a message box run on its thread while the app is starting.
+static void show_error(const std::wstring& message) {
+    std::thread([&] { MessageBoxW(nullptr, message.c_str(), L"Windstrap error", MB_ICONERROR); }).join();
+}
+
 struct KitApp : ApplicationT<KitApp, Markup::IXamlMetadataProvider> {
     XamlTypeInfo::XamlControlsXamlMetaDataProvider control_types;
 
@@ -40,11 +45,11 @@ struct KitApp : ApplicationT<KitApp, Markup::IXamlMetadataProvider> {
             show_application();
         } catch (const hresult_error& error) {
             startup_trace(utf8(error.message()));
-            MessageBoxW(nullptr, error.message().c_str(), L"Windstrap error", MB_ICONERROR);
+            show_error(std::wstring(error.message()));
             Exit();
         } catch (const std::exception& error) {
             startup_trace(error.what());
-            MessageBoxW(nullptr, wide(error.what()).c_str(), L"Windstrap error", MB_ICONERROR);
+            show_error(wide(error.what()));
             Exit();
         }
     }

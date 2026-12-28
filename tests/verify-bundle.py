@@ -6,6 +6,7 @@ import hashlib
 import json
 import pathlib
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -248,25 +249,48 @@ def verify_combined(kit, artifacts):
     exported = digest(bundle.with_name("combined Windhawk") / "x64" / "tray-menu.dll")
     assert exported == modules["tray-menu"]["exportDllSha256"] != modules["tray-menu"]["dllSha256"]
 
-    picture = artifacts / "Picture.PNG"
-    picture.write_bytes(b"any picture")
-    build(kit, artifacts, {**project, "backdrop": str(picture)})
+    group = project["groups"][0]
+    build(kit, artifacts, {**project, "groups": [{**group, "name": ""}], "backdrop": "missing.png"})
+    catalog = json.loads(catalog_file.read_text(encoding="utf-8"))
+    assert catalog["groups"][0]["name"] == "Combined module"
+    assert "backdrop" not in catalog, "An app with a single entry has no Home page"
+
+    picture, unsupported = artifacts / "Picture.PNG", artifacts / "picture.gif"
+    for file in (picture, unsupported):
+        file.write_bytes(b"any picture")
+    separate = {**project, "groups": [], "tray": {**project["tray"], "items": [{"action": "quit"}]}}
+    build(kit, artifacts, {**separate, "backdrop": str(picture)})
     shown = json.loads(catalog_file.read_text(encoding="utf-8"))["backdrop"]
     assert (bundle / "app" / shown).read_bytes() == picture.read_bytes()
 
     published = digest(catalog_file)
-    group = project["groups"][0]
     for change, expected in (
         ({"groups": [{**group, "modules": ["tray-menu"]}]}, "Combine at least two modules"),
         ({"groups": [{**group, "modules": ["tray-menu", "missing"]}]}, "Combined module is not included"),
         ({"groups": [group, {**group, "id": "group:again"}]}, "A module can only be combined once"),
         ({"tray": {**project["tray"], "settingsIn": "header-lifecycle"}}, "doesn't open a tray menu"),
         ({"tray": {**project["tray"], "settingsAt": "middle"}}, "at the top or bottom"),
-        ({"backdrop": "picture.gif"}, "must be a JPG or PNG"),
+        ({**separate, "backdrop": str(unsupported)}, "must be a JPG or PNG"),
+        ({**separate, "backdrop": "missing.png"}, "File not found: missing.png"),
+        ({"icon": "missing.ico"}, "File not found: missing.ico"),
+        ({"output": str(artifacts)}, "This folder already has other files"),
+        ({"compiler": str(artifacts)}, "compiler was not found"),
+        ({"compiler": str(pathlib.Path(sys.executable))}, "compiler was not found"),
     ):
         build(kit, artifacts, {**project, **change}, expected)
         assert digest(catalog_file) == published
     print("Combined modules, Settings in a module's tray menu, and the Windhawk build of an API user passed")
+
+    # A build that ends abruptly while publishing leaves the earlier app under another name. The next one puts it back.
+    exported = bundle.with_name("combined Windhawk")
+    work = bundle.with_name(f'.windstrap-{project["appId"]}')
+    (work / "portable").mkdir(parents=True)
+    for folder in (bundle, exported):
+        folder.rename(bundle.with_name(f"{work.name}-old-{folder.name}"))
+    build(kit, artifacts, {**project, "icon": "missing.ico"}, "File not found")
+    assert digest(catalog_file) == published and (exported / "build-identity.json").is_file()
+    assert not list(artifacts.glob(".windstrap-*")), "Leftovers must be cleaned up"
+    print("An interrupted build was recovered")
 
 
 def verify_architectures(kit, artifacts):

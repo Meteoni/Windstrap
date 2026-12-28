@@ -365,6 +365,7 @@ def main():
         time.sleep(1)
         assert not output.exists(), "Quit the other running app that contains this test's mods"
         app = App(bundle, "Runtime Test")
+        pipeline.build(kit, artifacts, project, "The app is running")
         verify_engine(app, target, output, bundle)
         verify_tray(app)
         assert app.ask(QUIT) == 1

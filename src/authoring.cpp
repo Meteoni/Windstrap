@@ -21,6 +21,7 @@ using namespace kit;
 
 fs::path kit::compiler_in(const fs::path& path) {
     std::error_code ignored;
+    if (_wcsicmp(path.filename().c_str(), L"windhawk.exe") == 0) return compiler_in(path.parent_path());
     if (fs::is_directory(path, ignored)) for (auto inside : {L"Compiler/bin/clang++.exe", L"bin/clang++.exe", L"clang++.exe"}) {
         if (fs::is_regular_file(path / inside, ignored)) return (path / inside).lexically_normal();
     }
@@ -66,17 +67,30 @@ fs::path kit::compiler_for_project(const Json& project, const fs::path& project_
     wchar_t path[32768];
     DWORD length = GetEnvironmentVariableW(L"WINDSTRAP_COMPILER", path, ARRAYSIZE(path));
     if (length && length < ARRAYSIZE(path)) return compiler_in(fs::absolute(path));
-    const auto preferences = load_json(data_directory / L"compiler.json");
-    if (const auto remembered = preferences.value("compiler", ""); !remembered.empty()) {
-        // The remembered compiler can move or be removed. Look for another one then.
-        auto candidate = (data_directory / wide(remembered)).lexically_normal();
-        if (fs::is_regular_file(candidate)) return candidate;
-    }
+    std::error_code ignored;
+    try {
+        if (const auto remembered = load_json(data_directory / L"compiler.json").value("compiler", ""); !remembered.empty()) {
+            // The remembered compiler can move or be removed. Look for another one then.
+            auto candidate = (data_directory / wide(remembered)).lexically_normal();
+            if (fs::is_regular_file(candidate, ignored)) return candidate;
+        }
+    } catch (const std::exception&) {} // A damaged file only loses the choice.
+    fs::path incomplete;
     for (const auto& folder : windhawk_folders()) {
-        std::error_code ignored;
         if (auto candidate = folder / L"Compiler/bin/clang++.exe"; fs::is_regular_file(candidate, ignored)) return candidate;
+        if (incomplete.empty() && fs::is_regular_file(folder / L"windhawk.exe", ignored)) incomplete = folder;
     }
-    return {};
+    return incomplete;
+}
+
+std::string kit::compiler_problem(const fs::path& compiler) {
+    std::error_code ignored;
+    if (compiler.empty()) return "Install Windhawk with its development tools, or choose its folder.";
+    if (fs::is_regular_file(compiler / L"windhawk.exe", ignored)) return "Windhawk's development tools are not installed.";
+    auto name = compiler.filename().wstring();
+    CharLowerBuffW(name.data(), static_cast<DWORD>(name.size()));
+    if (name.ends_with(L"clang++.exe") && fs::is_regular_file(compiler, ignored)) return {};
+    return "Windhawk's compiler was not found in " + utf8(compiler.wstring());
 }
 
 // Convert BOM-marked UTF-16 once so parsing and compilation see the same text.
@@ -291,18 +305,15 @@ static std::vector<Architecture> architectures(const Json& metadata, bool with_a
 }
 
 // Compile and link against the headers and import library used by actual bundles.
-std::string kit::compiler_version(const fs::path& compiler, const fs::path& support, const fs::path& diagnostics) {
-    if (compiler.empty()) throw std::runtime_error("No compiler was found. Install Windhawk with its development tools, or set \"compiler\" to its folder.");
-    if (!fs::is_regular_file(compiler) || _wcsicmp(compiler.extension().c_str(), L".exe")) {
-        throw std::runtime_error("Compiler executable not found: " + utf8(compiler.wstring()));
-    }
+std::string kit::compiler_version(const fs::path& compiler, const fs::path& support, const fs::path& diagnostics, HANDLE cancel) {
+    if (const auto problem = compiler_problem(compiler); !problem.empty()) throw std::runtime_error(problem);
     auto directory = fs::temp_directory_path() / (L"Windstrap-" + wide(new_app_id()));
     fs::create_directory(directory);
     auto cleanup = [](fs::path* path) { std::error_code ignored; fs::remove_all(*path, ignored); };
     std::unique_ptr<fs::path, decltype(cleanup)> probe(&directory, cleanup);
     auto version_log = (diagnostics.empty() ? directory : diagnostics) / L"compiler-version.txt";
     auto probe_log = (diagnostics.empty() ? directory : diagnostics) / L"compiler-probe.log";
-    if (run_logged(compiler, {L"--driver-mode=g++", L"--version"}, directory, version_log)) {
+    if (run_logged(compiler, {L"--driver-mode=g++", L"--version"}, directory, version_log, cancel, 60000)) {
         throw std::runtime_error("Could not query the compiler.\n" + read_file(version_log));
     }
     auto version = read_file(version_log);
@@ -315,7 +326,7 @@ std::string kit::compiler_version(const fs::path& compiler, const fs::path& supp
     if (run_logged(compiler, {L"--driver-mode=g++", x64.target, L"-std=c++23", L"-fuse-ld=lld", L"-stdlib=libc++",
             L"-DUNICODE", L"-D_UNICODE", L"-DWH_MOD", L"-mguard=cf-nochecks", L"-shared", L"-static",
             L"-I", (support / L"include").wstring(), source.wstring(), (support / L"windhawk.lib").wstring(), L"-o", dll.wstring()},
-            directory, probe_log)) {
+            directory, probe_log, cancel, 120000)) {
         throw std::runtime_error("This compiler could not build a Windows x64 DLL. Choose the one that comes with Windhawk.\n" + read_file(probe_log));
     }
     if (!inspect_pe(read_file(dll)).imports.contains("windhawk.dll")) {
@@ -417,61 +428,190 @@ static void brand_icon(const fs::path& application, const fs::path& icon, std::s
     brand_icon(application, icon, manifest, retries - 1);
 }
 
+bool kit::valid_app_name(const std::string& name) {
+    return !name.empty() && name.find_first_of("\\/:*?\"<>|") == name.npos && name.back() != '.' && name.back() != ' ';
+}
+
+static std::string checked_app_id(const Json& project) {
+    auto id = project.at("appId").get<std::string>();
+    if (!std::regex_match(id, std::regex("[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}"))) throw std::runtime_error("Invalid app ID");
+    return id;
+}
+
+static fs::path output_folder(const Json& project, const fs::path& project_directory) {
+    auto output = fs::absolute(project_directory / wide(project.at("output").get<std::string>())).lexically_normal();
+    if (output != output.root_path() && !output.has_filename()) output = output.parent_path();
+    if (output == output.root_path()) throw std::runtime_error("Choose a folder below the drive root.");
+    return output;
+}
+static fs::path export_folder(const fs::path& output) { return output.parent_path() / (output.filename().wstring() + L" Windhawk"); }
+
+// The names only depend on the app and its output, so a later build finds what an interrupted one left behind.
+static fs::path work_folder(const fs::path& output, const std::string& app_id) { return output.parent_path() / (L".windstrap-" + wide(app_id)); }
+static fs::path backup_folder(const fs::path& folder, const std::string& app_id) {
+    return work_folder(folder, app_id).wstring() + L"-old-" + folder.filename().wstring();
+}
+
+static constexpr auto app_catalog = L"app/resources/app-catalog.json", export_catalog = L"build-identity.json";
+
+// The identity of the app's earlier build in a folder, or nothing if the folder is empty. Anything else in it is an error.
+static Json previous_build(const fs::path& folder, const fs::path& catalog, const std::string& app_id) {
+    if (!fs::exists(folder)) return Json::object();
+    if ((GetFileAttributesW(folder.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT) || !fs::is_directory(folder)) {
+        throw std::runtime_error("Choose a regular folder: " + utf8(folder.wstring()));
+    }
+    if (fs::is_empty(folder)) return Json::object();
+    auto file = folder / catalog;
+    if (catalog == app_catalog && !fs::exists(file)) file = folder / L"resources/app-catalog.json";
+    Json previous;
+    try { previous = load_json(file); } catch (const Json::exception&) {}
+    if (!previous.is_object() || previous.value("appId", "") != app_id) {
+        throw std::runtime_error("This folder already has other files: " + utf8(folder.wstring()));
+    }
+    return previous;
+}
+
+static void move_folder(const fs::path& from, const fs::path& to) {
+    for (int attempt = 0;; ++attempt) {
+        if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH)) return;
+        DWORD error = GetLastError();
+        if (attempt == 60 || (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION)) win_error("Publish output directory", error);
+        Sleep(100);
+    }
+}
+
+static void remove_folder(const fs::path& folder) {
+    std::error_code error;
+    // A program that was just stopped, or an antivirus, can hold a file for a moment.
+    for (int attempt = 0; fs::remove_all(folder, error), error && attempt < 10; ++attempt) Sleep(50);
+}
+
+struct ReleaseMutexDeleter { void operator()(void* lock) const { ReleaseMutex(lock); } };
+struct BuildLock {
+    Handle mutex;
+    std::unique_ptr<void, ReleaseMutexDeleter> held;
+    explicit BuildLock(const std::string& app_id) : mutex(CreateMutexW(nullptr, FALSE, (L"Local\\WindhawkToolModKit.Build." + wide(app_id)).c_str())) {
+        if (!mutex) win_error("Create app build lock");
+        const auto wait = WaitForSingleObject(mutex.get(), 0);
+        if (wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED) held.reset(mutex.get());
+    }
+};
+
+static bool output_running(const fs::path& output) {
+    Handle host(OpenMutexW(SYNCHRONIZE, FALSE, (L"Local\\" + portable_host_key(output)).c_str()));
+    return host || GetLastError() == ERROR_ACCESS_DENIED; // An app that runs as administrator denies access.
+}
+
+std::string kit::output_problem(const Json& project, const fs::path& project_directory) {
+    try { previous_build(output_folder(project, project_directory), app_catalog, project.value("appId", "")); }
+    catch (const std::exception& error) { return error.what(); }
+    return {};
+}
+
+void kit::recover_output(const Json& project, const fs::path& project_directory) {
+    const auto app_id = checked_app_id(project);
+    const auto output = output_folder(project, project_directory);
+    BuildLock lock(app_id);
+    if (!lock.held) return;
+    for (const auto& [folder, catalog] : {std::pair{output, app_catalog}, std::pair{export_folder(output), export_catalog}}) {
+        const auto backup = backup_folder(folder, app_id);
+        if (!fs::exists(backup)) continue;
+        // The new build only takes the folder's name once it holds everything, so the old one is no longer needed then.
+        if (!previous_build(folder, catalog, app_id).empty()) { remove_folder(backup); continue; }
+        if (fs::exists(folder)) fs::remove(folder);
+        move_folder(backup, folder);
+    }
+    if (const auto work = work_folder(output, app_id); fs::exists(work)) remove_folder(work);
+}
+
+void kit::quit_output(const Json& project, const fs::path& project_directory, HANDLE cancel) {
+    const auto output = output_folder(project, project_directory);
+    ask_host(FindWindowW(host_window_class, portable_host_key(output).c_str()), HostAction::quit);
+    for (int attempt = 0; output_running(output); ++attempt) {
+        if (attempt == 100) throw std::runtime_error("Could not quit the app. Quit it from its tray icon.");
+        if (WaitForSingleObject(cancel, 100) == WAIT_OBJECT_0) throw Canceled();
+    }
+}
+
 void kit::bundle(const Json& project, const fs::path& project_directory, const fs::path& kit_directory,
-    const std::function<void(std::wstring_view)>& progress) {
+    const std::function<void(std::wstring_view)>& progress, HANDLE cancel) {
     if (project.value("version", 0) != 1 || !project.at("modules").is_array() || project.at("modules").empty()) {
         throw std::runtime_error("Add at least one .wh.cpp file to the version 1 project");
     }
     auto name = project.at("name").get<std::string>();
-    auto app_id = project.at("appId").get<std::string>();
-    if (!std::regex_match(app_id, std::regex("[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}"))) throw std::runtime_error("Invalid app ID");
-    if (name.empty() || name.find_first_of("\\/:*?\"<>|") != name.npos || name.back() == '.' || name.back() == ' ') {
-        throw std::runtime_error("Enter an app name that can be used as a Windows filename");
-    }
-    auto output = fs::absolute(project_directory / wide(project.at("output").get<std::string>())).lexically_normal();
-    if (output != output.root_path() && !output.has_filename()) output = output.parent_path();
-    if (output == output.root_path()) throw std::runtime_error("Select a destination folder below the drive root");
+    const auto app_id = checked_app_id(project);
+    if (!valid_app_name(name)) throw std::runtime_error("Enter an app name that can be used as a Windows filename");
+    const auto output = output_folder(project, project_directory);
     const auto data = kit_directory.parent_path() / L"data";
     const auto support = kit_directory / L"authoring";
     const auto clang = compiler_for_project(project, project_directory, data);
-    auto scratch = output.parent_path() / (L".windhawk-build-" + wide(new_app_id()));
+    const auto scratch = work_folder(output, app_id);
     const auto stage = scratch / L"portable";
     const auto payload = stage / L"app";
     const auto snapshots = scratch / L"snapshots";
     const auto export_stage = scratch / L"windhawk";
     const bool export_windhawk = project.value("exportWindhawk", false);
-    const auto export_folder = output.parent_path() / (output.filename().wstring() + L" Windhawk");
     auto diagnostics = data / L"build-logs" / wide(app_id);
-    Handle build_lock(CreateMutexW(nullptr, FALSE, (L"Local\\WindhawkToolModKit.Build." + wide(app_id)).c_str()));
-    if (!build_lock) win_error("Create app build lock");
-    auto wait = WaitForSingleObject(build_lock.get(), 0);
-    if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED) throw std::runtime_error("A build for this app is already running");
-    auto release_lock = [](void* lock) { ReleaseMutex(lock); };
-    std::unique_ptr<void, decltype(release_lock)> locked(build_lock.get(), release_lock);
+    BuildLock lock(app_id);
+    if (!lock.held) throw std::runtime_error("A build for this app is already running");
+    recover_output(project, project_directory);
+    if (output_running(output)) throw AppRunning();
     fs::create_directories(diagnostics);
     struct Publication {
         fs::path from, to, backup, catalog;
         bool backed_up = false, published = false;
     };
-    std::vector<Publication> publications{{stage, output, scratch.wstring() + L"-previous", L"app/resources/app-catalog.json"}};
+    std::vector<Publication> publications{{stage, output, backup_folder(output, app_id), app_catalog}};
     if (export_windhawk) {
-        publications.push_back({export_stage, export_folder, scratch.wstring() + L"-export-previous", L"build-identity.json"});
+        const auto folder = export_folder(output);
+        publications.push_back({export_stage, folder, backup_folder(folder, app_id), export_catalog});
     }
-    auto read_previous = [&](const Publication& publication, const fs::path& folder) {
-        if (!fs::exists(folder)) return Json::object();
-        if ((GetFileAttributesW(folder.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT) || !fs::is_directory(folder)) {
-            throw std::runtime_error("Select a regular output directory: " + utf8(folder.wstring()));
-        }
-        if (fs::is_empty(folder)) return Json::object();
-        auto catalog_file = folder / publication.catalog;
-        if (publication.from == stage && !fs::exists(catalog_file)) catalog_file = folder / L"resources/app-catalog.json";
-        auto previous = load_json(catalog_file);
-        if (previous.value("appId", "") != app_id) {
-            throw std::runtime_error("Output already contains another app or unrelated files: " + utf8(publication.to.wstring()));
-        }
-        return previous;
+    for (const auto& publication : publications) previous_build(publication.to, publication.catalog, app_id);
+
+    // Read every source and check what refers to the mods first, so mistakes show up before anything is compiled.
+    struct Source { fs::path input, log; std::string filename, text; Json parsed; std::vector<Architecture> targets; };
+    auto module_error = [](const Source& source, const std::exception& error) {
+        std::ofstream details(source.log, std::ios::binary | std::ios::app);
+        details << "\n" << source.filename << ": " << error.what() << "\n";
+        return ModuleBuildError(source.filename + ": " + error.what(), source.input, source.log);
     };
-    for (const auto& publication : publications) read_previous(publication, publication.to);
+    std::vector<Source> sources;
+    std::set<std::string> ids;
+    Json listed = Json::array();
+    for (const auto& definition : project.at("modules")) {
+        Source source;
+        source.input = fs::absolute(project_directory / wide(definition.at("source").get<std::string>()));
+        source.filename = utf8(source.input.filename().wstring());
+        source.log = diagnostics / (std::to_wstring(sources.size() + 1) + L"-" + source.input.filename().wstring() + L".log");
+        try {
+            write_file(source.log, {});
+            if (!source.filename.ends_with(".wh.cpp")) throw std::runtime_error("Expected a .wh.cpp source file");
+            source.text = source_as_utf8(read_file(source.input));
+            source.parsed = parse_utf8_source(support, source.text);
+            const auto id = source.parsed.at("metadata").at("id").get<std::string>();
+            if (!std::regex_match(id, std::regex("[a-z0-9][a-z0-9-]*")) || !ids.insert(id).second) {
+                throw std::runtime_error("Invalid or duplicate mod ID: " + id);
+            }
+            source.targets = architectures(source.parsed.at("metadata"), project.value("arm64", false));
+            if (source.targets.empty()) throw std::runtime_error("This mod is only for ARM64 programs. Turn on support for them for the app.");
+            listed.push_back({{"id", id}, {"restartLabel", definition.value("restartLabel", "")}});
+        } catch (const std::exception& error) { throw module_error(source, error); }
+        sources.push_back(std::move(source));
+    }
+    auto groups = group_definitions(project, listed);
+    auto tray = tray_definition(project, listed);
+    size_t entries = sources.size();
+    for (const auto& group : groups) entries -= group.at("modules").size() - 1;
+    // An app with a single entry has no Home page.
+    const auto backdrop = entries > 1 ? project.value("backdrop", "") : "";
+    auto check_picture = [&](const std::string& picture) {
+        if (!picture.empty() && !fs::is_regular_file(project_directory / wide(picture))) throw std::runtime_error("File not found: " + picture);
+    };
+    check_picture(project.value("icon", ""));
+    if (backdrop != "wallpaper") check_picture(backdrop);
+    for (const auto& module : project.at("modules")) check_picture(module.value("icon", ""));
+    for (const auto& group : groups) check_picture(group.value("icon", ""));
+    auto checkpoint = [cancel] { if (cancel && WaitForSingleObject(cancel, 0) == WAIT_OBJECT_0) throw Canceled(); };
     const bool admin = project.value("administrator", false);
     Json catalog = {{"version", 1}, {"appId", app_id}, {"name", name}, {"architecture", "x64"},
         {"administrator", admin}, {"upstream", upstream_commit}, {"modules", Json::array()}};
@@ -487,7 +627,7 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
         if (_wcsicmp(app_icon.extension().c_str(), L".svg") == 0) {
             auto converted = scratch / L"app-icon.ico";
             auto log = diagnostics / L"app-icon.log";
-            if (run_logged(support / L"IconConverter.exe", {app_icon.wstring(), converted.wstring()}, scratch, log)) {
+            if (run_logged(support / L"IconConverter.exe", {app_icon.wstring(), converted.wstring()}, scratch, log, cancel)) {
                 throw ModuleBuildError("Could not convert the application SVG icon: " + read_file(log), {}, log);
             }
             app_icon = std::move(converted);
@@ -503,7 +643,7 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
         fs::create_directories(snapshots);
         fs::copy(kit_directory / L"runtime", payload / L"runtime", fs::copy_options::recursive);
         const auto compat = inspect_pe(read_file(payload / L"runtime/windhawk.dll"));
-        if (auto backdrop = project.value("backdrop", ""); backdrop == "wallpaper") catalog["backdrop"] = backdrop;
+        if (backdrop == "wallpaper") catalog["backdrop"] = backdrop;
         else if (!backdrop.empty()) {
             const auto source = project_directory / wide(backdrop);
             const auto extension = source.extension().wstring();
@@ -524,33 +664,20 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
             fs::copy_file(source, payload / destination);
             return utf8(destination.generic_wstring());
         };
-        const auto version = compiler_version(clang, support, diagnostics);
-        std::set<std::string> ids;
+        const auto version = compiler_version(clang, support, diagnostics, cancel);
         std::set<std::wstring> engine_folders{x64.folder}; // The host itself always loads the x64 engine.
         wchar_t system_directory[MAX_PATH], system_directory_32[MAX_PATH];
         if (!GetSystemDirectoryW(system_directory, ARRAYSIZE(system_directory))) win_error("Find Windows system directory");
         if (!GetSystemWow64DirectoryW(system_directory_32, ARRAYSIZE(system_directory_32))) win_error("Find Windows system directory");
 
-        unsigned module_index = 0;
-        for (const auto& definition : project.at("modules")) {
-            const auto input = fs::absolute(project_directory / wide(definition.at("source").get<std::string>()));
-            const auto filename = utf8(input.filename().wstring());
-            const auto log = diagnostics / (std::to_wstring(++module_index) + L"-" + input.filename().wstring() + L".log");
+        for (size_t module_index = 0; module_index < sources.size(); ++module_index) {
+            const auto& definition = project.at("modules")[module_index];
+            const auto& [input, log, filename, source, parsed, targets] = sources[module_index];
             try {
-                write_file(log, {});
-                if (!filename.ends_with(".wh.cpp")) throw std::runtime_error("Expected a .wh.cpp source file");
-                const auto source = source_as_utf8(read_file(input));
-                const auto parsed = parse_utf8_source(support, source);
                 const auto& metadata = parsed.at("metadata");
                 const auto id = metadata.at("id").get<std::string>();
-                if (!std::regex_match(id, std::regex("[a-z0-9][a-z0-9-]*")) || !ids.insert(id).second) {
-                    throw std::runtime_error("Invalid or duplicate mod ID: " + id);
-                }
-                const auto targets = architectures(metadata, project.value("arm64", false));
-                if (targets.empty()) throw std::runtime_error("This mod is only for ARM64 programs. Turn on support for them for the app.");
                 auto snapshot = snapshots / (wide(id) + L".wh.cpp");
                 write_file(snapshot, source);
-                progress(L"Compiling " + wide(metadata.value("name", id)) + L"…");
                 // A mod that uses Windstrap's API needs a second DLL without it for Windhawk.
                 const bool windstrap = source.find("WINDSTRAP") != source.npos;
                 PeImage image; // The first build, which is the x64 one unless the mod excludes x64.
@@ -561,13 +688,15 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
                 for (const auto& arch : targets) {
                     const bool first = libraries.empty();
                     if (!first && !injected) break; // Tool mods run in Windstrap's own x64 process.
+                    checkpoint();
+                    progress(L"Compiling " + wide(metadata.value("name", id)) + (first ? L"" : L" for " + std::wstring(arch.exported)) + L"…");
                     const auto dll = arch.in(payload / L"modules") / (wide(id) + L".dll");
                     const auto export_dll = export_stage / arch.exported / dll.filename();
                     fs::create_directories(dll.parent_path());
                     if (export_windhawk) fs::create_directories(export_dll.parent_path());
-                    auto exit_code = run_logged(clang, compiler_args(arch, metadata, support, snapshot, input, dll, windstrap), input.parent_path(), log);
+                    auto exit_code = run_logged(clang, compiler_args(arch, metadata, support, snapshot, input, dll, windstrap), input.parent_path(), log, cancel);
                     if (!exit_code && windstrap && export_windhawk) {
-                        exit_code = run_logged(clang, compiler_args(arch, metadata, support, snapshot, input, export_dll, false), input.parent_path(), log);
+                        exit_code = run_logged(clang, compiler_args(arch, metadata, support, snapshot, input, export_dll, false), input.parent_path(), log, cancel);
                     }
                     // The staged source disappears on failure. Keep source locations clickable in the log.
                     auto compiler_output = read_file(log);
@@ -659,13 +788,10 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
                 if (definition.contains("defaults")) module["defaults"] = definition["defaults"];
                 if (auto icon = definition.value("icon", ""); !icon.empty()) module["icon"] = package_icon(icon, wide(id));
                 catalog["modules"].push_back(std::move(module));
-            } catch (const std::exception& error) {
-                std::ofstream details(log, std::ios::binary | std::ios::app);
-                details << "\n" << filename << ": " << error.what() << "\n";
-                throw ModuleBuildError(filename + ": " + error.what(), input, log);
-            }
+            } catch (const Canceled&) { throw; }
+            catch (const std::exception& error) { throw module_error(sources[module_index], error); }
         }
-        if (auto groups = group_definitions(project, catalog.at("modules")); !groups.empty()) {
+        if (!groups.empty()) {
             for (size_t index = 0; index < groups.size(); ++index) {
                 if (auto icon = groups[index].value("icon", ""); !icon.empty()) {
                     groups[index]["icon"] = package_icon(icon, L"group." + std::to_wstring(index + 1));
@@ -673,7 +799,7 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
             }
             catalog["groups"] = std::move(groups);
         }
-        catalog["tray"] = tray_definition(project, catalog.at("modules"));
+        catalog["tray"] = std::move(tray);
         if (auto id = catalog["tray"].value("settingsIn", ""); !id.empty()) {
             for (const auto& module : catalog["modules"]) if (module["id"] == id && !module["trayMenu"].get<bool>()) {
                 throw std::runtime_error(module["name"].get<std::string>() + " doesn't open a tray menu that Settings can be added to");
@@ -695,28 +821,19 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
             }
             save_json(publication.from / publication.catalog, identity);
         }
+        checkpoint();
         progress(L"Publishing bundle…");
         // Keep the app closed while its portable data is being carried forward.
         Handle publish_guard(CreateMutexW(nullptr, FALSE, (L"Local\\" + portable_host_key(output)).c_str()));
         auto publish_error = GetLastError();
+        if (publish_error == ERROR_ALREADY_EXISTS || (!publish_guard && publish_error == ERROR_ACCESS_DENIED)) throw AppRunning();
         if (!publish_guard) win_error("Protect the output while publishing", publish_error);
-        if (publish_error == ERROR_ALREADY_EXISTS) throw std::runtime_error("Quit the output app before rebundling it.");
-        auto rename = [](const fs::path& from, const fs::path& to) {
-            for (int attempt = 0;; ++attempt) {
-                if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH)) return;
-                DWORD error = GetLastError();
-                if (attempt == 60 || (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION)) {
-                    win_error("Publish output directory", error);
-                }
-                Sleep(100);
-            }
-        };
         try {
             for (auto& publication : publications) {
                 if (!fs::exists(publication.to)) continue;
-                rename(publication.to, publication.backup);
+                move_folder(publication.to, publication.backup);
                 publication.backed_up = true;
-                const auto prior = read_previous(publication, publication.backup);
+                const auto prior = previous_build(publication.backup, publication.catalog, app_id);
                 if (prior.empty()) continue;
                 std::set<std::wstring> owned;
                 if (prior.contains("inventory")) {
@@ -773,22 +890,20 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
                 }
             }
             for (auto& publication : publications) {
-                rename(publication.from, publication.to);
+                move_folder(publication.from, publication.to);
                 publication.published = true;
             }
         } catch (...) {
             for (auto publication = publications.rbegin(); publication != publications.rend(); ++publication) {
-                if (publication->published) rename(publication->to, publication->from);
-                if (publication->backed_up) rename(publication->backup, publication->to);
+                if (publication->published) move_folder(publication->to, publication->from);
+                if (publication->backed_up) move_folder(publication->backup, publication->to);
             }
             throw;
         }
-        std::error_code ignored;
-        for (const auto& publication : publications) if (publication.backed_up) fs::remove_all(publication.backup, ignored);
-        fs::remove_all(scratch, ignored);
+        for (const auto& publication : publications) if (publication.backed_up) remove_folder(publication.backup);
+        remove_folder(scratch);
     } catch (...) {
-        std::error_code ignored;
-        fs::remove_all(scratch, ignored);
+        remove_folder(scratch);
         throw;
     }
 }

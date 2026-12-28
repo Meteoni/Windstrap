@@ -15,15 +15,20 @@ inline bool lists_id(const Json& ids, std::string_view id) {
     return std::ranges::any_of(ids, [&](const Json& item) { return item.get_ref<const std::string&>() == id; });
 }
 
+inline std::string group_name(const Json& group) {
+    auto name = group.value("name", "");
+    return name.empty() ? "Combined module" : name;
+}
+
 // Check the author's combined modules. Members stay separate modules and are referenced by mod ID.
 inline Json group_definitions(const Json& project, const Json& modules) {
     auto groups = project.value("groups", Json::array());
     if (!groups.is_array()) throw std::runtime_error("Combined modules must be a list");
     std::set<std::string> used, ids;
-    for (const auto& group : groups) {
+    for (auto& group : groups) {
         auto id = group.at("id").get<std::string>();
         if (!id.starts_with("group:") || !ids.insert(id).second) throw std::runtime_error("Invalid combined module ID: " + id);
-        if (group.value("name", "").empty()) throw std::runtime_error("Enter a name for every combined module");
+        group["name"] = group_name(group);
         const auto& members = group.at("modules");
         if (!members.is_array() || members.size() < 2) throw std::runtime_error("Combine at least two modules in " + group["name"].get<std::string>());
         for (const auto& member : members) {

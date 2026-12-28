@@ -40,7 +40,7 @@ struct ModulePage {
     std::string pending_revision;
     fs::path directory;
     std::string controller_state;
-    std::wstring controller_detail;
+    std::wstring controller_detail, unreachable;
     bool enabled = true, in_engine = false;
     std::wstring notice;
     std::map<std::string, FieldVisibility> visibility;
@@ -91,19 +91,17 @@ static Media::ImageSource app_icon(int size) {
     return image;
 }
 
-static fs::path desktop_wallpaper() {
-    wchar_t path[MAX_PATH]{};
-    SystemParametersInfoW(SPI_GETDESKWALLPAPER, ARRAYSIZE(path), path, 0);
-    return path;
-}
+
 
 // Show a picture that fades away downwards, like the Home pages of Rebound's Control Panel and the WinUI Gallery.
-static fire_and_forget show_backdrop(Border host, fs::path path) {
-    HIGHCONTRASTW contrast{sizeof(contrast)};
-    if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0) && (contrast.dwFlags & HCF_HIGHCONTRASTON)) co_return;
+static fire_and_forget show_backdrop(Border host, fs::path path, std::function<void()> failed) {
     try {
         auto file = co_await Windows::Storage::StorageFile::GetFileFromPathAsync(path.make_preferred().wstring());
         auto stream = co_await file.OpenReadAsync();
+        // The surface below stays silent about a file it can't read.
+        Media::Imaging::BitmapImage probe;
+        probe.DecodePixelHeight(1);
+        co_await probe.SetSourceAsync(stream.CloneStream());
         auto compositor = Hosting::ElementCompositionPreview::GetElementVisual(host).Compositor();
         auto surface = Media::LoadedImageSurface::StartLoadFromStream(stream, {1920, 1920});
         auto picture = compositor.CreateSurfaceBrush(surface);
@@ -144,7 +142,9 @@ static fire_and_forget show_backdrop(Border host, fs::path path) {
             appear.Duration(std::chrono::milliseconds(300));
             visual.StartAnimation(L"Opacity", appear);
         });
+        co_return;
     } catch (const hresult_error&) {} // The picture is only decoration.
+    failed();
 }
 
 struct SettingsWindow {
@@ -169,6 +169,7 @@ struct SettingsWindow {
     bool rendering = false;
     bool preview = false;
     bool has_backdrop = false;
+    bool closing = false;
     bool remember_pane = false;
     Microsoft::UI::Dispatching::DispatcherQueueTimer timer{nullptr};
 
@@ -328,9 +329,15 @@ struct SettingsWindow {
         if (has_module_navigation) {
             named<Image>(view, L"AppIcon").Source(app_icon(MulDiv(44, GetDpiForWindow(handle), 96)));
             const auto backdrop = catalog.value("backdrop", "");
-            has_backdrop = !backdrop.empty();
-            const auto picture = backdrop == "wallpaper" ? desktop_wallpaper() : root / wide(backdrop);
-            if (has_backdrop && !picture.empty()) show_backdrop(named<Border>(view, L"Backdrop"), picture);
+            const auto picture = backdrop.empty() ? fs::path() : backdrop == "wallpaper" ? desktop_wallpaper() : root / wide(backdrop);
+            HIGHCONTRASTW contrast{sizeof(contrast)};
+            const bool plain = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0) && (contrast.dwFlags & HCF_HIGHCONTRASTON);
+            std::error_code ignored;
+            has_backdrop = !plain && fs::is_regular_file(picture, ignored); // The desktop can be a plain color.
+            if (has_backdrop) show_backdrop(named<Border>(view, L"Backdrop"), picture, [this] {
+                has_backdrop = false;
+                if (!current) render();
+            });
         }
         named<ToggleSwitch>(view, L"EntryEnabled").Toggled([this](auto const& sender, auto&&) {
             if (current) set_enabled(entries[*current], sender.template as<ToggleSwitch>().IsOn());
@@ -403,6 +410,10 @@ struct SettingsWindow {
             reinterpret_cast<SettingsWindow*>(data)->open_module(static_cast<uint32_t>(w));
             return 0;
         }
+        if (message == WM_CLOSE && reinterpret_cast<SettingsWindow*>(data)->unsaved()) {
+            reinterpret_cast<SettingsWindow*>(data)->close_unsaved();
+            return 0;
+        }
         reinterpret_cast<SettingsWindow*>(data)->window_layout.on_message(hwnd, message, w);
         return DefSubclassProc(hwnd, message, w, l);
     }
@@ -441,24 +452,37 @@ struct SettingsWindow {
             DWORD pid = 0;
             GetWindowThreadProcessId(host, &pid);
             engine_status = read_engine_status(state, pid);
+            for (auto& page : pages) {
+                page.unreachable.clear();
+                const auto found = engine_status.find(wide(page.id()));
+                if (!page.in_engine || !page.enabled || (found != engine_status.end() && found->second.processes)) continue;
+                if (read_worker_preferences(page.directory).value("customOnly", false)) continue;
+                page.unreachable = unreachable_target(page.definition.value("metadata", Json::object()).value("include", std::vector<std::string>{}),
+                    page.definition.value("libraries", Json::object()).contains("arm64"));
+            }
             try { engine_paused = load_json(state / L"host.json").value("enginePaused", false); }
             catch (const std::exception&) {}
         }
         refresh_status();
     }
 
+    bool unsaved() const { return !closing && std::ranges::any_of(pages, [](const ModulePage& page) { return page.changed(); }); }
+    fire_and_forget close_unsaved() {
+        if (IsIconic(handle)) ShowWindow(handle, SW_RESTORE);
+        if (!co_await confirm(view.XamlRoot(), L"Unsaved settings", L"You have unsaved settings changes. Are you sure you want to discard them?",
+            L"Discard changes", L"Keep editing")) co_return;
+        closing = true;
+        PostMessageW(handle, WM_CLOSE, 0, 0);
+    }
     fire_and_forget quit() {
         const auto name = catalog.at("name").get<std::string>();
-        ContentDialog dialog;
-        dialog.XamlRoot(view.XamlRoot());
-        dialog.Title(box_value(label("Quit " + name + "?")));
-        dialog.PrimaryButtonText(L"Quit");
-        dialog.CloseButtonText(L"Cancel");
-        dialog.DefaultButton(ContentDialogButton::Primary);
-        try { if (co_await dialog.ShowAsync() != ContentDialogResult::Primary) co_return; }
-        catch (const hresult_error&) { co_return; } // Another dialog is open.
+        const bool discard = unsaved();
+        if (!co_await confirm(view.XamlRoot(), label("Quit " + name + "?"), discard ? L"You have unsaved settings changes." : L"",
+            L"Quit", L"Cancel", discard ? ContentDialogButton::Close : ContentDialogButton::Primary)) co_return;
         window_layout.on_message(handle, WM_CLOSE, 0);
-        if (ask_host(host, HostAction::quit)) window.Close();
+        if (!ask_host(host, HostAction::quit)) co_return;
+        closing = true;
+        window.Close();
     }
     // Show the module with this key. Returns false when no module has it.
     bool open_module(uint32_t key) {
@@ -1126,6 +1150,7 @@ std::pair<std::wstring, bool> SettingsWindow::module_status(const ModulePage& pa
         if (status.processes == 1) return {L"Running in " + where, false};
         if (status.processes) return {L"Running in " + where + L" (" + std::to_wstring(status.processes) + L" processes)", false};
     }
+    if (!page.unreachable.empty()) return {page.unreachable, true};
     auto targets = page.definition.value("metadata", Json::object()).value("include", std::vector<std::string>{});
     return {L"Waiting for " + (targets.size() == 1 && targets[0].find('*') == std::string::npos ? wide(targets[0]) : L"its programs"), false};
 }

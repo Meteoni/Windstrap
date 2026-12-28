@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 #include "../common.hpp"
+#include <shlobj.h>
+#include <tlhelp32.h>
 #include <map>
 #include <set>
 
@@ -75,5 +77,35 @@ inline std::map<std::wstring, EngineStatus> read_engine_status(const fs::path& d
         RegCloseKey(sessions);
     }
     return result;
+}
+
+// Why a mod can't load into the programs it names although they are running, or nothing.
+inline std::wstring unreachable_target(const std::vector<std::string>& include, bool with_arm64) {
+    std::set<std::wstring> names;
+    for (const auto& target : include) if (target.find_first_of("*?") == target.npos) {
+        auto name = fs::path(wide(target)).filename().wstring();
+        CharLowerBuffW(name.data(), static_cast<DWORD>(name.size()));
+        names.insert(std::move(name));
+    }
+    if (names.empty()) return {};
+    std::wstring reason;
+    auto snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) return {};
+    Handle guard(snapshot);
+    PROCESSENTRY32W entry{sizeof(entry)};
+    for (BOOL more = Process32FirstW(snapshot, &entry); more; more = Process32NextW(snapshot, &entry)) {
+        std::wstring name = entry.szExeFile;
+        CharLowerBuffW(name.data(), static_cast<DWORD>(name.size()));
+        if (!names.contains(name)) continue;
+        Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_CREATE_THREAD | PROCESS_VM_OPERATION | PROCESS_VM_WRITE, FALSE, entry.th32ProcessID));
+        if (!process) {
+            if (GetLastError() == ERROR_ACCESS_DENIED && !IsUserAnAdmin()) reason = L"Loading into " + std::wstring(entry.szExeFile) + L" requires administrator privileges";
+            continue;
+        }
+        PROCESS_MACHINE_INFORMATION machine{};
+        if (with_arm64 || !GetProcessInformation(process.get(), ProcessMachineTypeInfo, &machine, sizeof(machine)) || machine.ProcessMachine != IMAGE_FILE_MACHINE_ARM64) return {};
+        reason = std::wstring(entry.szExeFile) + L" is an ARM64 program, which this app doesn't support";
+    }
+    return reason;
 }
 }  // namespace kit::ui
