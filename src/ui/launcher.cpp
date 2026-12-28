@@ -2,6 +2,7 @@
 #include "ui.hpp"
 #include "window_state.hpp"
 #include "engine_status.hpp"
+#include "startup_task.hpp"
 #include "../entries.hpp"
 #include "../settings_model.hpp"
 #include "../host_ipc.hpp"
@@ -285,6 +286,7 @@ struct SettingsWindow {
                 restore_pane(nav);
                 place_page(nav, nav.DisplayMode());
             });
+            show_startup();
             navigation.RegisterPropertyChangedCallback(NavigationView::IsPaneOpenProperty(), [this](auto const& sender, auto&&) {
                 auto nav = sender.template as<NavigationView>();
                 if (remember_pane && nav.IsPaneVisible() && nav.DisplayMode() == NavigationViewDisplayMode::Expanded &&
@@ -363,6 +365,7 @@ struct SettingsWindow {
         ToolTipService::SetToolTip(quit_item, box_value(quit_caption));
         navigation.ItemInvoked([this, quit_item](auto&&, NavigationViewItemInvokedEventArgs const& event) {
             if (event.InvokedItemContainer() == quit_item) quit();
+            else if (event.InvokedItemContainer() == named<NavigationViewItem>(view, L"Startup")) open_startup_menu();
         });
         // The host names the module whose page was asked for.
         auto page = wcsstr(GetCommandLineW(), L"--page ");
@@ -514,6 +517,13 @@ struct SettingsWindow {
     fire_and_forget edit_yaml(ModulePage& page);
     void render();
     void render_home(StackPanel panel);
+    struct StartupMode { Startup mode; std::wstring title; };
+    StartupTask startup_task() const { return {root.parent_path() / (wide(catalog.at("name").get<std::string>()) + L".exe"), state}; }
+    std::vector<StartupMode> startup_modes() const;
+    int32_t startup_mode() const;
+    void set_startup(Startup mode);
+    void show_startup();
+    void open_startup_menu();
     void render_advanced(const Entry& entry, StackPanel panel);
     void render_fields(ModulePage& page, StackPanel panel);
     void refresh_visibility(ModulePage& page);
@@ -1344,6 +1354,51 @@ void SettingsWindow::render_home(StackPanel panel) {
     panel.Children().Append(cards);
 }
 
+std::vector<SettingsWindow::StartupMode> SettingsWindow::startup_modes() const {
+    // Windows always runs an app that requires administrator privileges as administrator.
+    if (catalog.value("administrator", false)) return {{Startup::off, L"Off"}, {Startup::administrator, L"On"}};
+    return {{Startup::off, L"Off"}, {Startup::normal, L"Normal"}, {Startup::administrator, L"Administrator"}};
+}
+
+// The index of the current choice.
+int32_t SettingsWindow::startup_mode() const {
+    const auto modes = startup_modes();
+    const auto current = std::ranges::find(modes, startup_task().current(), &StartupMode::mode);
+    return current == modes.end() ? 0 : static_cast<int32_t>(current - modes.begin());
+}
+
+void SettingsWindow::set_startup(Startup mode) {
+    try { startup_task().set(mode, handle); }
+    catch (const hresult_error& error) {
+        if (error.code() == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return;
+        MessageBoxW(handle, (L"Could not save this option. " + error.message()).c_str(), window.Title().c_str(), MB_ICONERROR);
+    }
+}
+
+void SettingsWindow::show_startup() {
+    const auto title = startup_modes()[startup_mode()].title;
+    named<TextBlock>(view, L"StartupMode").Text(title);
+    set_accessible_name(named<NavigationViewItem>(view, L"Startup"), L"Run at startup: " + title);
+}
+
+void SettingsWindow::open_startup_menu() {
+    MenuFlyout menu;
+    const auto modes = startup_modes();
+    const auto current = startup_mode();
+    for (int32_t index = 0; index < static_cast<int32_t>(modes.size()); ++index) {
+        RadioMenuFlyoutItem choice;
+        choice.Text(modes[index].title);
+        choice.IsChecked(index == current);
+        choice.Click([this, mode = modes[index].mode](auto&&, auto&&) {
+            if (mode != startup_task().current()) set_startup(mode);
+            show_startup();
+        });
+        menu.Items().Append(choice);
+    }
+    menu.Placement(Primitives::FlyoutPlacementMode::TopEdgeAlignedRight);
+    menu.ShowAt(named<NavigationViewItem>(view, L"Startup"));
+}
+
 // Windhawk's Advanced tab for a mod. Combined modules share one set of options.
 void SettingsWindow::render_advanced(const Entry& entry, StackPanel panel) {
     const bool combined = entry.modules.size() > 1;
@@ -1558,7 +1613,21 @@ void SettingsWindow::render_advanced(const Entry& entry, StackPanel panel) {
             L"By default, mods are only loaded in critical system processes if the process is included without patterns, e.g. critical.exe, not * or *.exe.", "criticalPatterns");
     }
     if (!combined) row(L"Restart module", {}, restart(*members.front()));
-    if (entries.size() == 1) row(L"Quit " + wide(catalog.at("name").get<std::string>()), {}, button(L"Quit", [this] { quit(); }));
+    if (entries.size() == 1) {
+        ComboBox startup;
+        set_accessible_name(startup, L"Run at startup");
+        for (const auto& choice : startup_modes()) startup.Items().Append(box_value(choice.title));
+        startup.SelectedIndex(startup_mode());
+        startup.SelectionChanged([this](auto const& sender, auto&&) {
+            auto control = sender.template as<ComboBox>();
+            const auto index = control.SelectedIndex();
+            if (index < 0 || index == startup_mode()) return;
+            set_startup(startup_modes()[index].mode);
+            control.SelectedIndex(startup_mode());
+        });
+        row(L"Run at startup", {}, startup);
+        row(L"Quit " + wide(catalog.at("name").get<std::string>()), {}, button(L"Quit", [this] { quit(); }));
+    }
     if (!combined) {
         auto identity = secondary(about(*members.front()));
         identity.FontSize(12);

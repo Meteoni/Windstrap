@@ -85,6 +85,8 @@ To move to another Windhawk version, run `update-windhawk.ps1` with its tag. It 
 
 **Standard** uses an `asInvoker` launcher and starts tool mods directly. From normal Explorer it runs without elevation. **Require administrator privileges** uses a `requireAdministrator` launcher, and tool mods inherit its elevation. The option applies to the output, not the bundler, and elevates every bundled module.
 
+**Run at startup** follows PowerToys: one logon task per app and user in Task Scheduler's `Windstrap` folder, with normal or highest privileges. The user chooses, except that an app with this option always gets highest privileges. Windhawk's portable version uses a shortcut in the Startup folder instead, but Windows doesn't start programs that require elevation from there. The task passes `-tray-only`, as Windhawk's shortcut does, so the app doesn't open Settings. Only an elevated process can create or change a task with highest privileges, so an ordinary app runs `schtasks.exe` elevated for that.
+
 Explain the choice near any source whose metadata requests a higher-privilege Windhawk host. Honor normal fallbacks when available and preserve explicit author control. Elevated access is expected to cover common elevated-window interactions on the same desktop. Actual UIAccess semantics and behavior that needs them are different. Test behavior and report unsupported cases. Leave separate UIAccess packaging outside the initial two-mode contract.
 
 ## Verification

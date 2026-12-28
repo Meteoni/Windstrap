@@ -526,6 +526,10 @@ def main():
         app.ask(ENABLE, "header-lifecycle")
         until("status after turning on another module", lambda: app.reported() == running | {"header-lifecycle"})
         passed("the status of every module after turning on one that was off at launch, and a repaired DLL")
+        assert subprocess.run([bundle / "Runtime Test.exe", "-tray-only"], timeout=10).returncode == 0
+        time.sleep(1)
+        assert not app.settings_window(), "Settings opened when the user signed in"
+        passed("starting with Windows leaves a running app alone")
         app.process.kill()
         until("unloaded after a crash", lambda: not loaded(target.pid, bundle))
         assert output.read_text(encoding="utf-8").splitlines()[-1].startswith("unloaded") and target.poll() is None

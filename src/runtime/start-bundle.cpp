@@ -58,6 +58,7 @@ struct TrayHost {
     UINT open_page = RegisterWindowMessageW(open_settings_name);
     UINT module_icon_changed = RegisterWindowMessageW(module_icon_name);
     bool tray_registered = false, quitting = false;
+    bool tray_only = wcsstr(GetCommandLineW(), L" -tray-only"); // Started when the user signed in.
     bool settings_closing = false, reopen_settings = false;
     uint32_t requested_page = 0;
     std::vector<Module> modules;
@@ -87,14 +88,16 @@ struct TrayHost {
     int run(HINSTANCE program) {
         instance.reset(CreateMutexW(nullptr, FALSE, (L"Local\\" + instance_key).c_str()));
         auto error = GetLastError();
-        if (!instance) win_error("Create app instance mutex", error);
-        if (error == ERROR_ALREADY_EXISTS) {
+        // A copy that runs as administrator denies access to an ordinary one.
+        if (!instance && error != ERROR_ACCESS_DENIED) win_error("Create app instance mutex", error);
+        if (!instance || error == ERROR_ALREADY_EXISTS) {
+            if (tray_only) return 0;
             for (int attempt = 0; attempt < 40; ++attempt) {
                 if (auto existing = FindWindowW(host_window_class, instance_key.c_str())) {
                     DWORD pid;
                     GetWindowThreadProcessId(existing, &pid);
                     AllowSetForegroundWindow(pid);
-                    PostMessageW(existing, open_settings_message, 0, 0);
+                    PostMessageW(existing, open_page, 0, 0);
                     return 0;
                 }
                 Sleep(25);
@@ -273,7 +276,9 @@ struct TrayHost {
             return;
         }
         if (!tray_registered) notify(NIM_ADD);
-        if (!tray_registered) open_settings();
+        if (tray_registered) return;
+        if (tray_only) SetTimer(window, icon_timer, 5000, nullptr); // The taskbar may not be ready yet.
+        else open_settings();
     }
 
     // An item in the tray menu can name a module or a group of combined modules.
@@ -606,7 +611,6 @@ struct TrayHost {
                 return 0;
             }
             if (event == WM_COPYDATA) return host->request(*reinterpret_cast<const COPYDATASTRUCT*>(l));
-            if (event == open_settings_message && !host->quitting) { host->open_settings(); return 0; }
             if (event == host->explorer_restarted && !host->quitting) {
                 host->tray_registered = host->module_icon = false;
                 host->update_icon(true);

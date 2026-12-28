@@ -53,7 +53,9 @@ Run the `.exe` in the output folder and keep the `app` folder beside it. The app
 
 - **Home** turns modules on and off and opens their settings. An app with a single module opens straight to its settings.
 - **Advanced**, on each module's page, follows the Advanced tab in Windhawk: debug logging, mod settings as JSON, and, for mods that load into other programs, custom process inclusion and exclusion lists. It can also edit settings as YAML and restart the module.
-- Closing the window leaves the modules running. **Quit** is at the bottom of the sidebar and in the tray menu. In a single-module app it's under **Advanced**.
+- **Startup**, at the bottom of the sidebar, starts the app in the tray when you sign in. **Administrator** lets modules reach programs that run as administrator, without a prompt each time. It's a task in Task Scheduler, so turn it off before you delete the app, and turn it on again if you move or rename the app.
+- Closing the window leaves the modules running. **Quit** is at the bottom of the sidebar and in the tray menu.
+- In a single-module app, both are under **Advanced**, as **Run at startup** and **Quit**.
 - If Explorer crashes repeatedly, the app pauses the modules that load into other programs until you choose **Resume**.
 
 Logs of modules with their own process open from **Show log output**. Inside other programs, modules write to the debug output, which you can view with a tool such as [DebugView](https://learn.microsoft.com/sysinternals/downloads/debugview).
