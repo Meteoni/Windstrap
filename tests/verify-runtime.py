@@ -188,6 +188,16 @@ def verify_tray(app):
     app.close_settings()
     passed("a tool mod opened Settings through the API")
 
+    worker = app.read("tray-menu", "controller.json")["pid"]
+    app.apply("tray-menu", Restart=1)
+    revision = app.read("tray-menu", "settings.json")["revision"]
+    until("restarted worker with the new settings", lambda: app.read("tray-menu", "status.json") | {"pid": 0} ==
+          {"state": "ready", "detail": "header lifecycle", "revision": revision, "pid": 0})
+    assert app.read("tray-menu", "controller.json")["pid"] != worker
+    app.apply("tray-menu", Restart=0)
+    until("module icon after the restart", lambda: app.read("tray-menu", "status.json")["state"] == "reloaded" and not app.has_icon())
+    passed("a tool mod restarted itself for new settings")
+
     app.apply("tray-menu", Hidden=1)
     until("app icon after the module hid its icon", app.has_icon)
     app.apply("tray-menu", Hidden=0)

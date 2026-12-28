@@ -131,7 +131,7 @@ static Json parse_utf8_source(const fs::path& support, std::string_view source, 
     if (!invoke || !release || !info) throw std::runtime_error("Incompatible Windhawk core parser ABI");
     std::unique_ptr<char, decltype(release)> version(info(), release);
     if (!version || std::string_view(version.get()).find(upstream_tag) == std::string_view::npos) {
-        throw std::runtime_error("This kit pins the upstream parser to Windhawk 2.0 alpha 8");
+        throw std::runtime_error(std::string("Windstrap needs the parser from Windhawk ") + upstream_tag);
     }
     if (source.starts_with("\xef\xbb\xbf")) source.remove_prefix(3);
     Json request = {{"command", "parseModSource"}, {"params", {{"source", source}, {"language", language}}}};
@@ -156,7 +156,7 @@ Json kit::parse_source(const fs::path& support, std::string_view source, const s
 SourceTraits kit::source_traits(std::string_view bytes) {
     const auto source = source_as_utf8(bytes);
     SourceTraits traits;
-    traits.injected = source.find("WhTool_ModInit") == source.npos;
+    traits.injected = source.find("WhTool_Mod") == source.npos;
     traits.tray_menu = !traits.injected && source.find("Shell_NotifyIcon") != source.npos && source.find("TrackPopupMenu") != source.npos;
     for (size_t at = 0; traits.tray_menu && (at = source.find("AppendMenu", at)) != source.npos; ++at) {
         auto call = std::string_view(source).substr(at, 400);
@@ -386,6 +386,7 @@ static std::vector<std::wstring> compiler_args(const Architecture& arch, const J
     if (identity == "chrome-ui-tweaks\n1.0.0") args.insert(args.end(), {L"-include", L"optional"});
     if (identity == "classic-explorer-treeview\n1.1.3" || identity == "sysdm-general-tab\n1.1") args.insert(args.end(), {L"-include", L"cmath"});
     if (identity == "ce-disable-process-button-flashing\n1.0.1" || identity == "windows-7-clock-spacing\n1.0.0") args.insert(args.end(), {L"-include", L"vector"});
+    if (identity == "explorer-toolbar-links-item\n1.1.1" || identity == "hide-titlebar-elements\n1.0") args.push_back(L"-DWH_NO_CALLBACK_PROTOTYPES");
     return args;
 }
 
@@ -592,6 +593,9 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
             if (!std::regex_match(id, std::regex("[a-z0-9][a-z0-9-]*")) || !ids.insert(id).second) {
                 throw std::runtime_error("Invalid or duplicate mod ID: " + id);
             }
+            if (std::regex_search(source.text, std::regex(R"(#[ \t]*define[ \t]+WH_TOOL_MOD_HYBRID)"))) {
+                throw std::runtime_error("Hybrid tool mods are not supported");
+            }
             source.targets = architectures(source.parsed.at("metadata"), project.value("arm64", false));
             if (source.targets.empty()) throw std::runtime_error("This mod is only for ARM64 programs. Turn on support for them for the app.");
             listed.push_back({{"id", id}, {"restartLabel", definition.value("restartLabel", "")}});
@@ -771,7 +775,7 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
                     {"metadata", metadata}, {"schema", parsed["initialSettings"]}, {"glyph", definition.value("glyph", default_module_glyph)},
                     {"restartLabel", definition.value("restartLabel", "")}, {"presentation", definition.value("presentation", Json::object())},
                     {"workerLifecycle", injected ? "engine" : modern ? "header" : "legacy"},
-                    {"reload", injected || image.exports.contains("_Z25WhTool_ModSettingsChangedv")},
+                    {"reload", injected || image.exports.contains("_Z25WhTool_ModSettingsChangedv") || image.exports.contains("_Z25WhTool_ModSettingsChangedPi")},
                     {"trayMenu", !injected && image.uses("shell32.dll", "Shell_NotifyIconW") &&
                         (image.uses("user32.dll", "TrackPopupMenu") || image.uses("user32.dll", "TrackPopupMenuEx"))},
                     {"sourceSha256", sha256(source)}, {"dllSha256", hash}, {"dependencies", dependencies},

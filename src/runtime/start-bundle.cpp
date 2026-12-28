@@ -414,6 +414,7 @@ struct TrayHost {
         KillTimer(window, module.index + 1);
         DWORD code = 1;
         GetExitCodeProcess(module.process.get(), &code);
+        if (code == worker_restart_code && !module.stopping) module.stopping = module.restart = true;
         std::string detail = module.stopping ? "" : "Worker exited (" + std::to_string(code) + ")";
         bool failure_reported = false;
         if (!module.stopping) try {

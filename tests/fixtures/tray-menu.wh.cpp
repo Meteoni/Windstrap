@@ -19,6 +19,8 @@
     - command: WM_COMMAND
 - Hidden: false
   $name: Hide the tray icon
+- Restart: false
+  $name: Restart when settings change
 */
 // ==/WindhawkModSettings==
 
@@ -90,7 +92,10 @@ BOOL WhTool_ModInit() {
     thread = CreateThread(nullptr, 0, WindowThread, nullptr, 0, nullptr);
     return TRUE;
 }
-void WhTool_ModSettingsChanged() { PostMessageW(window, update_message, 0, 0); }
+void WhTool_ModSettingsChanged(BOOL* bReload) {
+    *bReload = Wh_GetIntSetting(L"Restart");
+    PostMessageW(window, update_message, 0, 0);
+}
 void WhTool_ModUninit() {
     PostMessageW(window, WM_CLOSE, 0, 0);
     WaitForSingleObject(thread, 3000);

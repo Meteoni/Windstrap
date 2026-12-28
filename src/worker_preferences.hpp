@@ -5,6 +5,9 @@
 #include <optional>
 
 namespace kit {
+// A worker exits with this code when its mod asks to start again with the new settings.
+inline constexpr DWORD worker_restart_code = 0x57524C44;
+
 enum class WorkerLogging { off, errors, mod };
 inline constexpr std::array<std::string_view, 3> worker_logging_keys{"off", "errors", "mod"};
 

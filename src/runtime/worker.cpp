@@ -50,8 +50,11 @@ int wmain(int argc, wchar_t** argv) {
         if (!module) win_error(("Load " + utf8(path.filename().wstring())).c_str(), load_error);
         auto slot = reinterpret_cast<void**>(GetProcAddress(module, "InternalWhModPtr"));
         auto init = reinterpret_cast<BOOL(*)()>(GetProcAddress(module, "_Z14WhTool_ModInitv"));
+        auto after_init = reinterpret_cast<void(*)()>(GetProcAddress(module, "_Z19WhTool_ModAfterInitv"));
+        auto before_uninit = reinterpret_cast<void(*)()>(GetProcAddress(module, "_Z22WhTool_ModBeforeUninitv"));
         auto uninit = reinterpret_cast<void(*)()>(GetProcAddress(module, "_Z16WhTool_ModUninitv"));
         auto settings_changed = reinterpret_cast<void(*)()>(GetProcAddress(module, "_Z25WhTool_ModSettingsChangedv"));
+        auto settings_changed_reload = reinterpret_cast<void(*)(BOOL*)>(GetProcAddress(module, "_Z25WhTool_ModSettingsChangedPi"));
         auto entry = reinterpret_cast<void(*)()>(GetProcAddress(module, "_Z20WhTool_ModEntryPointv"));
         bool modern = GetProcAddress(module, "InternalWhToolModMarker") != nullptr;
         if (!slot || (!modern && !init) || (!modern && entry)) throw std::runtime_error("Expected Windhawk tool-mod exports");
@@ -74,13 +77,14 @@ int wmain(int argc, wchar_t** argv) {
         const auto startup_revision = read_settings();
         context.storage = load_json(context.directory / L"storage.json");
         if (init && !init()) throw std::runtime_error("WhTool_ModInit returned FALSE");
+        if (after_init) after_init();
 
         // Prepare the main-thread queue before the controller can request shutdown.
         MSG message;
         PeekMessageW(&message, nullptr, 0, 0, PM_NOREMOVE);
         DWORD main_thread = GetCurrentThreadId();
         constexpr UINT stop_message = WM_QUIT;
-        std::atomic_bool entry_returned = false;
+        std::atomic_bool entry_returned = false, restart = false;
         auto command = [&](std::string_view line) {
             if (line == "stop") return false;
             if (line.starts_with("logging ")) {
@@ -90,12 +94,20 @@ int wmain(int argc, wchar_t** argv) {
             if (line != "reload" && !line.starts_with("reload ")) return true;
             auto requested = line.size() > 7 ? line.substr(7) : std::string_view{};
             try {
-                if (!settings_changed) {
+                if (!settings_changed && !settings_changed_reload) {
                     report("restart-required", {}, requested);
                     return true;
                 }
                 auto revision = read_settings(requested);
-                settings_changed();
+                BOOL reload = FALSE;
+                if (settings_changed_reload) settings_changed_reload(&reload);
+                else settings_changed();
+                if (reload) {
+                    restart = true;
+                    // The entry point might not return. The host waits this long too when it stops a worker.
+                    std::thread([] { Sleep(6500); ExitProcess(worker_restart_code); }).detach();
+                    return false;
+                }
                 report("reloaded", "Settings callback returned", revision);
             } catch (const std::exception& error) {
                 report("reload-failed", error.what(), requested);
@@ -148,10 +160,11 @@ int wmain(int argc, wchar_t** argv) {
         } else {
             commands();
         }
+        if (before_uninit) before_uninit();
         if (uninit) uninit();
         report("stopped");
         // Keep the DLL and its context live until the process tears down every thread.
-        ExitProcess(0);
+        ExitProcess(restart ? worker_restart_code : 0);
     } catch (const std::exception& error) {
         try { report("failed", error.what()); }
         catch (...) { context.log(error.what(), true); }

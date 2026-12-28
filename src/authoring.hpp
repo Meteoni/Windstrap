@@ -4,8 +4,8 @@
 #include <functional>
 
 namespace kit {
-inline constexpr const char* upstream_tag = "2.0.0-alpha.8";
-inline constexpr const char* upstream_commit = "7413a57a3f964a6e0e11f491f388da103d947a5d";
+inline constexpr const char* upstream_tag = "2.0.0-beta.1";
+inline constexpr const char* upstream_commit = "1b0004cf9099d13b8020672d6130d4809e914a84";
 // The Clang version of the pinned Windhawk release, which bundles are tested with.
 inline constexpr auto tested_compiler = "20.1.3";
 // The clang++.exe in a Windhawk folder, a compiler folder, or its bin folder. Other paths are returned as they are.

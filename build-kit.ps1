@@ -26,7 +26,7 @@ if ($legacyLayout -and $Target -in 'All','Bundler' -and (Test-Path -LiteralPath 
 $app = if ($legacyLayout) { $dist } else { Join-Path $dist 'app' }
 $bundlerEntry = "$build/native/BundlerEntry-standard/Windstrap.exe"
 $kitItems = @('Windstrap.exe','Windstrap.pri','bundler.xaml','Bundle.exe','authoring','runtime','engine','templates','licenses')
-$upstream = '7413a57a3f964a6e0e11f491f388da103d947a5d'
+$upstream = '1b0004cf9099d13b8020672d6130d4809e914a84'
 New-Item -ItemType Directory -Force $deps, $nuget, "$deps/include", $app | Out-Null
 
 function Invoke-Checked([string]$program, [string[]]$arguments) {
@@ -49,8 +49,8 @@ if ($Restore) {
         Get-Pinned 'https://raw.githubusercontent.com/nlohmann/json/v3.12.0/single_include/nlohmann/json.hpp' "$deps/include/json.hpp" AAF127C04CB31C406E5B04A63F1AE89369FCCDE6D8FA7CDDA1ED4F32DFC5DE63
     }
     if (!(Test-Path "$deps/windhawk-$upstream/LICENSE")) {
-        Get-Pinned "https://codeload.github.com/ramensoftware/windhawk/zip/$upstream" "$deps/windhawk.zip" FBD7D66848249412F2DB5AC00E3864A49600A3B1C6C0FAE5E2E1BA1B1A84F53D
-        Expand-Archive -LiteralPath "$deps/windhawk.zip" -DestinationPath $deps -Force
+        Get-Pinned "https://codeload.github.com/ramensoftware/windhawk/zip/$upstream" "$deps/windhawk-$upstream.zip" AFB22D0B54DF3418D9E9A2CDF674834BC6743D8826AC9EB0C5F8BAD4C23D4ADC
+        Expand-Archive -LiteralPath "$deps/windhawk-$upstream.zip" -DestinationPath $deps -Force
     }
     if (!(Test-Path "$deps/libyaml-0.2.5/License")) {
         Get-Pinned 'https://codeload.github.com/yaml/libyaml/zip/refs/tags/0.2.5' "$deps/libyaml.zip" 14605BAA6DFC0C4D3AB943A46A627413C0388736E453B67FE4E90C9683C8CBC8

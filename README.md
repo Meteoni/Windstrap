@@ -64,6 +64,7 @@ Mods that use symbols download them from Microsoft the first time they load, whi
 
 - The app itself is x64. Mods that load into other programs work in 64-bit and 32-bit ones, as far as each mod supports them. **Support ARM64 programs** adds native programs on ARM64 PCs, but hasn't been tested on one yet.
 - Mods that load into other programs can't bring their own extra DLLs.
+- Hybrid tool mods, which run in their own process and inside other programs, aren't supported.
 - UIAccess isn't available. Administrator mode covers most elevated windows.
 - Bundled apps can run alongside each other and Windhawk, but don't run the same mod in more than one of them.
 
@@ -89,7 +90,7 @@ Set `WINDHAWK_KIT_STARTUP_LOG=1` to write a startup trace to `data/winui-startup
 
 ## Build Windstrap from source
 
-You need Git, Visual Studio 2022 Build Tools with the C++ x64/x86 and ARM64 tools, Windows SDK `10.0.26100.0`, and [Windhawk 2.0 alpha 8](https://github.com/ramensoftware/windhawk/releases/tag/2.0.0-alpha.8) for its compiler, settings parser, and symbol DLLs. Run this in the repository root:
+You need Git, Visual Studio 2022 Build Tools with the C++ x64/x86 and ARM64 tools, Windows SDK `10.0.26100.0`, and [Windhawk 2.0 beta 1](https://github.com/ramensoftware/windhawk/releases/tag/2.0.0-beta.1) for its compiler, settings parser, and symbol DLLs. Run this in the repository root:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build-kit.ps1 -Restore

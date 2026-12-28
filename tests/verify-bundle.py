@@ -376,8 +376,9 @@ def main():
     probe_worker(bundle / "app", module["id"], flatten(defaults(module["schema"])), "entry thread matches loader: 1",
                  {"General.Rules[0].Title": "updated"}, "reloaded rule: updated", artifacts=artifacts)
     state = artifacts / "state-header-lifecycle"
-    assert "entry loop returned" in (state / "worker.log").read_text(encoding="utf-8")
-    assert "fixture uninitialized" in (state / "worker.log").read_text(encoding="utf-8")
+    log = (state / "worker.log").read_text(encoding="utf-8")
+    order = [log.index(event) for event in ("fixture after init", "entry thread", "entry loop returned", "fixture before uninit", "fixture uninitialized")]
+    assert order == sorted(order), log
     assert json.loads((state / "storage.json").read_text(encoding="utf-8"))["::wh_select_option::General.Device::first"] == "First device (online)"
     verify_logging(app, artifacts, module)
     invalid_tray = {"leftClick": "none", "rightClick": "menu", "items": [{"action": "toggle", "module": "missing"}]}
@@ -391,6 +392,7 @@ def main():
         (fixture_bytes.replace("#! $min: 0", "#! $min: nope"), "$min"),
         (fixture_bytes.replace("@architecture    x86-64", "@architecture    x86"), "does not allow x64"),
         (fixture_bytes.replace("Wh_Log(L\"fixture uninitialized\");", "Wh_ApplyHookOperations();"), "Unsupported Windhawk API import"),
+        (fixture_bytes.replace("#include <windhawk_tool_mod.h>", "#define WH_TOOL_MOD_HYBRID\n#include <windhawk_tool_mod.h>"), "Hybrid tool mods are not supported"),
     ):
         bad_source.write_text(changed, encoding="utf-8")
         build(kit, artifacts, fixture_project, expected)

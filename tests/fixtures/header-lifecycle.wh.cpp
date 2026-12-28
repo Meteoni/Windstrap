@@ -77,4 +77,6 @@ void WhTool_ModSettingsChanged() {
     Wh_FreeStringSetting(title);
 }
 
+void WhTool_ModAfterInit() { Wh_Log(L"fixture after init"); }
+void WhTool_ModBeforeUninit() { Wh_Log(L"fixture before uninit"); }
 void WhTool_ModUninit() { Wh_Log(L"fixture uninitialized"); }
