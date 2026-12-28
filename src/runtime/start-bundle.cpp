@@ -117,6 +117,10 @@ struct TrayHost {
             0, 0, 0, 0, nullptr, nullptr, program, this);
         if (!window) win_error("Create tray host window");
 
+        // Let the tray menu follow the dark theme. Windhawk uses the same undocumented function, SetPreferredAppMode(AllowDark).
+        if (auto theme = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) {
+            if (auto set_mode = reinterpret_cast<int(WINAPI*)(int)>(GetProcAddress(theme, MAKEINTRESOURCEA(135)))) set_mode(1);
+        }
         icon = LoadIconW(program, MAKEINTRESOURCEW(101));
         if (!icon) icon = LoadIconW(nullptr, IDI_APPLICATION);
         // Mods in ordinary processes must still reach an app that runs as administrator.
@@ -341,6 +345,7 @@ struct TrayHost {
                 auto label = tray.value("settingsLabel", "");
                 arguments.push_back(std::to_wstring(reinterpret_cast<ULONG_PTR>(window)));
                 arguments.push_back(label.empty() ? name + L" settings" : wide(label));
+                arguments.push_back(wide(tray.value("settingsAt", "bottom")));
             }
             auto child = launch(runtime / L"Worker.exe", arguments, runtime,
                 input.get(), output.get(), CREATE_NO_WINDOW | CREATE_SUSPENDED);

@@ -254,6 +254,7 @@ def verify_combined(kit, artifacts):
         ({"groups": [{**group, "modules": ["tray-menu", "missing"]}]}, "Combined module is not included"),
         ({"groups": [group, {**group, "id": "group:again"}]}, "A module can only be combined once"),
         ({"tray": {**project["tray"], "settingsIn": "header-lifecycle"}}, "doesn't open a tray menu"),
+        ({"tray": {**project["tray"], "settingsAt": "middle"}}, "at the top or bottom"),
     ):
         build(kit, artifacts, {**project, **change}, expected)
         assert digest(catalog_file) == published

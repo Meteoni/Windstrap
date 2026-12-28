@@ -13,7 +13,10 @@
       </StackPanel>
       <StackPanel x:Name="Commands" Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Top" Margin="0,3,0,0"/>
     </Grid>
-    <ScrollViewer x:Name="PageScroll" Grid.Row="1" VerticalScrollBarVisibility="Auto">
+    <Grid x:Name="Body" Grid.Row="1">
+    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+    <Border x:Name="SidePane" Grid.Column="1"/>
+    <ScrollViewer x:Name="PageScroll" VerticalScrollBarVisibility="Auto">
       <Grid MaxWidth="1000" Margin="0,0,4,1">
         <StackPanel x:Name="Page" Spacing="6"/>
         <StackPanel x:Name="AppPage" Spacing="6">
@@ -91,6 +94,7 @@
         </StackPanel>
       </Grid>
     </ScrollViewer>
+    </Grid>
     <Grid x:Name="EmptyState" Grid.RowSpan="2" Visibility="Collapsed">
       <Rectangle RadiusX="7" RadiusY="7" Stroke="{ThemeResource ControlStrongStrokeColorDefaultBrush}"
                  StrokeThickness="1" StrokeDashArray="4,3" IsHitTestVisible="False"/>

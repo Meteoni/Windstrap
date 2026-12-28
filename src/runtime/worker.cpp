@@ -8,8 +8,8 @@
 using namespace kit;
 
 int wmain(int argc, wchar_t** argv) {
-    if (argc != 3 && argc != 5) {
-        fputs("Usage: Worker.exe <module.dll> <state directory> [<host window> <Settings menu label>]\n", stderr);
+    if (argc != 3 && argc != 6) {
+        fputs("Usage: Worker.exe <module.dll> <state directory> [<host window> <Settings menu label> <top|bottom>]\n", stderr);
         return 2;
     }
     ModContext context;
@@ -56,8 +56,8 @@ int wmain(int argc, wchar_t** argv) {
         bool modern = GetProcAddress(module, "InternalWhToolModMarker") != nullptr;
         if (!slot || (!modern && !init) || (!modern && entry)) throw std::runtime_error("Expected Windhawk tool-mod exports");
         *slot = &context;
-        if (argc == 5) {
-            TrayMenu::attach(module, path.stem().wstring(), reinterpret_cast<HWND>(std::stoull(argv[3])), argv[4]);
+        if (argc == 6) {
+            TrayMenu::attach(module, path.stem().wstring(), reinterpret_cast<HWND>(std::stoull(argv[3])), argv[4], argv[5] == std::wstring_view(L"top"));
         }
 
         auto read_settings = [&](std::string_view expected = {}) {

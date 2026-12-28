@@ -27,9 +27,9 @@ Open a module's page and use **Combine with** to show several modules as one. Th
 
 ### Tray icon
 
-The **Tray icon** page sets what a left or right click does and what the menu contains.
+The **Tray icon** page shows the menu as users will see it. Drag items into it, drag them around to reorder them, and drag them out to remove them. Clicking an item in **Add to menu** adds it too. Select an item to change its label or module, or the app's icon to set what a left or right click does. With the keyboard, Ctrl+Up and Ctrl+Down move the selected item and Delete removes it.
 
-If a mod already has a tray icon, the app doesn't need a second one. Under **Open Settings from**, choose **A module's tray menu** and Windstrap adds a Settings item to that mod's own menu. The mod's code stays the same. The app's own icon comes back whenever the module's icon isn't there, for example while the module is off.
+If a mod already has a tray icon, the app doesn't need a second one. Drag **Settings** onto that mod's icon and Windstrap adds it to the mod's own menu, at the top or bottom. The mod's code stays the same. The app's own icon comes back whenever the module's icon isn't there, for example while the module is off.
 
 This works for mods that run in their own process and show a standard Windows popup menu.
 
@@ -63,7 +63,7 @@ Mods that use symbols download them from Microsoft the first time they load, whi
 - x64 only. 32-bit programs and native ARM64 programs aren't supported.
 - Mods that load into other programs can't bring their own extra DLLs.
 - UIAccess isn't available. Administrator mode covers most elevated windows.
-- A bundled app can run alongside Windhawk, but don't run the same mod in both.
+- Bundled apps can run alongside each other and Windhawk, but don't run the same mod in more than one of them.
 
 ## Command line
 
@@ -78,7 +78,7 @@ A profile is a JSON project file, and the command-line bundler builds the same f
 - Paths are relative to the project file unless absolute.
 - `compiler` in the project or the `WINDSTRAP_COMPILER` environment variable selects the compiler.
 - `administrator` and `exportWindhawk` match the options on the **App** page. **Export Windhawk files** writes the matching source and DLLs to a separate folder, for use in Windhawk.
-- `groups` combines modules, and `tray.settingsIn` adds Settings to a module's tray menu. See [combined-demo.json](examples/combined-demo.json).
+- `groups` combines modules, and `tray.settingsIn` adds Settings to a module's tray menu, at the bottom unless `tray.settingsAt` is `top`. See [combined-demo.json](examples/combined-demo.json).
 - `presentation.sections` and `presentation.fields` arrange and label settings by their original key, and `defaults` changes their defaults. See [desktop-tools.json](examples/desktop-tools.json).
 
 Windstrap keeps its profiles, compiler choice, and build logs in `data` beside `Windstrap.exe`. Bundles go to `Documents\Windstrap Bundles` by default. Bundling again keeps `data` and any files you added, and stops if a file it needs to write would replace one of yours. A failed build leaves the previous app usable.

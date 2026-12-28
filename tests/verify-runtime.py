@@ -4,6 +4,7 @@ This shows real tray icons and Settings windows for about a minute. Injected mod
 """
 
 import argparse
+import concurrent.futures
 import ctypes as C
 import ctypes.wintypes as W
 import importlib.util
@@ -266,6 +267,46 @@ def verify_engine(app, target, output, bundle):
     passed("two reported Explorer crashes paused injected mods until they were resumed")
 
 
+def verify_two_apps(kit, artifacts, executable):
+    """Two apps hook the same function of one program, and the first to start also quits first."""
+    probe = (ROOT / "tests/fixtures/injected-probe.wh.cpp").read_text(encoding="utf-8")
+
+    def build(answer):
+        folder = artifacts / f"app-{answer}"
+        folder.mkdir()
+        source = folder / f"probe-{answer}.wh.cpp"
+        source.write_text(probe.replace("injected-probe", f"probe-{answer}").replace("Answer: 1234", f"Answer: {answer}"), encoding="utf-8")
+        return pipeline.build(kit, folder, {"version": 1, "appId": str(uuid.uuid4()), "name": f"App {answer}",
+                                            "output": str(folder / "app"), "modules": [{"source": str(source)}]})
+
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        bundles = list(pool.map(build, (1111, 2222)))
+    output = artifacts / "two-apps.txt"
+    target = subprocess.Popen([executable, "/k"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                              env=os.environ | {"WINDSTRAP_PROBE_OUTPUT": str(output)}, creationflags=subprocess.CREATE_NO_WINDOW)
+    apps = []
+    event = lambda text: until(text, lambda: output.read_text(encoding="utf-8").splitlines()[-1].startswith(text))
+    try:
+        for bundle, answer in zip(bundles, (1111, 2222)):
+            apps.append(App(bundle, f"App {answer}"))
+            event(f"loaded answer={answer}")
+        assert all(loaded(target.pid, bundle) for bundle in bundles)
+        assert apps[0].ask(QUIT) == 1
+        until("first app unloaded", lambda: not loaded(target.pid, bundles[0]))
+        apps[1].apply("probe-2222", Label="still here")
+        event("changed answer=2222 label=[still here]")
+        assert apps[1].ask(QUIT) == 1
+        until("second app unloaded", lambda: not loaded(target.pid, bundles[1]))
+        event("unloaded answer=")
+        assert "2222" not in output.read_text(encoding="utf-8").splitlines()[-1] and target.poll() is None
+        passed("two apps shared a program and a hooked function, and quit in the order they started")
+    finally:
+        for app in apps:
+            if app.process.poll() is None:
+                app.process.kill()
+        target.kill()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kit", nargs="?", type=pathlib.Path, default=ROOT / "dist" / "Windstrap")
@@ -304,8 +345,16 @@ def main():
         until("unloaded after quitting", lambda: not loaded(target.pid, bundle))
         passed("quitting unloaded everything from the target")
 
+        catalog["tray"]["settingsAt"] = "top"
+        pipeline.write_json(bundle / "app/resources/app-catalog.json", catalog)
         app = App(bundle, "Runtime Test")
         until("second start", lambda: output.read_text(encoding="utf-8").splitlines()[-1].startswith("loaded"))
+        until("module icon", lambda: "icon 1: 1" in (app.data / "tray-menu" / "worker.log").read_text(encoding="utf-8") and not app.has_icon())
+        labels = click(app, [DOWN, ENTER])
+        assert labels == ["App settings", "", "Say &hello", "", "Mod settings\tF2"], labels
+        until("Settings from the first item", app.settings_window)
+        app.close_settings()
+        passed("Settings item at the top of the module's menu")
         app.process.kill()
         until("unloaded after a crash", lambda: not loaded(target.pid, bundle))
         assert output.read_text(encoding="utf-8").splitlines()[-1].startswith("unloaded") and target.poll() is None
@@ -316,6 +365,7 @@ def main():
         if app and app.process.poll() is None:
             app.process.kill()
         target.kill()
+    verify_two_apps(kit, artifacts, executable)
     print("All runtime checks passed")
 
 

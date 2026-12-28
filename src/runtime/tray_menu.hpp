@@ -21,6 +21,7 @@ class TrayMenu {
     };
     static inline HWND host;
     static inline std::wstring label;
+    static inline bool at_top = false;
     static inline WPARAM module;
     static inline UINT open_message, icon_message;
     static inline std::mutex mutex;
@@ -88,8 +89,8 @@ class TrayMenu {
         while (GetMenuState(menu, id, MF_BYCOMMAND) != UINT(-1) || GetMenuState(menu, id - 1, MF_BYCOMMAND) != UINT(-1)) id -= 2;
         MENUITEMINFOW separator{sizeof(separator), MIIM_FTYPE | MIIM_ID, MFT_SEPARATOR};
         separator.wID = id - 1;
-        InsertMenuItemW(menu, UINT(-1), TRUE, &separator);
-        AppendMenuW(menu, MF_STRING, id, label.c_str());
+        InsertMenuItemW(menu, at_top ? 0 : UINT(-1), TRUE, &separator);
+        InsertMenuW(menu, at_top ? 0 : UINT(-1), MF_BYPOSITION | MF_STRING, id, label.c_str());
         UINT command = open(flags | TPM_RETURNCMD);
         DWORD error = GetLastError();
         DeleteMenu(menu, id, MF_BYCOMMAND);
@@ -133,9 +134,10 @@ class TrayMenu {
     }
 
 public:
-    static void attach(HMODULE image, std::wstring_view module_id, HWND app, std::wstring caption) {
+    static void attach(HMODULE image, std::wstring_view module_id, HWND app, std::wstring caption, bool top) {
         host = app;
         label = std::move(caption);
+        at_top = top;
         module = module_key(module_id);
         open_message = RegisterWindowMessageW(open_settings_name);
         icon_message = RegisterWindowMessageW(module_icon_name);

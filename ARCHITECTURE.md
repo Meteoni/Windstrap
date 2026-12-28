@@ -56,7 +56,7 @@ Use the project’s immutable app ID to identify its published files when rebund
 
 The tray host loads the engine and drives its global hook session, as Windhawk's own app does. The rest of Windhawk's app isn't included. The host writes the INI files the engine already reads, under `data/engine`, from the module's saved settings and preferences. The engine watches those files, so loaded mods pick up changes on their own.
 
-- **Sharing a process with Windhawk.** The patch makes two changes. The per-process session semaphore also includes the engine's module address, so two engines don't block each other. Mods load under an activation context (`mod-imports.manifest`) that binds their `windhawk.dll` import to the engine beside it rather than another one with the same name.
+- **Sharing a process with Windhawk or another bundled app.** The patch makes two changes. The per-process session semaphore also includes the engine's module address, so two engines don't block each other. Mods load under an activation context (`mod-imports.manifest`) that binds their `windhawk.dll` import to the engine beside it rather than another one with the same name.
 - **Scope.** The engine only enters the processes that enabled modules name. Its app-wide include list overrides its built-in protection of critical processes and games, so a pattern such as `*` never goes in that list. When a module uses a pattern, the app-wide exclude list is emptied instead, which is Windhawk's default behavior with its protections in place.
 - **Updating a module.** Windows locks a loaded DLL, so each build is installed under a file name that includes its hash. Old ones are removed when the app next starts.
 - **Crashes.** The host watches for the same Explorer crash event as Windhawk's crash monitor. Two crashes within a minute unload all injected mods until the user resumes them.
@@ -70,6 +70,7 @@ To move to a newer Windhawk version, change the pinned commit in `build-kit.ps1`
 - `WINDSTRAP` is defined and [windstrap_api.h](src/windstrap_api.h) is included only for sources that mention it. Such a mod gets a second DLL without them for the Windhawk export, and the catalog records both hashes.
 - `Windstrap_OpenSettings` finds the tray host by the folder its own DLL was loaded from, then posts it a registered message.
 - `tray.settingsIn` puts Settings in a tool mod's own tray menu. The worker redirects that DLL's imports of `Shell_NotifyIconW` and `TrackPopupMenu(Ex)`, and adds the item only to a menu opened by a click on the mod's icon. Menus that report items by position are left alone. The host hides its own icon while the module's is showing.
+- The host's tray menu follows the dark theme through the same undocumented `uxtheme` function as Windhawk's. Modules draw their own menus as they would in Windhawk. The Bundler's preview ([tray_editor.hpp](src/ui/tray_editor.hpp)) uses the sizes and colors measured from native Windows 11 menus.
 
 ## Privileges
 

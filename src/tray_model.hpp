@@ -30,6 +30,9 @@ inline Json tray_definition(const Json& project, const Json& modules) {
     if (auto id = tray.value("settingsIn", ""); !id.empty() && !included(modules, id)) {
         throw std::runtime_error("Select an included module for the Settings menu item");
     }
+    if (auto place = tray.value("settingsAt", "bottom"); place != "top" && place != "bottom") {
+        throw std::runtime_error("The Settings menu item can be at the top or bottom");
+    }
     if (!tray.at("items").is_array()) throw std::runtime_error("Tray menu items must be an ordered list");
     for (const auto& item : tray.at("items")) {
         auto action = item.at("action").get<std::string>();

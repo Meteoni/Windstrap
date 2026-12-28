@@ -418,14 +418,6 @@ struct SettingsWindow {
     FrameworkElement grouping(ModulePage& page, std::string path, std::wstring_view title, StackPanel contents, bool initially_collapsed);
 };
 
-static fire_and_forget show_image(ContentPresenter target, fs::path image) {
-    auto fallback = target.Content();
-    try {
-        auto icon = co_await load_module_icon(std::move(image));
-        if (target.Content() == fallback) target.Content(sidebar_icon({}, icon.Source()));
-    } catch (const hresult_error&) {} // Keep the glyph if the bundled image is unavailable.
-}
-
 FrameworkElement SettingsWindow::grouping(ModulePage& module, std::string path, std::wstring_view title, StackPanel contents, bool initially_collapsed) {
     Expander section;
     section.Header(box_value(hstring(title)));

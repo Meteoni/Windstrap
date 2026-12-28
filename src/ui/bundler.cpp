@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
-#include "ui.hpp"
+#include "tray_editor.hpp"
 #include "window_state.hpp"
 #include "../authoring.hpp"
 #include "../tray_model.hpp"
 #include <cmath>
 #include <cwctype>
 #include <functional>
+#include <limits>
 #include <map>
 #include <optional>
 #include <sstream>
@@ -80,16 +81,7 @@ struct BundlerWindow {
     std::wstring build_error;
     DropDownButton profile;
     std::shared_ptr<void> preview;
-    struct TrayEditor {
-        Json draft, modules, groups, saved;
-        std::vector<std::pair<std::string, std::wstring>> targets;
-        RadioButtons entry_point;
-        ComboBox menu_owner{nullptr}, left{nullptr}, right{nullptr};
-        TextBox menu_label;
-        StackPanel rows;
-        TextBlock error;
-    };
-    std::optional<TrayEditor> tray;
+    std::shared_ptr<TrayEditor> tray;
     static constexpr auto app_page = "app", tray_page = "tray";
 
     BundlerWindow() {
@@ -191,12 +183,14 @@ struct BundlerWindow {
         named<Button>(view, L"AddMods").Click([this](auto&&, auto&&) { add_mods(); });
         auto target = view;
         target.DragOver([this](auto&&, DragEventArgs const& event) {
+            if (tray && tray->drag_outside(event)) return;
             if (!busy && event.DataView().Contains(Windows::ApplicationModel::DataTransfer::StandardDataFormats::StorageItems())) {
                 event.AcceptedOperation(Windows::ApplicationModel::DataTransfer::DataPackageOperation::Copy);
                 event.DragUIOverride().Caption(L"Add mods to Windstrap");
             }
         });
         target.Drop([this](auto&&, DragEventArgs event) -> fire_and_forget {
+            if (tray && tray->drop_outside()) co_return;
             if (busy || !event.DataView().Contains(Windows::ApplicationModel::DataTransfer::StandardDataFormats::StorageItems())) co_return;
             auto deferral = event.GetDeferral();
             try {
@@ -633,20 +627,6 @@ struct BundlerWindow {
 
     using Owner = std::function<Json*()>; // The project entry an editor changes, or null once it is gone.
 
-    static fire_and_forget show_image(ContentPresenter target, fs::path path) {
-        auto fallback = target.Content();
-        try {
-            auto image = co_await load_module_icon(std::move(path));
-            if (target.Content() == fallback) target.Content(sidebar_icon({}, image.Source()));
-        } catch (const hresult_error&) {}
-    }
-    static fire_and_forget show_image(NavigationViewItem target, fs::path path) {
-        auto fallback = target.Icon();
-        try {
-            auto image = co_await load_module_icon(std::move(path));
-            if (target.Icon() == fallback) target.Icon(sidebar_icon({}, image.Source()));
-        } catch (const hresult_error&) {}
-    }
     fs::path image_path(const Json& entry) const {
         const auto image = entry.value("icon", "");
         return image.empty() ? fs::path() : (project_path.parent_path() / wide(image)).lexically_normal();
@@ -717,6 +697,8 @@ struct BundlerWindow {
         commands.Children().Clear();
         preview.reset();
         tray.reset();
+        named<Border>(view, L"SidePane").Child(nullptr);
+        named<Grid>(view, L"Body").MaxWidth(page == tray_page ? 1000 : std::numeric_limits<double>::infinity());
         auto show = [&](const hstring& title, const std::wstring& detail = {}) {
             named<TextBlock>(view, L"PageTitle").Text(title);
             auto line = named<TextBlock>(view, L"PageDetail");
@@ -1216,230 +1198,37 @@ struct BundlerWindow {
         return flyout;
     }
 
-    using Choices = std::vector<std::pair<std::string, std::wstring>>;
-    static ComboBox combo(std::wstring_view name, const Choices& choices, const std::string& selected) {
-        ComboBox control;
-        set_accessible_name(control, name);
-        control.PlaceholderText(name);
-        control.HorizontalAlignment(HorizontalAlignment::Stretch);
-        for (const auto& [key, title] : choices) {
-            ComboBoxItem item;
-            item.Content(box_value(title));
-            item.Tag(box_value(label(key)));
-            control.Items().Append(item);
-            if (key == selected) control.SelectedItem(item);
-        }
-        return control;
-    }
-    static std::string selection(ComboBox const& control) {
-        auto item = control.SelectedItem().try_as<ComboBoxItem>();
-        return item ? text(unbox_value<hstring>(item.Tag())) : "";
-    }
-
-    void save_tray() {
-        if (!tray) return;
-        auto draft = tray->draft;
-        draft["leftClick"] = selection(tray->left);
-        draft["rightClick"] = selection(tray->right);
-        draft.erase("settingsIn");
-        draft.erase("settingsLabel");
-        if (tray->entry_point.SelectedIndex() == 1) {
-            draft["settingsIn"] = selection(tray->menu_owner);
-            if (!tray->menu_label.Text().empty()) draft["settingsLabel"] = text(tray->menu_label.Text());
-        }
-        try {
-            auto checked = tray_definition({{"tray", draft}, {"groups", tray->groups}}, tray->modules);
-            tray->error.Text(L"");
-            // Leave an untouched tray out of the project so it keeps following the modules.
-            if (checked == tray->saved) return;
-            project["tray"] = tray->saved = std::move(checked);
-            save_project();
-        } catch (const std::exception& failure) { tray->error.Text(wide(failure.what())); }
-    }
-
-    void render_tray_items() {
-        static const Choices actions{{"settings", L"Open Settings"}, {"restart", L"Restart module"},
-            {"toggle", L"Enable / Disable module"}, {"separator", L"Separator"}, {"quit", L"Quit app"}};
-        auto& items = tray->draft.at("items");
-        tray->rows.Children().Clear();
-        for (size_t index = 0; index < items.size(); ++index) {
-            const auto& item = items[index];
-            Grid fields;
-            ColumnDefinition action_column, module_column, label_column, controls_column;
-            controls_column.Width({0, GridUnitType::Auto});
-            for (auto column : {action_column, module_column, label_column, controls_column}) fields.ColumnDefinitions().Append(column);
-            fields.ColumnSpacing(6);
-            auto action = combo(L"Action", actions, item.value("action", ""));
-            auto module = combo(L"Module", tray->targets, item.value("module", ""));
-            TextBox caption;
-            set_accessible_name(caption, L"Label");
-            caption.PlaceholderText(L"Label (optional)");
-            caption.Text(label(item.value("label", "")));
-            auto show_fields = [module, caption](const std::string& value) {
-                const bool targeted = value == "restart" || value == "toggle";
-                module.Visibility(targeted ? Visibility::Visible : Visibility::Collapsed);
-                caption.Visibility(value == "separator" ? Visibility::Collapsed : Visibility::Visible);
-                Grid::SetColumn(caption, targeted ? 2 : 1);
-                Grid::SetColumnSpan(caption, targeted ? 1 : 2);
-            };
-            show_fields(item.value("action", ""));
-            auto change = [this, index](const char* key, std::string value) {
-                if (!tray || index >= tray->draft["items"].size()) return;
-                tray->draft["items"][index][key] = std::move(value);
-                save_tray();
-            };
-            action.SelectionChanged([show_fields, change, module](auto const& sender, auto&&) {
-                const auto selected = selection(sender.template as<ComboBox>());
-                if ((selected == "restart" || selected == "toggle") && module.SelectedIndex() < 0) module.SelectedIndex(0);
-                show_fields(selected);
-                change("action", selected);
-            });
-            module.SelectionChanged([change](auto const& sender, auto&&) { change("module", selection(sender.template as<ComboBox>())); });
-            caption.TextChanged([change](auto const& sender, auto&&) { change("label", text(sender.template as<TextBox>().Text())); });
-            for (FrameworkElement control : {action.as<FrameworkElement>(), module.as<FrameworkElement>(), caption.as<FrameworkElement>()}) control.VerticalAlignment(VerticalAlignment::Center);
-            fields.Children().Append(action);
-            Grid::SetColumn(module, 1);
-            fields.Children().Append(module);
-            fields.Children().Append(caption);
-            StackPanel controls;
-            controls.Orientation(Orientation::Horizontal);
-            controls.Spacing(4);
-            for (int direction : {-1, 1, 0}) {
-                add_icon_command(controls, direction < 0 ? "\xEE\x9D\x8A" : direction > 0 ? "\xEE\x9D\x8B" : "\xEE\x9D\x8D",
-                    direction < 0 ? L"Move up" : direction > 0 ? L"Move down" : L"Remove", [this, index, direction] {
-                        auto& items = tray->draft["items"];
-                        if (direction) std::swap(items[index], items[index + direction]);
-                        else items.erase(items.begin() + index);
-                        render_tray_items();
-                        save_tray();
-                    }, direction == 0 || (direction < 0 ? index > 0 : index + 1 < items.size()));
-            }
-            Grid::SetColumn(controls, 3);
-            fields.Children().Append(controls);
-            tray->rows.Children().Append(card(fields, {10, 8, 10, 8}));
-        }
-    }
-
     void render_tray(StackPanel const& body) {
-        auto& editor = tray.emplace();
-        editor.modules = Json::array();
-        Choices menu_owners;
-        std::map<std::string, std::vector<std::string>> menu_items;
+        Json modules = Json::array();
+        Choices targets;
+        std::vector<TrayEditor::Icon> icons{{"", wide(project.value("name", "")), default_module_glyph,
+            project.value("icon", "").empty() ? root / L"authoring/default.ico" : image_path(project), {}}};
         for (size_t index = 0; index < parsed_sources.size(); ++index) {
             const auto id = module_id(index);
             if (id.empty()) continue;
-            editor.modules.push_back({{"id", id}, {"restartLabel", project["modules"][index].value("restartLabel", "")}});
-            editor.targets.emplace_back(id, wide(module_name(index)));
+            const auto& module = project["modules"][index];
+            modules.push_back({{"id", id}, {"restartLabel", module.value("restartLabel", "")}});
+            targets.emplace_back(id, wide(module_name(index)));
             const auto& traits = parsed_sources[index]["traits"];
             if (!traits.value("trayMenu", false)) continue;
-            menu_owners.push_back(editor.targets.back());
-            menu_items[id] = traits["menuItems"].get<std::vector<std::string>>();
+            icons.push_back({id, targets.back().second, module.value("glyph", default_module_glyph), image_path(module),
+                traits["menuItems"].get<std::vector<std::string>>()});
         }
-        editor.groups = project.value("groups", Json::array());
-        for (const auto& group : editor.groups) editor.targets.emplace_back(group.at("id").get<std::string>(), wide(group.value("name", "")));
-        editor.draft = project.contains("tray") ? project.at("tray") : tray_definition(Json::object(), editor.modules);
-        try { editor.saved = tray_definition({{"tray", editor.draft}, {"groups", editor.groups}}, editor.modules); }
-        catch (const std::exception&) {} // The first change reports what is wrong.
-
-        // Modules with a tray menu of their own can hold the way into Settings.
-        StackPanel own_icon, in_menu;
-        own_icon.Spacing(6);
-        in_menu.Spacing(6);
-        const auto chosen_owner = editor.draft.value("settingsIn", "");
-        editor.entry_point.Items().Append(box_value(L"The app's own tray icon"));
-        editor.entry_point.Items().Append(box_value(L"A module's tray menu"));
-        editor.entry_point.SelectedIndex(chosen_owner.empty() ? 0 : 1);
-        set_accessible_name(editor.entry_point, L"Open Settings from");
-        editor.menu_owner = combo(L"Module", menu_owners, chosen_owner.empty() && !menu_owners.empty() ? menu_owners.front().first : chosen_owner);
-        editor.menu_owner.MinWidth(280);
-        set_accessible_name(editor.menu_label, L"Menu item");
-        editor.menu_label.Width(280);
-        editor.menu_label.PlaceholderText(label(project.value("name", "") + " settings"));
-        editor.menu_label.Text(label(editor.draft.value("settingsLabel", "")));
-        in_menu.Children().Append(setting_card(L"Module", {}, editor.menu_owner));
-        in_menu.Children().Append(setting_card(L"Menu item", {}, editor.menu_label));
-        StackPanel lines;
-        Border frame;
-        frame.Background(theme_brush(L"SolidBackgroundFillColorQuarternaryBrush"));
-        frame.BorderBrush(theme_brush(L"ControlStrongStrokeColorDefaultBrush"));
-        frame.BorderThickness({1, 1, 1, 1});
-        frame.CornerRadius({7, 7, 7, 7});
-        frame.Padding({4, 4, 4, 4});
-        frame.Margin({0, 10, 0, 0});
-        frame.HorizontalAlignment(HorizontalAlignment::Center);
-        frame.MinWidth(230);
-        frame.Child(lines);
-        set_accessible_name(frame, L"Menu preview");
-        in_menu.Children().Append(frame);
-        auto show_menu = [this, lines, menu_items] {
-            if (!tray) return;
-            lines.Children().Clear();
-            auto line = [&](std::wstring_view caption, bool added) {
-                if (caption.empty()) {
-                    Border separator;
-                    separator.Height(1);
-                    separator.Margin({0, 3, 0, 3});
-                    separator.Background(theme_brush(L"DividerStrokeColorDefaultBrush"));
-                    lines.Children().Append(separator);
-                    return;
-                }
-                Border row;
-                row.Padding({12, 5, 12, 6});
-                row.CornerRadius({4, 4, 4, 4});
-                auto text = paragraph(caption);
-                text.Foreground(theme_brush(added ? L"TextOnAccentFillColorPrimaryBrush" : L"TextFillColorSecondaryBrush"));
-                if (added) row.Background(theme_brush(L"AccentFillColorDefaultBrush"));
-                row.Child(text);
-                lines.Children().Append(row);
-            };
-            auto found = menu_items.find(selection(tray->menu_owner));
-            auto known = found == menu_items.end() ? std::vector<std::string>{} : found->second;
-            auto repeated = std::ranges::unique(known, [](const auto& left, const auto& right) { return left.empty() && right.empty(); });
-            known.erase(repeated.begin(), repeated.end());
-            while (!known.empty() && known.back().empty()) known.pop_back();
-            constexpr size_t shown = 6;
-            for (size_t index = 0; index < (std::min)(known.size(), shown); ++index) line(wide(known[index]), false);
-            if (known.empty() || known.size() > shown) line(L"…", false);
-            line({}, false);
-            line(tray->menu_label.Text().empty() ? tray->menu_label.PlaceholderText() : tray->menu_label.Text(), true);
+        const auto groups = project.value("groups", Json::array());
+        for (const auto& group : groups) targets.emplace_back(group.at("id").get<std::string>(), wide(group.value("name", "")));
+        auto draft = project.contains("tray") ? project.at("tray") : tray_definition(Json::object(), modules);
+        auto save = [this, modules, groups, saved = draft](const Json& changed) mutable -> std::wstring {
+            try {
+                auto checked = tray_definition({{"tray", changed}, {"groups", groups}}, modules);
+                // Leave an untouched tray out of the project so it keeps following the modules.
+                if (checked == saved) return {};
+                project["tray"] = saved = std::move(checked);
+                save_project();
+                return {};
+            } catch (const std::exception& error) { return wide(error.what()); }
         };
-        show_menu();
-        auto show_entry_point = [this, own_icon, in_menu] {
-            const bool inside = tray && tray->entry_point.SelectedIndex() == 1;
-            in_menu.Visibility(inside ? Visibility::Visible : Visibility::Collapsed);
-            own_icon.Visibility(inside ? Visibility::Collapsed : Visibility::Visible);
-        };
-        show_entry_point();
-        editor.entry_point.SelectionChanged([this, show_entry_point](auto&&, auto&&) { show_entry_point(); save_tray(); });
-        editor.menu_owner.SelectionChanged([this, show_menu](auto&&, auto&&) { show_menu(); save_tray(); });
-        editor.menu_label.TextChanged([this, show_menu](auto&&, auto&&) { show_menu(); save_tray(); });
-        if (!menu_owners.empty()) body.Children().Append(setting_card(L"Open Settings from", {}, nullptr, editor.entry_point));
-        body.Children().Append(in_menu);
-        body.Children().Append(own_icon);
-
-        const Choices clicks{{"settings", L"Open Settings"}, {"menu", L"Show tray menu"}, {"none", L"Do nothing"}};
-        editor.left = combo(L"Left click", clicks, editor.draft.value("leftClick", "settings"));
-        editor.right = combo(L"Right click", clicks, editor.draft.value("rightClick", "menu"));
-        for (auto control : {editor.left, editor.right}) {
-            control.MinWidth(180);
-            control.SelectionChanged([this](auto&&, auto&&) { save_tray(); });
-        }
-        own_icon.Children().Append(setting_card(L"Left click", {}, editor.left));
-        own_icon.Children().Append(setting_card(L"Right click", {}, editor.right));
-        auto title = heading(L"Tray menu", 18);
-        title.Margin({1, 10, 0, 0});
-        own_icon.Children().Append(title);
-        editor.rows.Spacing(6);
-        render_tray_items();
-        own_icon.Children().Append(editor.rows);
-        own_icon.Children().Append(button(L"Add item", [this] {
-            tray->draft["items"].push_back({{"action", "settings"}});
-            render_tray_items();
-            save_tray();
-        }));
-        editor.error.TextWrapping(TextWrapping::Wrap);
-        editor.error.Foreground(theme_brush(L"SystemFillColorCriticalBrush"));
-        body.Children().Append(editor.error);
+        tray = std::make_shared<TrayEditor>(std::move(draft), std::move(targets), std::move(icons), std::move(save));
+        tray->show(named<Grid>(view, L"Body"), named<Border>(view, L"SidePane"), body);
     }
 
     void build() {

@@ -226,6 +226,22 @@ inline Windows::Foundation::IAsyncOperation<ImageIcon> load_module_icon(fs::path
     co_return icon;
 }
 
+// Replace a glyph with an image once it has loaded, unless something else took its place meanwhile.
+inline fire_and_forget show_image(ContentPresenter target, fs::path path) {
+    auto fallback = target.Content();
+    try {
+        auto image = co_await load_module_icon(std::move(path));
+        if (target.Content() == fallback) target.Content(sidebar_icon({}, image.Source()));
+    } catch (const hresult_error&) {}
+}
+inline fire_and_forget show_image(NavigationViewItem target, fs::path path) {
+    auto fallback = target.Icon();
+    try {
+        auto image = co_await load_module_icon(std::move(path));
+        if (target.Icon() == fallback) target.Icon(sidebar_icon({}, image.Source()));
+    } catch (const hresult_error&) {}
+}
+
 // Let Windows enforce the minimum at the current monitor's DPI.
 inline void minimum_size(HWND window, LPARAM param, int width, int height) {
     auto size = reinterpret_cast<MINMAXINFO*>(param);
