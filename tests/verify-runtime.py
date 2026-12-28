@@ -1,4 +1,4 @@
-"""Run a generated app: injected mods, combined modules, and Settings inside a module's tray menu.
+"""Run a generated app: tool mods, injected mods, both in one, combined modules, and Settings inside a module's tray menu.
 
 This shows real tray icons and Settings windows for about a minute. Injected mods only enter the test's own process.
 """
@@ -16,6 +16,7 @@ import subprocess
 import tempfile
 import time
 import uuid
+import winreg
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("verify_bundle", ROOT / "tests" / "verify-bundle.py")
@@ -38,8 +39,9 @@ kernel32.OpenProcess.restype = C.c_void_p
 psapi.EnumProcessModulesEx.argtypes = [C.c_void_p, C.c_void_p, W.DWORD, C.c_void_p, W.DWORD]
 psapi.GetModuleFileNameExW.argtypes = [C.c_void_p, C.c_void_p, C.c_wchar_p, W.DWORD]
 kernel32.CloseHandle.argtypes = [C.c_void_p]
+advapi32 = C.WinDLL("advapi32")
 
-ENABLE, DISABLE, APPLY, QUIT, RESTART, PROCESSES, RESUME = 1, 2, 3, 4, 7, 8, 9
+ENABLE, DISABLE, APPLY, QUIT, LOGGING, RESTART, PROCESSES, RESUME = 1, 2, 3, 4, 6, 7, 8, 9
 EXPLORER_CRASHED = 0x8000 + 12
 
 
@@ -110,9 +112,38 @@ class App:
         settings = self.read(module, "settings.json")
         settings["values"] |= values
         settings["draft"] |= values
-        settings["revision"] = "{" + str(uuid.uuid4()) + "}"
         pipeline.write_json(self.data / module / "settings.json", settings)
-        return self.ask(APPLY, f'{module} {settings["revision"]}')
+        return self.ask(APPLY, module)
+
+    def log(self, module):
+        try:
+            return (self.data / module / "worker.log").read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return ""
+
+    def pid(self, module):
+        return self.read(module, "controller.json")["pid"]
+
+    def reported(self):
+        """The modules that the engine reports as loaded, which Settings shows. Without administrator rights it uses a file."""
+        modules, stores = set(), []
+        for file in (self.data / "engine" / "Sessions").glob(f"{self.process.pid}_*.hiv"):
+            store = W.HKEY()
+            if not advapi32.RegLoadAppKeyW(str(file), C.byref(store), winreg.KEY_READ | winreg.KEY_WRITE, 0, 0):
+                stores.append(winreg.OpenKey(store.value, ""))
+                advapi32.RegCloseKey(store)
+        try:
+            stores.append(winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WindhawkSessions", 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY))
+        except OSError:
+            pass
+        for store in stores:
+            with store:
+                for session in range(winreg.QueryInfoKey(store)[0]):
+                    if (name := winreg.EnumKey(store, session)).startswith(f"{self.process.pid}_"):
+                        with winreg.OpenKey(store, name + r"\mod-status") as status:
+                            values = [winreg.EnumValue(status, index) for index in range(winreg.QueryInfoKey(status)[1])]
+                            modules |= {value[0].split("_", 1)[1] for value in values if value[1].endswith("|Loaded")}
+        return modules
 
     def has_icon(self):
         icon, area = IconId(C.sizeof(IconId), self.host, 1), W.RECT()
@@ -147,7 +178,7 @@ class App:
 
 def click(app, keys):
     """Right-click the fixture's icon, then press keys in the menu it opens. Returns the menu's labels."""
-    worker = app.read("tray-menu", "controller.json")["pid"]
+    worker = until("tray module's process", lambda: app.pid("tray-menu"))
     window = until("fixture window", lambda: windows(worker, "WindstrapTrayMenuTest"))[0]
     user32.PostMessageW(window, 0x8001, 0, 0x205)
     popup = until("tray menu", lambda: windows(worker, "#32768"))[0]
@@ -166,21 +197,21 @@ UP, DOWN, ENTER, ESCAPE = 0x26, 0x28, 0x0D, 0x1B
 
 
 def verify_tray(app):
-    log = app.data / "tray-menu" / "worker.log"
-    logged = lambda text: text in log.read_text(encoding="utf-8")
+    logged = lambda text: text in app.log("tray-menu")
     until("module icon replaced the app's icon", lambda: logged("icon 1: 1") and not app.has_icon())
     passed("the module's tray icon is the only one")
 
-    for style in ("returned", "command"):
+    for style in ("command", "returned"):
+        count = app.log("tray-menu").count("settings changed")
         app.apply("tray-menu", Style=style)
-        until("style applied", lambda: app.read("tray-menu", "status.json")["state"] == "reloaded")
+        until("style applied", lambda: app.log("tray-menu").count("settings changed") > count)
         labels = click(app, [UP, ENTER])
         assert labels == ["Say &hello", "", "Mod settings\tF2", "", "App settings"], labels
         until("Settings from the added item", app.settings_window)
         app.close_settings()
-        count = log.read_text(encoding="utf-8").count("chose 1")
+        count = app.log("tray-menu").count("chose 1")
         click(app, [DOWN, ENTER])
-        until("the module's own item", lambda: log.read_text(encoding="utf-8").count("chose 1") == count + 1)
+        until("the module's own item", lambda: app.log("tray-menu").count("chose 1") == count + 1)
         passed(f"Settings item and the module's own items work ({style})")
 
     click(app, [DOWN, DOWN, ENTER])
@@ -188,14 +219,11 @@ def verify_tray(app):
     app.close_settings()
     passed("a tool mod opened Settings through the API")
 
-    worker = app.read("tray-menu", "controller.json")["pid"]
+    worker = app.pid("tray-menu")
     app.apply("tray-menu", Restart=1)
-    revision = app.read("tray-menu", "settings.json")["revision"]
-    until("restarted worker with the new settings", lambda: app.read("tray-menu", "status.json") | {"pid": 0} ==
-          {"state": "ready", "detail": "header lifecycle", "revision": revision, "pid": 0})
-    assert app.read("tray-menu", "controller.json")["pid"] != worker
+    until("restarted with the new settings", lambda: app.pid("tray-menu") not in (0, worker) and app.state("tray-menu") == "running")
     app.apply("tray-menu", Restart=0)
-    until("module icon after the restart", lambda: app.read("tray-menu", "status.json")["state"] == "reloaded" and not app.has_icon())
+    until("module icon after the restart", lambda: not app.has_icon())
     passed("a tool mod restarted itself for new settings")
 
     app.apply("tray-menu", Hidden=1)
@@ -213,6 +241,69 @@ def verify_tray(app):
     passed("the app's icon returns when the module hides its icon, is disabled, or crashes")
 
 
+def verify_tool_mods(app):
+    """The engine loads tool mods into their own processes, whichever way they are written."""
+    until("legacy tool mod", lambda: "asked=42 count=7 text=[ kept ] bytes=1,171,255 file=1 library=1" in app.log("legacy-tool"))
+    assert not (app.data / "legacy-tool" / "storage.json").exists()
+    app.apply("legacy-tool", Answer=9)
+    until("legacy settings", lambda: "answer=9" in app.log("legacy-tool"))
+    passed("an older tool mod hooked a function, used a DLL that it brings, and kept what it had stored")
+
+    header = "header-lifecycle"
+    until("entry point", lambda: "entry thread" in app.log(header))
+    ini = app.data / "engine" / "ModsWritable" / f"{header}.ini"
+    until("dynamic options", lambda: "::wh_select_option::General.Device::first=First device (online)" in ini.read_text(encoding="utf-16"))
+    app.apply(header, **{"General.Rules[0].Title": "updated"})
+    until("reload", lambda: "reloaded rule: updated" in app.log(header))
+    assert app.ask(LOGGING, f"{header} off") == 1
+    time.sleep(1)
+    quiet = app.log(header)
+    assert quiet.count("reloaded rule") == 1, "Changing an option must not look like changed settings"
+    app.apply(header, **{"General.Rules[0].Title": "unseen"})
+    time.sleep(1)
+    assert app.log(header) == quiet, "Off must not write to the log"
+    assert not app.ask(LOGGING, f"{header} errors") and app.ask(LOGGING, f"{header} mod") == 1
+    time.sleep(1)
+    app.ask(DISABLE, header)
+    until("stopped", lambda: app.state(header) == "stopped")
+    log = app.log(header)
+    order = [log.index(event) for event in ("fixture after init", "entry thread", "fixture before uninit", "fixture uninitialized")]
+    assert order == sorted(order) and app.read(header, "controller.json")["detail"] == "", log
+    app.ask(ENABLE, header)
+    until("enabled again", lambda: app.state(header) == "running")
+    passed("a tool mod's callbacks, dynamic options, and logging")
+
+
+def verify_hybrid(app, output):
+    lines = lambda: output.read_text(encoding="utf-8").splitlines()
+    until("both halves", lambda: lines() == ["loaded 5"] and "own process 5" in app.log("hybrid-probe"))
+    app.apply("hybrid-probe", Answer=6)
+    until("both halves changed", lambda: lines()[-1] == "changed 6" and "own process changed 6" in app.log("hybrid-probe"))
+    pid = app.pid("hybrid-probe")
+    assert app.ask(RESTART, "hybrid-probe") == 1
+    until("both halves restarted", lambda: lines()[-2:] == ["unloaded 6", "loaded 6"] and app.pid("hybrid-probe") not in (0, pid))
+    app.ask(DISABLE, "hybrid-probe")
+    until("both halves stopped", lambda: lines()[-1] == "unloaded 6" and app.state("hybrid-probe") == "stopped")
+    app.ask(ENABLE, "hybrid-probe")
+    until("both halves again", lambda: lines()[-1] == "loaded 6" and app.state("hybrid-probe") == "running")
+    passed("a hybrid mod ran in its own process and inside another program")
+
+
+def verify_new_program(app):
+    """Reaching a program that no module named restarts the engine, which must not disturb the tool mods."""
+    tools = ("tray-menu", "header-lifecycle", "legacy-tool", "hybrid-probe")
+    before = {module: app.pid(module) for module in tools}
+    assert app.ask(PROCESSES, 'injected-probe {"include": ["windstrap-other.exe"]}') == 1
+    count = app.log("tray-menu").count("settings changed")
+    app.apply("tray-menu", Style="command")
+    until("settings after the engine restarted", lambda: app.log("tray-menu").count("settings changed") > count)
+    app.ask(RESTART, "legacy-tool")
+    until("a new process", lambda: app.pid("legacy-tool") not in (0, before.pop("legacy-tool", None)) and app.state("legacy-tool") == "running")
+    assert before == {module: app.pid(module) for module in before}, "The other tool mods must keep running"
+    assert app.ask(PROCESSES, 'injected-probe {"include": []}') == 1
+    passed("tool mods kept running while the engine restarted")
+
+
 def verify_engine(app, target, output, bundle):
     lines = lambda: output.read_text(encoding="utf-8").splitlines()
     last = lambda event, answer, label="quoted text": until(
@@ -227,9 +318,12 @@ def verify_engine(app, target, output, bundle):
         last("changed", 77, label)
     app.apply("injected-probe", Label="line\nbreak")
     assert app.state("injected-probe") == "stopped" and "line breaks" in app.read("injected-probe", "controller.json")["detail"]
+    app.ask(DISABLE, "injected-probe")
+    unloaded()
     app.apply("injected-probe", Label="quoted text")
-    last("changed", 77)
-    passed("settings changes reached the target, and a line break was reported")
+    app.ask(ENABLE, "injected-probe")
+    last("loaded", 77)
+    passed("settings changes reached the target, and a line break was reported without keeping the module on")
 
     app.ask(DISABLE, "injected-probe")
     unloaded()
@@ -268,12 +362,15 @@ def verify_engine(app, target, output, bundle):
     user32.PostMessageW(app.host, EXPLORER_CRASHED, 0, 0)
     unloaded()
     assert app.read("injected-probe", "controller.json")["detail"] == "Paused"
+    until("hybrid mod paused", lambda: app.state("hybrid-probe") == "stopped" and app.read("hybrid-probe", "controller.json")["detail"] == "Paused")
+    assert app.state("header-lifecycle") == "running", "Only modules inside other programs are paused"
     assert json.loads((app.data / "host.json").read_text())["enginePaused"]
     until("Settings after repeated crashes", app.settings_window)
     app.close_settings()
     app.apply("injected-probe", Answer=55)
     assert app.ask(RESUME) == 1
     last("loaded", 55)
+    until("hybrid mod resumed", lambda: app.state("hybrid-probe") == "running")
     passed("two reported Explorer crashes paused injected mods until they were resumed")
 
 
@@ -304,9 +401,11 @@ def verify_32_bit(artifacts, bundle):
         target.kill()
 
 
-def verify_two_apps(kit, artifacts, executable):
+def verify_two_apps(kit, artifacts):
     """Two apps hook the same function of one program, and the first to start also quits first."""
-    probe = (ROOT / "tests/fixtures/injected-probe.wh.cpp").read_text(encoding="utf-8")
+    executable = artifacts / "windstrap-shared-target.exe"  # The other checks run at the same time.
+    shutil.copy(pathlib.Path(os.environ["SystemRoot"]) / "System32/cmd.exe", executable)
+    probe = (ROOT / "tests/fixtures/injected-probe.wh.cpp").read_text(encoding="utf-8").replace("windstrap-probe-target.exe", executable.name)
 
     def build(answer):
         folder = artifacts / f"app-{answer}"
@@ -332,6 +431,12 @@ def verify_two_apps(kit, artifacts, executable):
         until("first app unloaded", lambda: not loaded(target.pid, bundles[0]))
         apps[1].apply("probe-2222", Label="still here")
         event("changed answer=2222 label=[still here]")
+        until("status", lambda: apps[1].reported() == {"probe-2222"})
+        apps[1].ask(DISABLE, "probe-2222")
+        event("unloaded")
+        apps[1].ask(ENABLE, "probe-2222")
+        event("loaded answer=2222")
+        until("status after turning the only module off and on", lambda: apps[1].reported() == {"probe-2222"})
         assert apps[1].ask(QUIT) == 1
         until("second app unloaded", lambda: not loaded(target.pid, bundles[1]))
         event("unloaded answer=")
@@ -353,46 +458,71 @@ def main():
     fixtures = ROOT / "tests" / "fixtures"
     project = {
         "version": 1, "appId": str(uuid.uuid4()), "name": "Runtime Test", "output": str(artifacts / "app"), "exportWindhawk": True,
-        "modules": [{"source": str(fixtures / f"{name}.wh.cpp")} for name in ("tray-menu", "injected-probe", "header-lifecycle")],
+        "modules": [{"source": str(fixtures / f"{name}.wh.cpp")} for name in ("tray-menu", "injected-probe", "header-lifecycle", "legacy-tool", "hybrid-probe")],
         "groups": [{"id": "group:probes", "name": "Combined probes", "description": "Two modules shown as one.",
                     "modules": ["tray-menu", "injected-probe"]}],
         "tray": {"leftClick": "settings", "rightClick": "menu", "settingsIn": "tray-menu", "settingsLabel": "App settings",
                  "items": [{"action": "settings"}, {"action": "toggle", "module": "group:probes"}, {"action": "quit"}]},
     }
+    two_apps = concurrent.futures.ThreadPoolExecutor().submit(verify_two_apps, kit, artifacts)
     bundle = pipeline.build(kit, artifacts, project)
     catalog = json.loads((bundle / "app/resources/app-catalog.json").read_text(encoding="utf-8"))
-    kinds = {module["id"]: module["workerLifecycle"] for module in catalog["modules"]}
-    assert kinds == {"tray-menu": "header", "injected-probe": "engine", "header-lifecycle": "header"}, kinds
-    pipeline.write_json(bundle.joinpath("data", "tray-menu").mkdir(parents=True) or bundle / "data/tray-menu/preferences.json", {"logging": "mod"})
+    kinds = {module["id"]: (module["ownProcess"], bool(module["targets"])) for module in catalog["modules"]}
+    assert kinds == {"tray-menu": (True, False), "injected-probe": (False, True), "header-lifecycle": (True, False),
+                     "legacy-tool": (True, False), "hybrid-probe": (True, True)}, kinds
+    for module in kinds:
+        (bundle / "data" / module).mkdir(parents=True)
+        pipeline.write_json(bundle / "data" / module / "preferences.json", {"logging": "mod"})
+    # What a tool mod stored before the engine ran it.
+    earlier = bundle / "data" / "legacy-tool"
+    pipeline.write_json(earlier / "storage.json", {"count": 7, "text": " kept ", "bytes": [1, 171, 255]})
+    (earlier / "files").mkdir()
+    (earlier / "files" / "note.txt").write_text("kept")
 
     output = artifacts / "probe.txt"
     executable = artifacts / "windstrap-probe-target.exe"
     shutil.copy(pathlib.Path(os.environ["SystemRoot"]) / "System32/cmd.exe", executable)
     target = subprocess.Popen([executable, "/k"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                              env=os.environ | {"WINDSTRAP_PROBE_OUTPUT": str(output)}, creationflags=subprocess.CREATE_NO_WINDOW)
+                              env=os.environ | {"WINDSTRAP_PROBE_OUTPUT": str(output), "WINDSTRAP_HYBRID_OUTPUT": str(artifacts / "hybrid.txt")},
+                              creationflags=subprocess.CREATE_NO_WINDOW)
     app = None
     try:
         time.sleep(1)
         assert not output.exists(), "Quit the other running app that contains this test's mods"
         app = App(bundle, "Runtime Test")
         pipeline.build(kit, artifacts, project, "The app is running")
+        verify_tool_mods(app)
+        verify_hybrid(app, artifacts / "hybrid.txt")
         verify_engine(app, target, output, bundle)
         verify_tray(app)
+        verify_new_program(app)
         assert app.ask(QUIT) == 1
         assert app.process.wait(15) == 0
         until("unloaded after quitting", lambda: not loaded(target.pid, bundle))
-        passed("quitting unloaded everything from the target")
+        for module, event in (("legacy-tool", "legacy uninitialized"), ("header-lifecycle", "fixture uninitialized"), ("hybrid-probe", "own process ended")):
+            assert app.log(module).rstrip().endswith(event), f"{module} was not unloaded: {app.log(module)[-300:]}"
+        assert not any("did not stop" in app.log(module) for module in kinds)
+        passed("quitting unloaded everything from the target and ended the tool mods")
 
         catalog["tray"]["settingsAt"] = "top"
         pipeline.write_json(bundle / "app/resources/app-catalog.json", catalog)
+        # Off at launch, and the only module that names this program.
+        pipeline.write_json(bundle / "data" / "header-lifecycle" / "preferences.json",
+                            {"enabled": False, "logging": "mod", "include": ["windstrap-other.exe"]})
         app = App(bundle, "Runtime Test")
         until("second start", lambda: output.read_text(encoding="utf-8").splitlines()[-1].startswith("loaded"))
-        until("module icon", lambda: "icon 1: 1" in (app.data / "tray-menu" / "worker.log").read_text(encoding="utf-8") and not app.has_icon())
+        until("module icon", lambda: "icon 1: 1" in app.log("tray-menu") and not app.has_icon())
         labels = click(app, [DOWN, ENTER])
         assert labels == ["App settings", "", "Say &hello", "", "Mod settings\tF2"], labels
         until("Settings from the first item", app.settings_window)
         app.close_settings()
         passed("Settings item at the top of the module's menu")
+
+        running = {"tray-menu", "injected-probe", "legacy-tool", "hybrid-probe"}
+        until("status", lambda: app.reported() == running)
+        app.ask(ENABLE, "header-lifecycle")
+        until("status after turning on another module", lambda: app.reported() == running | {"header-lifecycle"})
+        passed("the status of every module after turning on one that was off at launch")
         app.process.kill()
         until("unloaded after a crash", lambda: not loaded(target.pid, bundle))
         assert output.read_text(encoding="utf-8").splitlines()[-1].startswith("unloaded") and target.poll() is None
@@ -404,7 +534,7 @@ def main():
             app.process.kill()
         target.kill()
     verify_32_bit(artifacts, bundle)
-    verify_two_apps(kit, artifacts, executable)
+    two_apps.result()
     print("All runtime checks passed")
 
 

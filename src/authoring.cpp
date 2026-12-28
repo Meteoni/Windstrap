@@ -153,11 +153,12 @@ Json kit::parse_source(const fs::path& support, std::string_view source, const s
     return parse_utf8_source(support, source_as_utf8(source), language);
 }
 
-SourceTraits kit::source_traits(std::string_view bytes) {
+SourceTraits kit::source_traits(std::string_view bytes, const Json& metadata) {
     const auto source = source_as_utf8(bytes);
     SourceTraits traits;
-    traits.injected = source.find("WhTool_Mod") == source.npos;
-    traits.tray_menu = !traits.injected && source.find("Shell_NotifyIcon") != source.npos && source.find("TrackPopupMenu") != source.npos;
+    const bool own_process = has_own_process(metadata, source.find("WhTool_Mod") != source.npos);
+    traits.targets = target_programs(metadata, own_process);
+    traits.tray_menu = own_process && source.find("Shell_NotifyIcon") != source.npos && source.find("TrackPopupMenu") != source.npos;
     for (size_t at = 0; traits.tray_menu && (at = source.find("AppendMenu", at)) != source.npos; ++at) {
         auto call = std::string_view(source).substr(at, 400);
         call = call.substr(0, call.find(";"));
@@ -381,6 +382,8 @@ static std::vector<std::wstring> compiler_args(const Architecture& arch, const J
         L"-Wl,--export-all-symbols", L"-o", result.wstring()});
     if (windstrap) args.insert(args.end(), {L"-DWINDSTRAP=1", L"-include", L"windstrap_api.h"});
     args.insert(args.end(), options.begin(), options.end());
+    // The static C++ library needs it, and Clang leaves it out for mods that link windowsapp.
+    args.push_back(L"-lkernel32");
     auto identity = id + '\n' + version;
     if (identity == "chrome-ui-tweaks\n1.0.0" || identity == "sib-plusplus-tweaker\n0.7.1") args.insert(args.end(), {L"-include", L"atomic"});
     if (identity == "chrome-ui-tweaks\n1.0.0") args.insert(args.end(), {L"-include", L"optional"});
@@ -593,9 +596,7 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
             if (!std::regex_match(id, std::regex("[a-z0-9][a-z0-9-]*")) || !ids.insert(id).second) {
                 throw std::runtime_error("Invalid or duplicate mod ID: " + id);
             }
-            if (std::regex_search(source.text, std::regex(R"(#[ \t]*define[ \t]+WH_TOOL_MOD_HYBRID)"))) {
-                throw std::runtime_error("Hybrid tool mods are not supported");
-            }
+
             source.targets = architectures(source.parsed.at("metadata"), project.value("arm64", false));
             if (source.targets.empty()) throw std::runtime_error("This mod is only for ARM64 programs. Turn on support for them for the app.");
             listed.push_back({{"id", id}, {"restartLabel", definition.value("restartLabel", "")}});
@@ -646,7 +647,7 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
         fs::create_directories(payload / L"resources");
         fs::create_directories(snapshots);
         fs::copy(kit_directory / L"runtime", payload / L"runtime", fs::copy_options::recursive);
-        const auto compat = inspect_pe(read_file(payload / L"runtime/windhawk.dll"));
+
         if (backdrop == "wallpaper") catalog["backdrop"] = backdrop;
         else if (!backdrop.empty()) {
             const auto source = project_directory / wide(backdrop);
@@ -685,13 +686,14 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
                 // A mod that uses Windstrap's API needs a second DLL without it for Windhawk.
                 const bool windstrap = source.find("WINDSTRAP") != source.npos;
                 PeImage image; // The first build, which is the x64 one unless the mod excludes x64.
-                bool modern = false, injected = false;
+                bool own_process = false;
+                std::vector<std::string> programs;
                 std::string hash, export_hash;
                 Json libraries = Json::object();
                 std::set<std::string> dependencies;
                 for (const auto& arch : targets) {
                     const bool first = libraries.empty();
-                    if (!first && !injected) break; // Tool mods run in Windstrap's own x64 process.
+                    if (!first && own_process && programs.empty()) break; // The mod's own process is an x64 one.
                     checkpoint();
                     progress(L"Compiling " + wide(metadata.value("name", id)) + (first ? L"" : L" for " + std::wstring(arch.exported)) + L"…");
                     const auto dll = arch.in(payload / L"modules") / (wide(id) + L".dll");
@@ -715,25 +717,21 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
                     if (exit_code) throw std::runtime_error("Clang compilation failed for " + utf8(arch.exported));
                     const auto dll_bytes = read_file(dll);
                     const auto built = inspect_pe(dll_bytes, arch.machine);
-                    if (!built.exports.contains("InternalWhModPtr") || !built.exports.contains("_Z10Wh_ModInitv")) {
-                        throw std::runtime_error("PE exports do not identify a supported Windhawk mod");
-                    }
+
                     if (built.delay_loads) throw std::runtime_error("Delay-loaded DLL dependencies require explicit compatibility support");
                     if (first) {
                         image = built;
                         hash = sha256(dll_bytes);
-                        modern = image.exports.contains("InternalWhToolModMarker");
-                        const bool legacy = image.exports.contains("_Z14WhTool_ModInitv") &&
-                            (source.find("L\"-tool-mod\"") != source.npos || source.find("L\"-windhawk-tool-mod\"") != source.npos);
-                        injected = !modern && !legacy;
-                        if (!injected && arch.machine != x64.machine) throw std::runtime_error("Mod metadata does not allow x64");
-                        if (injected && std::ranges::all_of(metadata.value("include", std::vector<std::string>{}),
-                            [](const auto& process) { return _stricmp(process.c_str(), "windhawk.exe") == 0; })) {
+                        // Older tool mods bring the code that starts their process, which looks for this argument.
+                        own_process = has_own_process(metadata, image.exports.contains("InternalWhToolModMarker") ||
+                            image.exports.contains("_Z14WhTool_ModInitv") || source.find("L\"-tool-mod\"") != source.npos);
+                        programs = target_programs(metadata, own_process);
+                        if (own_process && arch.machine != x64.machine) throw std::runtime_error("Mod metadata does not allow x64");
+                        if (!own_process && !programs.empty() && std::ranges::all_of(programs, [](const auto& program) { return names_program(program, {"windhawk.exe"}); })) {
                             throw std::runtime_error("The mod has no @include process that Windstrap can load it into");
                         }
                     }
-                    const auto engine_folder = kit_directory / L"engine/1" / arch.folder;
-                    const auto api = injected ? inspect_pe(read_file(engine_folder / L"windhawk.dll"), arch.machine) : compat;
+                    const auto api = inspect_pe(read_file(kit_directory / L"engine/1" / arch.folder / L"windhawk.dll"), arch.machine);
                     const fs::path system = arch.machine == x86.machine ? system_directory_32 : system_directory;
                     std::function<void(const PeImage&)> package_dependencies = [&](const PeImage& pe) {
                         for (const auto& [dependency, symbols] : pe.imports) {
@@ -748,18 +746,19 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
                             if (!std::regex_match(dependency, std::regex("[a-z0-9_+.-]+\\.(dll|whl)"))) {
                                 throw std::runtime_error("Invalid DLL dependency name: " + dependency);
                             }
-                            if (injected) throw std::runtime_error("Mods that run inside other processes can't bring their own DLL: " + dependency);
-                            if (!dependencies.insert(dependency).second) continue;
-                            const auto bin = clang.parent_path();
-                            const fs::path locations[]{bin, bin.parent_path() / L"x86_64-w64-mingw32/bin",
-                                bin.parent_path().parent_path() / L"ModsRuntime/64"};
+                            const auto packaged = arch.in(payload / L"modules") / wide(dependency);
+                            dependencies.insert(dependency);
+                            if (fs::exists(packaged)) continue;
+                            const auto toolchain = clang.parent_path().parent_path();
+                            const fs::path locations[]{toolchain / std::wstring_view(arch.target).substr(9) / L"bin", // After --target=.
+                                toolchain.parent_path() / L"ModsRuntime" / arch.folder};
                             const auto located = std::ranges::find_if(locations, [&](const auto& location) {
                                 return fs::is_regular_file(location / wide(dependency));
                             });
                             if (located == std::ranges::end(locations)) throw std::runtime_error("Missing compiler runtime dependency: " + dependency);
                             const auto bytes = read_file(*located / wide(dependency));
-                            write_file(payload / L"runtime" / wide(dependency), bytes);
-                            package_dependencies(inspect_pe(bytes));
+                            write_file(packaged, bytes);
+                            package_dependencies(inspect_pe(bytes, arch.machine));
                         }
                     };
                     package_dependencies(built);
@@ -768,19 +767,18 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
                         else if (first) export_hash = sha256(read_file(export_dll));
                     }
                     libraries[utf8(arch.folder)] = sha256(dll_bytes);
-                    if (injected) engine_folders.insert(arch.folder);
+                    engine_folders.insert(arch.folder);
                 }
                 if (export_windhawk) fs::copy_file(snapshot, export_stage / snapshot.filename());
                 Json module = {{"id", id}, {"name", definition.value("name", metadata.value("name", id))},
                     {"metadata", metadata}, {"schema", parsed["initialSettings"]}, {"glyph", definition.value("glyph", default_module_glyph)},
                     {"restartLabel", definition.value("restartLabel", "")}, {"presentation", definition.value("presentation", Json::object())},
-                    {"workerLifecycle", injected ? "engine" : modern ? "header" : "legacy"},
-                    {"reload", injected || image.exports.contains("_Z25WhTool_ModSettingsChangedv") || image.exports.contains("_Z25WhTool_ModSettingsChangedPi")},
-                    {"trayMenu", !injected && image.uses("shell32.dll", "Shell_NotifyIconW") &&
+                    {"ownProcess", own_process}, {"targets", programs}, {"libraries", libraries},
+                    {"trayMenu", own_process && image.uses("shell32.dll", "Shell_NotifyIconW") &&
                         (image.uses("user32.dll", "TrackPopupMenu") || image.uses("user32.dll", "TrackPopupMenuEx"))},
                     {"sourceSha256", sha256(source)}, {"dllSha256", hash}, {"dependencies", dependencies},
                     {"compiler", version}};
-                if (injected) module["libraries"] = std::move(libraries);
+
                 if (!export_hash.empty()) module["exportDllSha256"] = export_hash;
                 static const std::regex localized(R"(\$(?:name|description|options):([a-zA-Z0-9_-]+)[ \t]*:)");
                 Json translations = Json::object();
@@ -809,13 +807,11 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
                 throw std::runtime_error(module["name"].get<std::string>() + " doesn't open a tray menu that Settings can be added to");
             }
         }
-        if (std::ranges::any_of(catalog["modules"], runs_in_engine)) {
-            for (const auto& folder : engine_folders) {
-                fs::create_directories(payload / L"engine/1");
-                fs::copy(kit_directory / L"engine/1" / folder, payload / L"engine/1" / folder, fs::copy_options::recursive);
-            }
-            fs::copy_file(kit_directory / L"engine/1/engine.ini", payload / L"engine/1/engine.ini");
+        fs::create_directories(payload / L"engine/1");
+        for (const auto& folder : engine_folders) {
+            fs::copy(kit_directory / L"engine/1" / folder, payload / L"engine/1" / folder, fs::copy_options::recursive);
         }
+        fs::copy_file(kit_directory / L"engine/1/engine.ini", payload / L"engine/1/engine.ini");
         if (fs::is_directory(kit_directory / L"licenses")) fs::copy(kit_directory / L"licenses", payload / L"licenses", fs::copy_options::recursive);
         for (const auto& publication : publications) {
             auto identity = catalog;
@@ -844,7 +840,8 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
                     for (const auto& file : prior.at("inventory")) owned.insert(wide(file.get<std::string>()));
                 } else {
                     // Older bundles did not record their inventory. Derive it from their catalog and the shipped templates.
-                    owned = {L"resources/app-catalog.json", L"windhawk/build-identity.json"};
+                    owned = {L"resources/app-catalog.json", L"windhawk/build-identity.json",
+                        L"runtime/Worker.exe", L"runtime/windhawk.dll", L"runtime/worker-imports.manifest"};
                     auto prior_name = wide(prior.at("name").get<std::string>());
                     owned.insert(prior_name + L".exe");
                     owned.insert(prior_name + L".pri");

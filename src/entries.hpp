@@ -8,8 +8,30 @@ namespace kit {
 inline constexpr auto default_module_glyph = "\xEE\x9C\x93";
 inline constexpr auto default_group_glyph = "\xEE\xAA\x86";
 
-// Modules that the engine loads into other processes, instead of a worker running them.
-inline bool runs_in_engine(const Json& module) { return module.value("workerLifecycle", "") == "engine"; }
+inline bool names_program(const std::string& target, std::initializer_list<const char*> programs) {
+    return std::ranges::any_of(programs, [&](auto program) { return _stricmp(target.c_str(), program) == 0; });
+}
+
+// As in Windhawk, a mod gets a process of its own by naming one of the programs Windhawk runs tool mods in,
+// or by naming windhawk.exe and having a tool mod's code.
+inline bool has_own_process(const Json& metadata, bool tool_code) {
+    return std::ranges::any_of(metadata.value("include", std::vector<std::string>{}), [&](const auto& target) {
+        return names_program(target, {"windhawk-mod.exe", "windhawk-mod-uiaccess.exe", "windhawk-mod-elevated.exe"}) ||
+            (tool_code && names_program(target, {"windhawk.exe"}));
+    });
+}
+
+// The programs a mod loads into, besides its own process.
+inline std::vector<std::string> target_programs(const Json& metadata, bool own_process) {
+    auto targets = metadata.value("include", std::vector<std::string>{});
+    if (own_process) std::erase_if(targets, [](const auto& target) {
+        return names_program(target, {"windhawk.exe", "windhawk-mod.exe", "windhawk-mod-uiaccess.exe", "windhawk-mod-elevated.exe"});
+    });
+    return targets;
+}
+
+// A mod that names no program at all loads into the ones that the user adds.
+inline bool loads_into_programs(const Json& module) { return !module.at("ownProcess").get<bool>() || !module.at("targets").empty(); }
 
 inline bool lists_id(const Json& ids, std::string_view id) {
     return std::ranges::any_of(ids, [&](const Json& item) { return item.get_ref<const std::string&>() == id; });

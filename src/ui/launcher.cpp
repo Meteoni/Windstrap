@@ -37,11 +37,10 @@ struct FieldVisibility {
 struct ModulePage {
     Json definition, schema, defaults, draft, committed, collapsed;
     std::string yaml_text, committed_yaml;
-    std::string pending_revision;
     fs::path directory;
     std::string controller_state;
     std::wstring controller_detail, unreachable;
-    bool enabled = true, in_engine = false;
+    bool enabled = true, own_process = false, injected = false;
     std::wstring notice;
     std::map<std::string, FieldVisibility> visibility;
 
@@ -49,21 +48,15 @@ struct ModulePage {
     std::wstring name() const { return wide(definition.at("name").get<std::string>()); }
     bool changed() const { return settings_snapshot(draft) != committed || yaml_text != committed_yaml; }
 
-    std::string commit() {
-        GUID guid;
-        check_hresult(CoCreateGuid(&guid));
-        wchar_t revision[39];
-        StringFromGUID2(guid, revision, ARRAYSIZE(revision));
-        auto id = utf8(revision);
+    void commit() {
         Json flat = Json::object();
         auto snapshot = settings_snapshot(draft);
         flatten_values(snapshot, flat);
-        // Keep the structured editor state and the flattened worker view in one atomic file.
-        save_json(directory / L"settings.json", {{"version", 1}, {"sparse", true}, {"revision", id},
+        // Keep the structured editor state and the flattened values that mods read in one atomic file.
+        save_json(directory / L"settings.json", {{"version", 1}, {"sparse", true},
             {"values", flat}, {"draft", snapshot}, {"yaml", yaml_text}});
         committed = std::move(snapshot);
         committed_yaml = yaml_text;
-        return id;
     }
 };
 
@@ -203,7 +196,8 @@ struct SettingsWindow {
         for (const auto& module : catalog.at("modules")) {
             auto& page = pages.emplace_back();
             page.definition = module;
-            page.in_engine = runs_in_engine(module);
+            page.own_process = module.at("ownProcess").get<bool>();
+            page.injected = loads_into_programs(module);
             page.schema = module.at("schema");
             auto translations = module.value("translations", Json::object());
             for (auto candidate = locale; !candidate.empty();) {
@@ -425,44 +419,30 @@ struct SettingsWindow {
                 auto state = controller.value("state", "");
                 const bool enabled = controller.value("enabled", true);
                 page.controller_detail = wide(controller.value("detail", ""));
-                auto worker = load_json(page.directory / L"status.json");
-                if (!page.pending_revision.empty() && worker.value("revision", "") == page.pending_revision) {
-                    auto status = worker.value("state", "");
-                    if (status == "ready") page.notice = L"Settings saved.";
-                    else if (status == "reloaded") page.notice = L"Settings saved.";
-                    else if (status == "reload-failed") {
-                        page.notice = L"Settings saved, but the module could not use them. " + wide(worker.value("detail", ""));
-                    } else if (status == "restart-required") {
-                        page.notice = L"Settings saved. Restart the module to apply them.";
-                    } else continue;
-                    page.pending_revision.clear();
-                } else if ((state != page.controller_state || enabled != page.enabled) && state == "stopped") {
+                if ((state != page.controller_state || enabled != page.enabled) && state == "stopped") {
                     page.notice = !page.controller_detail.empty() ? page.controller_detail : enabled ? L"Module stopped." : L"";
-                    page.pending_revision.clear();
-                } else if (state != page.controller_state && state == "stopping" && page.pending_revision.empty()) {
-                    page.notice.clear();
-                } else if (state != page.controller_state && state == "running" && page.pending_revision.empty()) {
+                } else if (state != page.controller_state && (state == "stopping" || state == "running")) {
                     page.notice.clear();
                 }
                 page.enabled = enabled;
                 page.controller_state = std::move(state);
             } catch (const std::exception&) {}
         }
-        if (std::ranges::any_of(pages, &ModulePage::in_engine)) {
-            DWORD pid = 0;
-            GetWindowThreadProcessId(host, &pid);
-            engine_status = read_engine_status(state, pid);
-            for (auto& page : pages) {
-                page.unreachable.clear();
-                const auto found = engine_status.find(wide(page.id()));
-                if (!page.in_engine || !page.enabled || (found != engine_status.end() && found->second.processes)) continue;
-                if (read_worker_preferences(page.directory).value("customOnly", false)) continue;
-                page.unreachable = unreachable_target(page.definition.value("metadata", Json::object()).value("include", std::vector<std::string>{}),
-                    page.definition.value("libraries", Json::object()).contains("arm64"));
-            }
-            try { engine_paused = load_json(state / L"host.json").value("enginePaused", false); }
-            catch (const std::exception&) {}
+        DWORD pid = 0;
+        GetWindowThreadProcessId(host, &pid);
+        engine_status = read_engine_status(state, pid);
+        for (auto& page : pages) {
+            page.unreachable.clear();
+            const auto found = engine_status.find(wide(page.id()));
+            if (page.own_process || !page.enabled || (found != engine_status.end() && found->second.processes)) continue;
+            const auto preferences = read_worker_preferences(page.directory);
+            const auto targets = page.definition.at("targets").get<std::vector<std::string>>();
+            if (targets.empty() && preferences.value("include", Json::array()).empty()) page.unreachable = L"No target processes";
+            if (targets.empty() || preferences.value("customOnly", false)) continue;
+            page.unreachable = unreachable_target(targets, page.definition.at("libraries").contains("arm64"));
         }
+        try { engine_paused = load_json(state / L"host.json").value("enginePaused", false); }
+        catch (const std::exception&) {}
         refresh_status();
     }
 
@@ -507,7 +487,6 @@ struct SettingsWindow {
     }
     void set_enabled(ModulePage& page, bool on) {
         if (page.enabled == on) return;
-        page.pending_revision.clear();
         if (!ask_host(host, on ? HostAction::enable : HostAction::disable, page.id())) {
             page.notice = L"Could not change whether the module is enabled.";
         }
@@ -739,23 +718,15 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
                 }
                 if (schema.value("dynamicSelect", false)) {
                     const auto prefix = "::wh_select_option::" + declaration + "::";
-                    if (page.in_engine) {
-                        // The engine stores what a mod saved from inside other processes.
-                        std::vector<wchar_t> stored(65536);
-                        GetPrivateProfileSectionW(L"LocalStorage", stored.data(), static_cast<DWORD>(stored.size()),
-                            (state / L"engine/ModsWritable" / (wide(page.id()) + L".ini")).c_str());
-                        for (auto line = stored.data(); *line; line += wcslen(line) + 1) {
-                            std::wstring_view text(line);
-                            auto split = text.find(L'=');
-                            if (split == text.npos || !text.starts_with(wide(prefix))) continue;
-                            options[utf8(text.substr(prefix.size(), split - prefix.size()))] = utf8(text.substr(split + 1));
-                        }
-                    } else try {
-                        const auto storage = load_json(page.directory / L"storage.json");
-                        for (const auto& [key, label] : storage.items()) {
-                            if (key.starts_with(prefix) && label.is_string()) options[key.substr(prefix.size())] = label;
-                        }
-                    } catch (...) {}
+                    std::vector<wchar_t> stored(65536);
+                    GetPrivateProfileSectionW(L"LocalStorage", stored.data(), static_cast<DWORD>(stored.size()),
+                        (state / L"engine/ModsWritable" / (wide(page.id()) + L".ini")).c_str());
+                    for (auto line = stored.data(); *line; line += wcslen(line) + 1) {
+                        std::wstring_view text(line);
+                        auto split = text.find(L'=');
+                        if (split == text.npos || !text.starts_with(wide(prefix))) continue;
+                        options[utf8(text.substr(prefix.size(), split - prefix.size()))] = utf8(text.substr(split + 1));
+                    }
                 }
                 const auto current = value.is_string() ? value.get<std::string>() : std::string{};
                 combo.Items().Clear();
@@ -1139,19 +1110,19 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
 std::pair<std::wstring, bool> SettingsWindow::module_status(const ModulePage& page) const {
     if (page.controller_state == "stopping") return {L"Stopping…", false};
     if (!page.enabled) return {L"Off", false};
-    if (page.in_engine && engine_paused) return {L"Paused", true};
+    if (page.injected && engine_paused) return {L"Paused", true};
     if (page.controller_state == "stopped") return {page.controller_detail.empty() ? L"Stopped" : page.controller_detail, true};
-    if (!page.in_engine) return {page.controller_state == "running" ? L"Running" : L"Starting…", false};
     auto found = engine_status.find(wide(page.id()));
+    if (found != engine_status.end() && !found->second.task.empty()) return {found->second.task, false};
+    if (page.own_process) return {page.controller_state == "running" ? L"Running" : L"Starting…", false};
     if (found != engine_status.end()) {
         const auto& status = found->second;
-        if (!status.task.empty()) return {status.task, false};
         const auto where = status.images.size() == 1 ? *status.images.begin() : std::to_wstring(status.images.size()) + L" programs";
         if (status.processes == 1) return {L"Running in " + where, false};
         if (status.processes) return {L"Running in " + where + L" (" + std::to_wstring(status.processes) + L" processes)", false};
     }
     if (!page.unreachable.empty()) return {page.unreachable, true};
-    auto targets = page.definition.value("metadata", Json::object()).value("include", std::vector<std::string>{});
+    auto targets = page.definition.at("targets").get<std::vector<std::string>>();
     return {L"Waiting for " + (targets.size() == 1 && targets[0].find('*') == std::string::npos ? wide(targets[0]) : L"its programs"), false};
 }
 
@@ -1370,7 +1341,7 @@ void SettingsWindow::render_advanced(const Entry& entry, StackPanel panel) {
     std::vector<ModulePage*> members, injected;
     for (auto index : entry.modules) {
         members.push_back(&pages[index]);
-        if (pages[index].in_engine) injected.push_back(&pages[index]);
+        if (pages[index].injected) injected.push_back(&pages[index]);
     }
     auto row = [&](std::wstring_view title, std::wstring_view detail, FrameworkElement const& control, FrameworkElement const& below = nullptr) {
         panel.Children().Append(setting_card(title, detail, control, below));
@@ -1419,7 +1390,7 @@ void SettingsWindow::render_advanced(const Entry& entry, StackPanel panel) {
         return control;
     };
     auto show_log = [&](ModulePage& page) -> FrameworkElement {
-        if (page.in_engine) return nullptr;
+        if (!page.own_process) return nullptr;
         auto control = button(L"Show log output", [this, &page, tell] {
             auto log = page.directory / L"worker.log";
             if (!fs::is_regular_file(log)) tell(L"There is no log yet. Turn on debug logging first.");
@@ -1475,30 +1446,22 @@ void SettingsWindow::render_advanced(const Entry& entry, StackPanel panel) {
     for (auto page : sources) preferences.push_back(read_worker_preferences(page->directory));
 
     using Modes = std::vector<std::pair<std::string, std::wstring>>;
-    const Modes modes = injected.empty()
-        ? Modes{{"off", L"None"}, {"errors", L"Errors only"}, {"mod", L"Mod logs"}}
-        : Modes{{"off", L"None"}, {"mod", L"Mod logs"}, {"detailed", L"Detailed debug logs"}};
+    const Modes modes{{"off", L"None"}, {"mod", L"Mod logs"}, {"detailed", L"Detailed debug logs"}};
     ComboBox logging;
     set_accessible_name(logging, L"Debug logging");
     for (const auto& [key, title] : modes) {
         logging.Items().Append(box_value(title));
-        if (std::ranges::all_of(preferences, [&](const Json& saved) { return saved.value("logging", "off") == key; })) {
+        if (std::ranges::all_of(preferences, [&](const Json& saved) { return logging_mode(saved) == key; })) {
             logging.SelectedIndex(static_cast<int32_t>(logging.Items().Size() - 1));
         }
     }
-    logging.SelectionChanged([this, members, modes, tell, in_engine = !injected.empty()](auto const& sender, auto&&) {
+    logging.SelectionChanged([this, members, modes, tell, injected = !injected.empty()](auto const& sender, auto&&) {
         const auto index = sender.template as<ComboBox>().SelectedIndex();
         if (index < 0) return;
-        bool saved = true, needs_restart = false;
-        for (auto page : members) {
-            // Detailed logs come from the engine, so a module with its own process writes its mod logs.
-            const auto& mode = modes[index].first == "detailed" && !page->in_engine ? std::string("mod") : modes[index].first;
-            const auto result = ask_host(host, HostAction::logging, page->id() + ' ' + mode);
-            saved &= result != 0;
-            needs_restart |= result == 2;
-        }
-        tell(!saved ? L"Could not save this option." : needs_restart ? L"Saved. Restart the module to apply it."
-            : in_engine && modes[index].first != "off" ? L"Saved. View the logs with a tool such as DebugView." : L"Saved.");
+        bool saved = true;
+        for (auto page : members) saved &= ask_host(host, HostAction::logging, page->id() + ' ' + modes[index].first) != 0;
+        tell(!saved ? L"Could not save this option."
+            : injected && modes[index].first != "off" ? L"Saved. View the logs with a tool such as DebugView." : L"Saved.");
     });
     row(L"Debug logging", L"Can be useful for troubleshooting issues with the mod.", buttons({combined ? nullptr : show_log(*members.front()), logging}));
 
@@ -1635,17 +1598,11 @@ void SettingsWindow::render_fields(ModulePage& page, StackPanel panel) {
 
 void SettingsWindow::apply(ModulePage& page) {
     try {
-        auto revision = page.commit();
-        auto request = page.definition.at("id").get<std::string>() + ' ' + revision;
-        auto result = ask_host(host, HostAction::apply, request);
-        if (result == 1 || result == 3) {
-            page.pending_revision = std::move(revision);
-            page.notice = L"Applying settings…";
-        } else {
-            page.pending_revision.clear();
-            page.notice = result == 5 ? L"Settings saved." : result == 2 ? L"Settings saved. The module is off."
-                : result == 4 ? L"Settings saved, but the module could not use them." : L"Settings saved, but the app did not respond.";
-        }
+        page.commit();
+        auto result = ask_host(host, HostAction::apply, page.id());
+        page.notice = result == 5 ? L"Settings saved." : result == 2 ? L"Settings saved. The module is off."
+            : result == 4 ? L"Settings saved, but the module could not use them. " + wide(load_json(page.directory / L"controller.json").value("detail", ""))
+            : L"Settings saved, but the app did not respond.";
     } catch (const std::exception& error) { page.notice = L"Could not save settings. " + wide(error.what()); }
     refresh_status();
 }

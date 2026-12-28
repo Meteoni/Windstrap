@@ -1,4 +1,4 @@
-"""Exercise the x64 authoring pipeline and standalone worker on Windows."""
+"""Exercise the authoring pipeline on Windows. verify-runtime.py runs what it builds."""
 
 import argparse
 import concurrent.futures
@@ -8,7 +8,6 @@ import pathlib
 import subprocess
 import sys
 import tempfile
-import time
 import uuid
 
 
@@ -40,125 +39,7 @@ def build(kit, artifacts, project, expected_failure=None):
     return pathlib.Path(project["output"])
 
 
-def defaults(schema):
-    result = {}
-    for item in schema:
-        value = item["value"]
-        if isinstance(value, list) and value:
-            if isinstance(value[0], dict):
-                value = defaults(value)
-            elif isinstance(value[0], list):
-                value = [defaults(row) for row in value]
-        result[item["key"]] = value
-    return result
 
-
-def flatten(value, name=""):
-    if isinstance(value, dict):
-        return {key: item for child, data in value.items() for key, item in flatten(data, f"{name}.{child}" if name else child).items()}
-    if isinstance(value, list):
-        return {key: item for index, data in enumerate(value) for key, item in flatten(data, f"{name}[{index}]").items()}
-    return {name: value}
-
-
-def wait_for(path, marker, process):
-    deadline = time.monotonic() + 12
-    while time.monotonic() < deadline:
-        try:
-            if marker in path.read_text(encoding="utf-8", errors="replace"):
-                return
-        except (FileNotFoundError, PermissionError):
-            pass  # The worker may be replacing status.json at this instant.
-        if process.poll() is not None:
-            break
-        time.sleep(0.05)
-    raise AssertionError(f"Missing {marker!r} in {path.read_text(encoding='utf-8', errors='replace')}")
-
-
-def probe_worker(bundle, module, values, ready, edit, confirmation, *, artifacts=ARTIFACTS):
-    state = artifacts / f"state-{module}"
-    state.mkdir(exist_ok=True)
-    settings = state / "settings.json"
-    log = state / "worker.log"
-    status = state / "status.json"
-    write_json(settings, {"version": 1, "revision": "initial", "values": values})
-    write_json(state / "preferences.json", {"logging": "mod"})
-    worker = subprocess.Popen(
-        [bundle / "runtime" / "Worker.exe", bundle / "modules" / f"{module}.dll", state],
-        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
-    try:
-        wait_for(log, ready, worker)
-        write_json(settings, {"version": 1, "revision": "second", "values": values | edit})
-        worker.stdin.write(b"reload stale\n")
-        worker.stdin.flush()
-        wait_for(log, "Settings revision was superseded", worker)
-        wait_for(status, '"revision": "stale"', worker)
-        assert json.loads(status.read_text(encoding="utf-8"))["state"] == "reload-failed"
-        worker.stdin.write(b"reload second\n")
-        worker.stdin.flush()
-        wait_for(log, confirmation, worker)
-        wait_for(status, '"revision": "second"', worker)
-        assert json.loads(status.read_text(encoding="utf-8"))["state"] == "reloaded"
-        worker.stdin.write(b"stop\n")
-        worker.stdin.flush()
-        assert worker.wait(12) == 0
-    finally:
-        if worker.poll() is None:
-            worker.kill()
-            worker.wait()
-    assert "Worker stopped" in log.read_text(encoding="utf-8")
-    print(f"Lifecycle passed for {module}")
-
-
-def verify_logging(app, artifacts, module):
-    state = artifacts / "logging-modes"
-    state.mkdir()
-    log = state / "worker.log"
-    status = state / "status.json"
-    write_json(state / "settings.json", {
-        "version": 1, "revision": "current", "values": flatten(defaults(module["schema"])),
-    })
-    worker = subprocess.Popen(
-        [app / "runtime" / "Worker.exe", app / "modules" / f'{module["id"]}.dll', state],
-        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
-    try:
-        wait_for(status, '"state": "ready"', worker)
-        worker.stdin.write(b"reload off-before\n")
-        worker.stdin.flush()
-        wait_for(status, '"revision": "off-before"', worker)
-        assert not log.exists(), "Off created a worker log"
-
-        worker.stdin.write(b"logging errors\nreload current\n")
-        worker.stdin.flush()
-        wait_for(status, '"state": "reloaded"', worker)
-        assert not log.exists(), "Errors only created a log on success"
-        worker.stdin.write(b"reload errors-mode\n")
-        worker.stdin.flush()
-        wait_for(status, '"revision": "errors-mode"', worker)
-        assert log.read_text(encoding="utf-8").splitlines() == [
-            "Worker reload-failed Settings revision was superseded",
-        ]
-
-        worker.stdin.write(b"logging mod\nreload current\n")
-        worker.stdin.flush()
-        wait_for(status, '"state": "reloaded"', worker)
-        assert "reloaded rule:" in log.read_text(encoding="utf-8")
-        logged = log.read_bytes()
-        worker.stdin.write(b"logging off\nreload off-after\n")
-        worker.stdin.flush()
-        wait_for(status, '"revision": "off-after"', worker)
-        assert log.read_bytes() == logged, "Off changed an existing worker log"
-        worker.stdin.write(b"stop\n")
-        worker.stdin.flush()
-        assert worker.wait(12) == 0
-        assert log.read_bytes() == logged
-    finally:
-        if worker.poll() is None:
-            worker.kill()
-            worker.wait()
-    print("Worker logging modes passed, including live switching and errors with logging Off")
 
 
 def verify_source_encoding(kit, artifacts, example, fixture):
@@ -242,7 +123,7 @@ def verify_combined(kit, artifacts):
     catalog_file = bundle / "app" / "resources" / "app-catalog.json"
     catalog = json.loads(catalog_file.read_text(encoding="utf-8"))
     assert catalog["groups"] == project["groups"] and catalog["tray"]["settingsIn"] == "tray-menu"
-    assert not (bundle / "app" / "engine").exists(), "Tool mods don't need the engine"
+    assert {entry.name for entry in (bundle / "app/engine/1").iterdir()} == {"64", "engine.ini"}, "Tool mods only need the x64 engine"
     # A mod that uses Windstrap's API is built again without it for Windhawk.
     modules = {module["id"]: module for module in catalog["modules"]}
     assert "exportDllSha256" not in modules["header-lifecycle"]
@@ -294,14 +175,17 @@ def verify_combined(kit, artifacts):
 
 
 def verify_architectures(kit, artifacts):
-    """An injected mod is built for each architecture that it and the app support."""
-    probe = (ROOT / "tests/fixtures/injected-probe.wh.cpp").read_text(encoding="utf-8")
+    """A mod that loads into other programs, even if it names none, is built for each architecture that it and the app support."""
+    injected, hybrid = ((ROOT / f"tests/fixtures/{name}-probe.wh.cpp").read_text(encoding="utf-8") for name in ("injected", "hybrid"))
+    unnamed = injected.replace("// @include         windstrap-probe-target.exe\n", "")
     header = "// @version         1.0\n"
     machines = {"32": 0x14C, "64": 0x8664, "arm64": 0xAA64}
-    cases = ((None, False, ["64", "32"]), (None, True, ["64", "32", "arm64"]), ("x86-64", True, ["64", "arm64"]), ("amd64", True, ["64"]), ("x86", True, ["32"]))
+    cases = ((injected, None, False, ["64", "32"]), (injected, None, True, ["64", "32", "arm64"]), (injected, "x86-64", True, ["64", "arm64"]),
+             (injected, "amd64", True, ["64"]), (injected, "x86", True, ["32"]), (hybrid, None, True, ["64", "32", "arm64"]),
+             (unnamed, None, False, ["64", "32"]))
 
     def check(case):
-        index, (declared, arm64, expected) = case
+        index, (probe, declared, arm64, expected) = case
         folder = artifacts / f"arch-{index}"
         folder.mkdir()
         source = folder / "probe.wh.cpp"
@@ -310,10 +194,11 @@ def verify_architectures(kit, artifacts):
                                      "arm64": arm64, "exportWindhawk": True, "modules": [{"source": str(source)}]})
         module = json.loads((bundle / "app/resources/app-catalog.json").read_text(encoding="utf-8"))["modules"][0]
         assert sorted(module["libraries"]) == sorted(expected), module["libraries"]
+        assert module["ownProcess"] == (probe is hybrid) and module["targets"] == ([] if probe is unnamed else ["windstrap-probe-target.exe"]), module
         for name, expected_hash in module["libraries"].items():
-            files = [bundle / "app/modules" / ("" if name == "64" else name) / "injected-probe.dll", bundle / "app/engine/1" / name / "windhawk.dll"]
+            files = [bundle / "app/modules" / ("" if name == "64" else name) / f"{module['id']}.dll", bundle / "app/engine/1" / name / "windhawk.dll"]
             assert digest(files[0]) == expected_hash
-            assert (folder / "app Windhawk" / {"32": "x86", "64": "x64", "arm64": "arm64"}[name] / "injected-probe.dll").is_file()
+            assert (folder / "app Windhawk" / {"32": "x86", "64": "x64", "arm64": "arm64"}[name] / f"{module['id']}.dll").is_file()
             for file in files:
                 data = file.read_bytes()
                 assert int.from_bytes(data[(pe := int.from_bytes(data[60:64], "little")) + 4:pe + 6], "little") == machines[name], file
@@ -322,17 +207,8 @@ def verify_architectures(kit, artifacts):
 
     with concurrent.futures.ThreadPoolExecutor(3) as pool:
         list(pool.map(check, enumerate(cases)))
-    print("Injected mods were built for x64, x86, and ARM64 as their metadata and the project ask")
+    print("Injected and hybrid mods were built for x64, x86, and ARM64 as their metadata and the project ask")
 
-
-def verify_reference_mods(kit, artifacts):
-    standard, catalog = verify_variants(kit, artifacts, ROOT / "examples" / "desktop-tools.json", "desktop-tools")
-    mod = next(module for module in catalog["modules"] if module["id"] == "virtual-desktop-helper")
-    values = flatten(defaults(mod["schema"]))
-    for key in ("EnableSwitchDesktop", "EnableMoveWindow", "EnablePrevNextDesktop", "EnablePinWindow"):
-        values[key] = False
-    probe_worker(standard, mod["id"], values, "Hotkey thread ready", {"SwitchDesktopModifier": "ctrl"}, 'value="ctrl"',
-                 artifacts=artifacts)
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -356,7 +232,7 @@ def main():
     fixture_project["modules"][0]["source"] = str(fixture)
     catalog_file = app / "resources" / "app-catalog.json"
     module = catalog["modules"][0]
-    assert module["workerLifecycle"] == "header" and "fr" in module["translations"]
+    assert module["ownProcess"] and not module["targets"] and "fr" in module["translations"]
 
     user_file = bundle / "app" / "resources" / "user-notes.txt"
     user_file.write_text("Keep this file when rebuilding.", encoding="utf-8")
@@ -373,14 +249,7 @@ def main():
     assert (bundle / "Settings Fixture.exe").is_file()
     collision.unlink()
     print("Rebundling kept user files and portable preferences and rolled back a filename collision")
-    probe_worker(bundle / "app", module["id"], flatten(defaults(module["schema"])), "entry thread matches loader: 1",
-                 {"General.Rules[0].Title": "updated"}, "reloaded rule: updated", artifacts=artifacts)
-    state = artifacts / "state-header-lifecycle"
-    log = (state / "worker.log").read_text(encoding="utf-8")
-    order = [log.index(event) for event in ("fixture after init", "entry thread", "entry loop returned", "fixture before uninit", "fixture uninitialized")]
-    assert order == sorted(order), log
-    assert json.loads((state / "storage.json").read_text(encoding="utf-8"))["::wh_select_option::General.Device::first"] == "First device (online)"
-    verify_logging(app, artifacts, module)
+
     invalid_tray = {"leftClick": "none", "rightClick": "menu", "items": [{"action": "toggle", "module": "missing"}]}
     build(kit, artifacts, {**fixture_project, "tray": invalid_tray}, "Select an included module")
 
@@ -391,18 +260,17 @@ def main():
     for changed, expected in (
         (fixture_bytes.replace("#! $min: 0", "#! $min: nope"), "$min"),
         (fixture_bytes.replace("@architecture    x86-64", "@architecture    x86"), "does not allow x64"),
-        (fixture_bytes.replace("Wh_Log(L\"fixture uninitialized\");", "Wh_ApplyHookOperations();"), "Unsupported Windhawk API import"),
-        (fixture_bytes.replace("#include <windhawk_tool_mod.h>", "#define WH_TOOL_MOD_HYBRID\n#include <windhawk_tool_mod.h>"), "Hybrid tool mods are not supported"),
+        (fixture_bytes.replace("void WhTool_ModUninit()", "int WhTool_ModUninit()"), "Clang compilation failed"),
     ):
         bad_source.write_text(changed, encoding="utf-8")
         build(kit, artifacts, fixture_project, expected)
         assert digest(catalog_file) == good_catalog
-    print("Malformed settings, incompatible architecture, and unsupported API were rejected; last bundle stayed usable")
+    print("Malformed settings, an incompatible architecture, and code that doesn't compile were rejected; last bundle stayed usable")
     verify_source_encoding(kit, artifacts, example, fixture)
     verify_combined(kit, artifacts)
     verify_architectures(kit, artifacts)
     if args.reference_mods:
-        verify_reference_mods(kit, artifacts)
+        verify_variants(kit, artifacts, ROOT / "examples" / "desktop-tools.json", "desktop-tools")
 
 
 if __name__ == "__main__":

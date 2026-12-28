@@ -9,8 +9,28 @@
 #include <vector>
 
 namespace kit {
+// Point one of a loaded library's imports at another function.
+inline void redirect_import(HMODULE image, std::string_view name, void* replacement) {
+    auto base = reinterpret_cast<BYTE*>(image);
+    auto headers = reinterpret_cast<IMAGE_NT_HEADERS*>(base + reinterpret_cast<IMAGE_DOS_HEADER*>(base)->e_lfanew);
+    auto imports = headers->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
+    if (!imports) return;
+    for (auto library = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + imports); library->Name; ++library) {
+        auto symbol = reinterpret_cast<IMAGE_THUNK_DATA*>(base + (library->OriginalFirstThunk ? library->OriginalFirstThunk : library->FirstThunk));
+        auto address = reinterpret_cast<IMAGE_THUNK_DATA*>(base + library->FirstThunk);
+        for (; symbol->u1.AddressOfData; ++symbol, ++address) {
+            if (IMAGE_SNAP_BY_ORDINAL(symbol->u1.Ordinal) ||
+                name != reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(base + symbol->u1.AddressOfData)->Name) continue;
+            DWORD protection;
+            if (!VirtualProtect(&address->u1.Function, sizeof(void*), PAGE_READWRITE, &protection)) win_error("Redirect a library import");
+            address->u1.Function = reinterpret_cast<ULONG_PTR>(replacement);
+            VirtualProtect(&address->u1.Function, sizeof(void*), protection, &protection);
+        }
+    }
+}
+
 // Adds a Settings item to the menu a module opens from its own tray icon. Only the module's
-// imports are redirected, so its code and the rest of the worker are unaffected.
+// imports are redirected, so its code and the rest of the process are unaffected.
 class TrayMenu {
     struct Icon {
         HWND window;
@@ -114,24 +134,7 @@ class TrayMenu {
         return show(menu, flags, owner, [&](UINT actual) { return TrackPopupMenuEx(menu, actual, x, y, owner, area); });
     }
 
-    static void redirect(HMODULE image, std::string_view name, void* replacement) {
-        auto base = reinterpret_cast<BYTE*>(image);
-        auto headers = reinterpret_cast<IMAGE_NT_HEADERS*>(base + reinterpret_cast<IMAGE_DOS_HEADER*>(base)->e_lfanew);
-        auto imports = headers->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
-        if (!imports) return;
-        for (auto library = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + imports); library->Name; ++library) {
-            auto symbol = reinterpret_cast<IMAGE_THUNK_DATA*>(base + (library->OriginalFirstThunk ? library->OriginalFirstThunk : library->FirstThunk));
-            auto address = reinterpret_cast<IMAGE_THUNK_DATA*>(base + library->FirstThunk);
-            for (; symbol->u1.AddressOfData; ++symbol, ++address) {
-                if (IMAGE_SNAP_BY_ORDINAL(symbol->u1.Ordinal) ||
-                    name != reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(base + symbol->u1.AddressOfData)->Name) continue;
-                DWORD protection;
-                if (!VirtualProtect(&address->u1.Function, sizeof(void*), PAGE_READWRITE, &protection)) win_error("Add the Settings menu item");
-                address->u1.Function = reinterpret_cast<ULONG_PTR>(replacement);
-                VirtualProtect(&address->u1.Function, sizeof(void*), protection, &protection);
-            }
-        }
-    }
+
 
 public:
     static void attach(HMODULE image, std::wstring_view module_id, HWND app, std::wstring caption, bool top) {
@@ -141,9 +144,9 @@ public:
         module = module_key(module_id);
         open_message = RegisterWindowMessageW(open_settings_name);
         icon_message = RegisterWindowMessageW(module_icon_name);
-        redirect(image, "Shell_NotifyIconW", reinterpret_cast<void*>(notify_icon));
-        redirect(image, "TrackPopupMenu", reinterpret_cast<void*>(track));
-        redirect(image, "TrackPopupMenuEx", reinterpret_cast<void*>(track_ex));
+        redirect_import(image, "Shell_NotifyIconW", reinterpret_cast<void*>(notify_icon));
+        redirect_import(image, "TrackPopupMenu", reinterpret_cast<void*>(track));
+        redirect_import(image, "TrackPopupMenuEx", reinterpret_cast<void*>(track_ex));
     }
 };
 }  // namespace kit

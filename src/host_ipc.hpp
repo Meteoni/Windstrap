@@ -9,7 +9,7 @@ inline constexpr PCWSTR settings_window_property = L"Windstrap.Settings";
 inline constexpr UINT open_settings_message = WM_APP + 9;
 // Posted by mods and by the settings window's launcher. wParam is the module_key to show, or 0 for Home.
 inline constexpr PCWSTR open_settings_name = L"Windstrap.OpenSettings";
-// Posted by a worker whose module owns the Settings menu item. lParam says whether its icon is in the tray.
+// Posted from the process of a module that owns the Settings menu item. lParam says whether its icon is in the tray.
 inline constexpr PCWSTR module_icon_name = L"Windstrap.ModuleIcon";
 enum class HostAction : ULONG_PTR { enable = 1, disable, apply, quit, settings_closed, logging, restart, processes, resume_engine };
 

@@ -122,6 +122,10 @@ if ($Target -in 'All','Runtime') {
         $headers = Join-Path $WindhawkRoot 'Compiler/include'
         $symbolFiles = @()
     }
+    # The parser comes with the headers of the same version.
+    $tag = [regex]::Match((Get-Content -Raw "$root/src/authoring.hpp"), 'upstream_tag = "([^"]+)"').Groups[1].Value
+    $version = (Get-Item -LiteralPath $parser).VersionInfo.ProductVersion
+    if ($version -ne $tag) { throw "Windstrap needs the files of Windhawk $tag, but $parser is from $version." }
     if ($WindhawkRoot) { $symbolFiles += Get-ChildItem "$WindhawkRoot/Engine/*" -Directory | ForEach-Object FullName }
     $symbolFiles = $symbolFiles | Where-Object { $folder = $_; !($architectures.Keys | Where-Object { !(Test-Path "$folder/$_/msdia140_windhawk.dll") }) } | Select-Object -First 1
     if (!$symbolFiles) { throw 'The symbol DLLs (msdia140_windhawk.dll and symsrv_windhawk.dll) for x64, x86, and ARM64 were not found. Pass -WindhawkRoot, or add a symbols folder to -AuthoringSupport.' }
@@ -153,12 +157,16 @@ if ($Target -in 'All','Runtime') {
     }
     New-Item -ItemType Directory -Force "$app/runtime" | Out-Null
     $flags = @('--driver-mode=g++','--target=x86_64-w64-windows-gnu','-fuse-ld=lld','-stdlib=libc++','-std=c++23','-O2','-static','-DUNICODE','-D_UNICODE',"-I$deps/include")
-    Invoke-Checked $clang ($flags + @('-shared','-Wno-dll-attribute-on-redeclaration',"-I$support/include",
-        "$root/src/runtime/compat.cpp",'-o',"$app/runtime/windhawk.dll"))
-    Invoke-Checked $clang ($flags + @('-municode',"$root/src/runtime/worker.cpp",'-o',"$app/runtime/Worker.exe"))
+    # Left by builds from before tool mods ran in the engine.
+    Remove-Item -LiteralPath "$app/runtime/Worker.exe", "$app/runtime/windhawk.dll", "$app/runtime/worker-imports.manifest" -ErrorAction Ignore
+    New-Item -ItemType Directory -Force "$build/native/ModHost" | Out-Null
+    Invoke-Checked $clang ($flags + @('-shared','-s',"$root/src/runtime/mod-host-library.cpp",'-lshell32','-luser32',
+        "-Wl,--out-implib,$build/native/ModHost/ModHost.lib",'-o',"$app/runtime/ModHost.dll"))
+    Invoke-Checked $clang ($flags + @('-municode','-mwindows','-s',"$root/src/runtime/mod-host.cpp","$build/native/ModHost/ModHost.lib",'-o',"$app/runtime/ModHost.exe"))
+    Copy-Item -LiteralPath "$root/src/runtime/mod-host.manifest" -Destination "$app/runtime/ModHost.exe.manifest" -Force
     Invoke-Checked $clang ($flags + @('-municode','-mwindows','-s',"$root/src/runtime/start-bundle.cpp",'-lshell32','-lwevtapi','-o',"$support/StartBundle.exe"))
     Copy-Item -LiteralPath "$root/src/ui/kit.ico" -Destination "$support/default.ico" -Force
-    Copy-Item -LiteralPath "$root/src/runtime/worker-imports.manifest" -Destination "$app/runtime"
+
     Invoke-Checked $clang ($flags + @('-municode',"$root/src/cli.cpp","$root/src/authoring.cpp",'-lbcrypt','-lole32','-o',"$app/Bundle.exe"))
 }
 

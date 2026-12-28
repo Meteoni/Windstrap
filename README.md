@@ -2,7 +2,7 @@
 
 Turn [Windhawk](https://windhawk.net/) mods into a standalone Windows 11 tray app. Give Windstrap the original `.wh.cpp` files and it builds a portable app with a tray icon, a Home page for turning modules on and off, and a Settings page for each one. The people you share it with don't need Windhawk or a compiler.
 
-Mods that run in their own process get a worker process each. Mods that target other programs, such as Explorer, are loaded by a bundled copy of Windhawk's own engine.
+Mods are loaded by a bundled copy of Windhawk's own engine, whether they run in their own process, target other programs such as Explorer, or do both.
 
 ## Bundle an app
 
@@ -56,15 +56,14 @@ Run the `.exe` in the output folder and keep the `app` folder beside it. The app
 - Closing the window leaves the modules running. **Quit** is at the bottom of the sidebar and in the tray menu. In a single-module app it's under **Advanced**.
 - If Explorer crashes repeatedly, the app pauses the modules that load into other programs until you choose **Resume**.
 
-Logs of modules with their own process open from **Show log output**. Modules inside other programs write to the debug output, which you can view with a tool such as [DebugView](https://learn.microsoft.com/sysinternals/downloads/debugview).
+Logs of modules with their own process open from **Show log output**. Inside other programs, modules write to the debug output, which you can view with a tool such as [DebugView](https://learn.microsoft.com/sysinternals/downloads/debugview).
 
 Mods that use symbols download them from Microsoft the first time they load, which can take a minute or more. They are kept in `data`.
 
 ## Limits
 
 - The app itself is x64. Mods that load into other programs work in 64-bit and 32-bit ones, as far as each mod supports them. **Support ARM64 programs** adds native programs on ARM64 PCs, but hasn't been tested on one yet.
-- Mods that load into other programs can't bring their own extra DLLs.
-- Hybrid tool mods, which run in their own process and inside other programs, aren't supported.
+
 - UIAccess isn't available. Administrator mode covers most elevated windows.
 - Bundled apps can run alongside each other and Windhawk, but don't run the same mod in more than one of them.
 
@@ -90,7 +89,7 @@ Set `WINDHAWK_KIT_STARTUP_LOG=1` to write a startup trace to `data/winui-startup
 
 ## Build Windstrap from source
 
-You need Git, Visual Studio 2022 Build Tools with the C++ x64/x86 and ARM64 tools, Windows SDK `10.0.26100.0`, and [Windhawk 2.0 beta 1](https://github.com/ramensoftware/windhawk/releases/tag/2.0.0-beta.1) for its compiler, settings parser, and symbol DLLs. Run this in the repository root:
+You need Git, Visual Studio 2022 Build Tools with the C++ x64/x86 and ARM64 tools, Windows SDK `10.0.26100.0`, and [Windhawk 2.0.0-beta.1](https://github.com/ramensoftware/windhawk/releases/tag/2.0.0-beta.1) for its compiler, settings parser, and symbol DLLs. Run this in the repository root:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build-kit.ps1 -Restore
@@ -102,6 +101,8 @@ The script downloads the pinned dependencies and checks their SHA-256 hashes, ap
 - `-Compiler` and `-AuthoringSupport` select the compiler and the authoring files separately.
 - `-Distribution` builds into another folder, for example while Windstrap is open.
 
+To move to another Windhawk release, run `.\update-windhawk.ps1` with its tag. It updates the pinned version everywhere if the engine patch still applies, and lists what's left to do.
+
 ## Test Windstrap
 
 ```powershell
@@ -109,9 +110,16 @@ python tests/verify-bundle.py
 python tests/verify-runtime.py
 ```
 
-The first checks bundling: both privilege modes, hashes, settings reload, combined modules, and rollback after a failed build. The second runs a generated app for about a minute, with real tray icons and windows, and checks loading, settings, tray menus, the settings API, and unloading. Its injected test mod only enters the test's own processes.
+The first checks bundling: both privilege modes, hashes, settings reload, combined modules, and rollback after a failed build. The second runs a generated app for about a minute, with real tray icons and windows, and checks tool mods, loading, settings, tray menus, the settings API, and unloading. Its injected test mod only enters the test's own processes.
 
-Pass a folder to test a build other than `dist/Windstrap`. The optional [Desktop Tools recipe](examples/desktop-tools.json) needs your own copies of `multiwm.wh.cpp` and `virtual-desktop-helper.wh.cpp` in `reference-mods/`. Pass `--reference-mods` to `verify-bundle.py` to test it too.
+`verify-flags.py` checks that mods are compiled with the same flags as in Windhawk. `check-mods.py` bundles every mod in a folder, such as a copy of [windhawk-mods](https://github.com/ramensoftware/windhawk-mods), and lists the ones that can't be. Name some mods to check only those:
+
+```powershell
+python tests/verify-flags.py
+python tests/check-mods.py ..\windhawk-mods\mods taskbar-*
+```
+
+Pass a folder to test a build other than `dist/Windstrap`, or `--kit` for `check-mods.py`. The optional [Desktop Tools recipe](examples/desktop-tools.json) needs your own copies of `multiwm.wh.cpp` and `virtual-desktop-helper.wh.cpp` in `reference-mods/`. Pass `--reference-mods` to `verify-bundle.py` to test it too.
 
 ## License
 

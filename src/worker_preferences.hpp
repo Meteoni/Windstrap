@@ -1,22 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 #include "process.hpp"
-#include <array>
-#include <optional>
+
 
 namespace kit {
-// A worker exits with this code when its mod asks to start again with the new settings.
-inline constexpr DWORD worker_restart_code = 0x57524C44;
-
-enum class WorkerLogging { off, errors, mod };
-inline constexpr std::array<std::string_view, 3> worker_logging_keys{"off", "errors", "mod"};
-
-inline std::optional<WorkerLogging> parse_worker_logging(std::string_view key) {
-    for (size_t i = 0; i < worker_logging_keys.size(); ++i) {
-        if (worker_logging_keys[i] == key) return static_cast<WorkerLogging>(i);
-    }
-    return std::nullopt;
-}
+// A tool mod's process exits with this code when the engine didn't load the mod into it.
+inline constexpr DWORD mod_not_loaded_code = 0x57524C44;
+inline constexpr PCWSTR engine_folder = L"engine/1";
 
 inline Json read_worker_preferences(const fs::path& directory) {
     try {
@@ -26,11 +16,10 @@ inline Json read_worker_preferences(const fs::path& directory) {
     return Json::object();
 }
 
-inline WorkerLogging read_worker_logging(const fs::path& directory) {
-    auto preferences = read_worker_preferences(directory);
-    auto setting = preferences.find("logging");
-    if (setting == preferences.end() || !setting->is_string()) return WorkerLogging::off;
-    return parse_worker_logging(setting->get_ref<const std::string&>()).value_or(WorkerLogging::off);
+// "off", "mod", or "detailed", as in Windhawk. Earlier versions could also save "errors".
+inline std::string logging_mode(const Json& preferences) {
+    auto mode = preferences.value("logging", "off");
+    return mode == "mod" || mode == "detailed" ? mode : "off";
 }
 
 // Open on the first message so quiet workers never create a log.

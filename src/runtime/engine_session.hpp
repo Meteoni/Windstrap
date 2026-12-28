@@ -1,21 +1,26 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
-#include "../process.hpp"
+#include "../worker_preferences.hpp"
+#include <atomic>
 #include <ctime>
+#include <mutex>
 #include <set>
 #include <thread>
 
 namespace kit {
-// Hosts the bundled Windhawk engine, which loads modules into the processes they target.
+// Hosts the bundled Windhawk engine, which loads modules into their own processes and the programs they target.
 // The engine reads its portable INI files from data/engine and watches them for changes.
 class EngineSession {
     using IniSection = std::pair<std::wstring, std::vector<std::pair<std::wstring, std::wstring>>>;
-    fs::path binaries, data;
+    fs::path binaries, data, mod_host;
     HANDLE (*begin)() = nullptr;
     BOOL (*poll)(HANDLE) = nullptr;
     BOOL (*end)(HANDLE) = nullptr;
     Handle stopping;
     std::thread watcher;
+    std::mutex polling;
+    HANDLE session = nullptr;
+    std::atomic<bool> idle = false;
     std::set<std::wstring> scope;
     bool critical_scope = false;
     static constexpr PCWSTR architectures[]{L"32", L"64", L"arm64"};
@@ -71,13 +76,18 @@ class EngineSession {
 public:
     struct Target {
         Json metadata;
+        bool own_process = false;
+        std::vector<std::wstring> programs; // The other programs it loads into.
         std::wstring library;
-        int change_time = 0;
+        std::set<std::wstring> files;
+        Json values;
+        int change_time = 0; // The engine tells the mod that its settings changed when this does.
         std::set<std::wstring> processes;
         bool critical_patterns = false;
     };
 
-    EngineSession(const fs::path& app, const fs::path& state) : binaries(app / L"engine/1/64"), data(state / L"engine") {
+    EngineSession(const fs::path& app, const fs::path& state) : binaries(app / engine_folder / L"64"), data(state / L"engine"),
+        mod_host(app / L"runtime" / L"ModHost.exe") {
         fs::create_directories(data / L"Mods/64");
         enable_debug_privilege();
         // Load by full path so another copy's engine is never picked up.
@@ -93,21 +103,57 @@ public:
 
     // Loaded libraries can't be replaced, so each build of a module gets its own file name.
     // The builds for different processor architectures share the name.
-    Target install(const fs::path& modules, const std::string& id, const Json& libraries, Json metadata) const {
+    Target install(const fs::path& modules, const Json& definition) const {
+        const auto id = definition.at("id").get<std::string>();
+        const auto& libraries = definition.at("libraries");
         auto name = id;
         for (const auto& hash : libraries) name += '_' + hash.get<std::string>().substr(0, 12);
-        Target target{std::move(metadata), wide(name) + L".dll"};
+        Target target{definition.at("metadata"), definition.at("ownProcess").get<bool>(), strings(definition.at("targets")), wide(name) + L".dll"};
+        target.files = {target.library, wide(id) + L".ini"};
         for (const auto& item : libraries.items()) {
             const auto folder = wide(item.key());
-            auto destination = data / L"Mods" / folder / target.library;
-            if (fs::exists(destination)) continue;
-            fs::create_directories(destination.parent_path());
-            auto temporary = destination;
-            temporary += L".tmp";
-            fs::copy_file((folder == L"64" ? modules : modules / folder) / (wide(id) + L".dll"), temporary, fs::copy_options::overwrite_existing);
-            fs::rename(temporary, destination);
+            const auto source = folder == L"64" ? modules : modules / folder;
+            auto copy = [&](const std::wstring& from, const std::wstring& to) {
+                auto destination = data / L"Mods" / folder / to;
+                fs::create_directories(destination.parent_path());
+                auto temporary = destination;
+                temporary += L".tmp";
+                fs::copy_file(source / from, temporary, fs::copy_options::overwrite_existing);
+                fs::rename(temporary, destination);
+            };
+            if (!fs::exists(data / L"Mods" / folder / target.library)) copy(wide(id) + L".dll", target.library);
+            // Mods find the DLLs they bring beside them, as in Windhawk.
+            for (const auto& dependency : strings(definition.at("dependencies"))) {
+                target.files.insert(dependency);
+                const auto installed = data / L"Mods" / folder / dependency;
+                if (fs::exists(source / dependency) && (!fs::exists(installed) || read_file(installed) != read_file(source / dependency))) copy(dependency, dependency);
+            }
         }
         return target;
+    }
+    // Hand what a tool mod stored under an earlier version of Windstrap to the engine, which keeps its own copy.
+    void adopt_storage(const std::string& id, const fs::path& directory) const {
+        const auto earlier = directory / L"storage.json", files = directory / L"files";
+        const auto storage = data / L"ModsWritable" / (wide(id) + L".ini"), folder = data / L"ModsWritable/mod-storage" / wide(id);
+        if (fs::exists(files) && !fs::exists(folder)) {
+            fs::create_directories(folder.parent_path());
+            fs::rename(files, folder);
+        }
+        if (!fs::exists(earlier)) return;
+        if (!fs::exists(storage)) {
+            IniSection values{L"LocalStorage", {}};
+            const auto stored = load_json(earlier);
+            for (const auto& [key, value] : stored.items()) {
+                std::wstring text;
+                if (value.is_array()) for (int byte : value) (text += L"0123456789ABCDEF"[byte >> 4]) += L"0123456789ABCDEF"[byte & 15];
+                else text = wide(value.is_string() ? value.get<std::string>() : value.dump());
+                // The engine refuses to store these too.
+                if (key.find_first_of("=\r\n") == key.npos && text.find_first_of(L"\r\n") == text.npos) values.second.emplace_back(wide(key), text);
+            }
+            fs::create_directories(storage.parent_path());
+            write_ini(storage, {values});
+        }
+        fs::remove(earlier);
     }
     // Remove modules and builds that this version of the app no longer contains.
     void clean(const std::set<std::wstring>& current) const {
@@ -125,12 +171,14 @@ public:
     void configure(const std::string& id, Target& target, const Json& preferences, const Json& values, bool enabled) const {
         auto custom = strings(preferences.value("include", Json::array()));
         const bool custom_only = preferences.value("customOnly", false);
-        auto include = strings(target.metadata.value("include", Json::array()));
+        const auto& include = target.programs;
+        if (target.own_process) custom.push_back(mod_host.wstring());
         target.processes = {custom.begin(), custom.end()};
         if (!custom_only) target.processes.insert(include.begin(), include.end());
         target.critical_patterns = preferences.value("criticalPatterns", false);
-        target.change_time = (std::max)(static_cast<int>(std::time(nullptr) & 0x7fffffff), target.change_time + 1);
-        const auto logging = preferences.value("logging", "off");
+        const int change_time = target.values == values ? target.change_time
+            : (std::max)(static_cast<int>(std::time(nullptr) & 0x7fffffff), target.change_time + 1);
+        const auto logging = logging_mode(preferences);
         IniSection settings{L"Settings", {}};
         for (const auto& [key, value] : values.items()) {
             settings.second.emplace_back(wide(key), wide(value.is_string() ? value.get<std::string>() : value.dump()));
@@ -143,8 +191,10 @@ public:
             {L"IncludeExcludeCustomOnly", custom_only ? L"1" : L"0"},
             {L"PatternsMatchCriticalSystemProcesses", target.critical_patterns ? L"1" : L"0"},
             {L"Architecture", joined(strings(target.metadata.value("architecture", Json::array())))},
-            {L"Version", wide(target.metadata.value("version", "1.0"))}, {L"SettingsChangeTime", std::to_wstring(target.change_time)}}},
+            {L"Version", wide(target.metadata.value("version", "1.0"))}, {L"SettingsChangeTime", std::to_wstring(change_time)}}},
             std::move(settings)});
+        target.values = values; // Only settings that could be written.
+        target.change_time = change_time;
     }
 
     // Limit the engine to the programs that modules name. A pattern needs every process to be considered, but listing it
@@ -158,25 +208,45 @@ public:
     }
 
     // Enter only the processes that enabled modules ask for, and none when nothing needs the engine.
+    // Programs it has already entered follow their modules' files on their own until this process ends. They can't report
+    // their status to a new session though, so keep the current one whenever it reaches far enough.
     void follow(const std::set<std::wstring>& wanted, bool critical) {
-        if (watcher.joinable() && !wanted.empty() && std::ranges::includes(scope, wanted) && critical == critical_scope) return;
+        idle = wanted.empty();
+        if (idle || (watcher.joinable() && std::ranges::includes(scope, wanted) && (critical_scope || !critical))) return;
         stop();
-        if (wanted.empty()) return;
         write_ini(data / L"settings.ini", {{L"Settings", scope_settings(wanted, critical)}});
         ResetEvent(stopping.get());
-        auto session = begin();
+        session = begin();
         if (!session) throw std::runtime_error("The Windhawk engine could not start");
         scope = wanted;
         critical_scope = critical;
-        watcher = std::thread([this, session] {
-            do poll(session); while (WaitForSingleObject(stopping.get(), 100) == WAIT_TIMEOUT);
+        watcher = std::thread([this] {
+            do if (!idle) enter_new_processes(); while (WaitForSingleObject(stopping.get(), 100) == WAIT_TIMEOUT);
             end(session);
         });
+    }
+    // Start a tool mod's process. It stays suspended until the engine is in it, because the mod has to load first.
+    PROCESS_INFORMATION launch_mod(const std::string& id, const Target& target, const fs::path& state, const std::vector<std::wstring>& menu) const {
+        auto command = quote(mod_host.wstring());
+        for (const auto& argument : {std::wstring(L"-windhawk-tool-mod"), wide(id), std::wstring(L"-tool-mod"), wide(id), state.wstring(), target.library}) command += L' ' + quote(argument);
+        for (const auto& argument : menu) command += L' ' + quote(argument);
+        STARTUPINFOW startup{sizeof(startup)};
+        startup.dwFlags = STARTF_FORCEOFFFEEDBACK;
+        PROCESS_INFORMATION process{};
+        if (!CreateProcessW(mod_host.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_SUSPENDED, nullptr, mod_host.parent_path().c_str(), &startup, &process)) {
+            win_error("Start the module's process");
+        }
+        return process;
+    }
+    void enter_new_processes() {
+        std::lock_guard lock(polling);
+        if (session) poll(session);
     }
     void stop() {
         if (!watcher.joinable()) return;
         SetEvent(stopping.get());
         watcher.join();
+        session = nullptr;
         scope.clear();
     }
 };

@@ -18,23 +18,23 @@ struct TrayHost {
         std::string id;
         std::wstring name;
         fs::path state;
-        bool reload = false, enabled = true, stopping = false, restart = false;
+        bool own_process = false, injected = false; // A module can do both: run in its own process and load into other programs.
+        bool enabled = true, stopping = false, restart = false;
         DWORD pid = 0;
         HWND host = nullptr;
         size_t index = 0;
+        ULONGLONG applied = 0; // When its settings last changed.
+        std::string problem;   // Why it could not be installed.
         HANDLE wait = nullptr;
-        Handle process, pipe;
-        std::optional<EngineSession::Target> target; // Set for modules that run inside other processes.
-
-        bool send(std::string_view line) const {
-            DWORD written;
-            return pipe && WriteFile(pipe.get(), line.data(), static_cast<DWORD>(line.size()), &written, nullptr) && written == line.size();
-        }
+        Handle process;
+        EngineSession::Target target;
         void report(std::string_view status, std::string_view detail = {}) const {
-            save_json(state / L"controller.json", {{"state", status}, {"pid", pid}, {"enabled", enabled}, {"detail", detail}});
+            // This is only what Settings shows, so go on without it, for example when the disk is full.
+            try { save_json(state / L"controller.json", {{"state", status}, {"pid", pid}, {"enabled", enabled}, {"detail", detail}}); }
+            catch (const std::exception&) {}
         }
         void log_error(std::string_view detail) const {
-            if (read_worker_logging(state) == WorkerLogging::off) return;
+            if (logging_mode(read_worker_preferences(state)) == "off") return;
             try {
                 auto file = open_worker_log(state);
                 append_worker_log(file.get(), detail);
@@ -42,7 +42,7 @@ struct TrayHost {
         }
     };
 
-    fs::path folder = executable_directory();
+    fs::path folder = fs::canonical(executable_directory()); // The engine compares full paths.
     fs::path app = folder / L"app";
     fs::path state = folder / L"data";
     Json catalog = load_json(app / L"resources/app-catalog.json");
@@ -70,7 +70,7 @@ struct TrayHost {
     Module* icon_module = nullptr;
     bool module_icon = false, waiting_for_icon = false;
     static constexpr UINT tray_message = WM_APP + 8;
-    static constexpr UINT worker_exited_message = WM_APP + 10;
+    static constexpr UINT process_exited_message = WM_APP + 10;
     static constexpr UINT settings_exited_message = WM_APP + 11;
     static constexpr UINT explorer_crashed_message = WM_APP + 12;
     static constexpr UINT_PTR icon_timer = 0x10000;
@@ -128,7 +128,7 @@ struct TrayHost {
         ChangeWindowMessageFilterEx(window, explorer_restarted, MSGFLT_ALLOW, nullptr);
         engine_paused = load_host_state().value("enginePaused", false);
         std::string engine_error;
-        if (std::ranges::any_of(catalog.at("modules"), runs_in_engine)) try { engine = std::make_unique<EngineSession>(app, state); }
+        try { engine = std::make_unique<EngineSession>(app, state); }
         catch (const std::exception& failure) { engine_error = failure.what(); }
         std::set<std::wstring> engine_files;
         modules.reserve(catalog.at("modules").size());
@@ -136,7 +136,8 @@ struct TrayHost {
             auto& module = modules.emplace_back();
             module.id = definition.at("id").get<std::string>();
             module.name = wide(definition.at("name").get<std::string>());
-            module.reload = definition.value("reload", false);
+            module.own_process = definition.at("ownProcess").get<bool>();
+            module.injected = loads_into_programs(definition);
             module.state = state / wide(module.id);
             module.host = window;
             module.index = modules.size() - 1;
@@ -158,14 +159,12 @@ struct TrayHost {
                 }
             } catch (const std::exception&) {} // Leave a damaged snapshot available for repair in Settings.
             if (module.id == tray.value("settingsIn", "")) icon_module = &module;
-            if (runs_in_engine(definition)) {
-                module.target.emplace();
-                if (engine) try {
-                    module.target = engine->install(app / L"modules", module.id, definition.at("libraries"), definition.at("metadata"));
-                    engine_files.insert({module.target->library, wide(module.id) + L".ini"});
-                } catch (const std::exception& failure) { engine_error = failure.what(); }
-            } else if (module.enabled) start(module);
-            else module.report("stopped");
+            if (engine) try {
+                module.target = engine->install(app / L"modules", definition);
+                engine_files.merge(std::set(module.target.files));
+            } catch (const std::exception& failure) { module.problem = failure.what(); }
+            if (engine && module.own_process) try { engine->adopt_storage(module.id, module.state); }
+            catch (const std::exception& failure) { module.log_error(failure.what()); } // The mod starts without its earlier data.
         }
         groups = catalog.value("groups", Json::array());
         catalog = Json();
@@ -174,6 +173,7 @@ struct TrayHost {
             watch_explorer();
         }
         apply_engine(engine_error);
+        start_processes();
         update_icon(true);
         MSG event;
         while (GetMessageW(&event, nullptr, 0, 0) > 0) {
@@ -191,31 +191,44 @@ struct TrayHost {
         return Json::object();
     }
 
-    // Bring the engine and its reported state in line with the saved settings of every module it runs.
+    bool paused(const Module& module) const { return engine_paused && module.injected; }
+
+    // Bring the engine and its reported state in line with the saved settings of every module.
     void apply_engine(std::string error = {}, Module* changed = nullptr) {
-        std::set<std::wstring> wanted;
+        if (!engine && error.empty()) error = "The Windhawk engine could not start";
+        std::set<std::wstring> wanted, off;
         bool critical = false;
-        for (auto& module : modules) if (module.target) {
-            std::string detail = error;
-            const bool active = module.enabled && !module.stopping && !engine_paused;
-            if (engine && error.empty() && (!changed || changed == &module)) try {
-                auto settings = load_json(module.state / L"settings.json");
-                engine->configure(module.id, *module.target, read_worker_preferences(module.state), settings.at("values"), active);
+        for (auto& module : modules) {
+            std::string detail = error.empty() ? module.problem : error;
+            const bool active = module.enabled && !module.stopping && !paused(module) && module.problem.empty();
+            if (engine && detail.empty() && (!changed || changed == &module)) try {
+                // Settings that can't be used mustn't keep a module from being turned off.
+                const auto values = active ? load_json(module.state / L"settings.json").at("values") : module.target.values;
+                engine->configure(module.id, module.target, read_worker_preferences(module.state), values, active);
             } catch (const std::exception& failure) { detail = failure.what(); }
+            const auto& programs = module.target.processes;
             if (active) {
-                wanted.insert(module.target->processes.begin(), module.target->processes.end());
-                critical |= module.target->critical_patterns;
+                wanted.insert(programs.begin(), programs.end());
+                critical |= module.target.critical_patterns;
+            } else if (std::ranges::none_of(programs, [](const auto& program) { return program.find_first_of(L"*?") != program.npos; })) {
+                off.insert(programs.begin(), programs.end());
             }
-            if (!detail.empty()) module.report("stopped", detail);
+            if (module.own_process) {
+                if (module.process && !active) expect_exit(module);
+                else if (module.process && !module.stopping) module.report("running", detail);
+                else if (!module.process && (!detail.empty() || !active)) module.report("stopped", detail);
+            } else if (!detail.empty()) module.report("stopped", detail);
             else module.report(module.stopping ? "stopping" : active ? "running" : "stopped", module.enabled && engine_paused ? "Paused" : "");
             if (changed == &module && !detail.empty()) error = detail;
         }
+        // Reach the programs of modules that are off as well, so that turning them on doesn't take a new session.
+        if (!wanted.empty()) wanted.merge(off);
         if (engine) try { engine->follow(wanted, critical); }
         catch (const std::exception& failure) {
             error = failure.what();
-            for (auto& module : modules) if (module.target && module.enabled) module.report("stopped", error);
+            for (auto& module : modules) if (module.enabled) module.report("stopped", error);
         }
-        save_json(state / L"host.json", {{"enginePaused", engine_paused}});
+        if (!quitting) save_json(state / L"host.json", {{"enginePaused", engine_paused}});
         if (changed && !error.empty()) throw std::runtime_error(error);
     }
 
@@ -234,7 +247,7 @@ struct TrayHost {
         auto now = GetTickCount64();
         const bool repeated = last_crash && now - last_crash <= 60000;
         last_crash = now;
-        const bool running = std::ranges::any_of(modules, [](const auto& module) { return module.target && module.enabled; });
+        const bool running = std::ranges::any_of(modules, [](const auto& module) { return module.injected && module.enabled; });
         if (!repeated || engine_paused || !running) return;
         engine_paused = true;
         apply_engine();
@@ -325,7 +338,6 @@ struct TrayHost {
 
     void start(Module& module) {
         if (!module.enabled) return;
-        if (module.target) { module.stopping = false; apply_engine({}, &module); return; }
         if (module.process) {
             if (module.stopping) {
                 module.restart = true;
@@ -333,39 +345,40 @@ struct TrayHost {
             }
             return;
         }
+        module.stopping = false;
+        if (!module.own_process) { apply_engine({}, &module); return; }
+        try { apply_engine({}, &module); }
+        catch (const std::exception&) { return; } // Already reported.
+        launch(module);
+    }
+
+    void launch(Module& module) {
+        if (paused(module)) { module.report("stopped", "Paused"); return; }
         try {
-            SECURITY_ATTRIBUTES security{sizeof(security), nullptr, TRUE};
-            HANDLE reader, writer;
-            if (!CreatePipe(&reader, &writer, &security, 0)) win_error("Create worker command pipe");
-            Handle input(reader), commands(writer);
-            if (!SetHandleInformation(commands.get(), HANDLE_FLAG_INHERIT, 0)) win_error("Protect worker command pipe");
-            auto output = inherited_file(L"NUL", GENERIC_WRITE, OPEN_EXISTING);
-            save_json(module.state / L"status.json", {{"state", "starting"}});
-            auto runtime = app / L"runtime";
-            auto dll = app / L"modules" / (wide(module.id) + L".dll");
-            std::vector<std::wstring> arguments{dll.wstring(), module.state.wstring()};
+            std::vector<std::wstring> menu;
             if (&module == icon_module) {
                 auto label = tray.value("settingsLabel", "");
-                arguments.push_back(std::to_wstring(reinterpret_cast<ULONG_PTR>(window)));
-                arguments.push_back(label.empty() ? name + L" settings" : wide(label));
-                arguments.push_back(wide(tray.value("settingsAt", "bottom")));
+                menu = {std::to_wstring(reinterpret_cast<ULONG_PTR>(window)), label.empty() ? name + L" settings" : wide(label), wide(tray.value("settingsAt", "bottom"))};
             }
-            auto child = launch(runtime / L"Worker.exe", arguments, runtime,
-                input.get(), output.get(), CREATE_NO_WINDOW | CREATE_SUSPENDED);
+            auto child = engine->launch_mod(module.id, module.target, module.state, menu);
             Handle pending(child.hProcess), thread(child.hThread);
             module.pid = child.dwProcessId;
             if (!AssignProcessToJobObject(job.get(), pending.get()) || !RegisterWaitForSingleObject(&module.wait, pending.get(),
                 [](void* data, BOOLEAN) {
-                    auto& worker = *static_cast<Module*>(data);
-                    PostMessageW(worker.host, worker_exited_message, worker.index, worker.pid);
-                }, &module, INFINITE, WT_EXECUTEONLYONCE) || ResumeThread(thread.get()) == DWORD(-1)) {
+                    auto& ended = *static_cast<Module*>(data);
+                    PostMessageW(ended.host, process_exited_message, ended.index, ended.pid);
+                }, &module, INFINITE, WT_EXECUTEONLYONCE)) {
                 auto error = GetLastError();
-                if (module.wait) UnregisterWaitEx(std::exchange(module.wait, nullptr), INVALID_HANDLE_VALUE);
                 TerminateProcess(pending.get(), 1);
-                win_error("Start supervised worker", error);
+                win_error("Supervise the module's process", error);
             }
             module.process = std::move(pending);
-            module.pipe = std::move(commands);
+            engine->enter_new_processes();
+            if (ResumeThread(thread.get()) == DWORD(-1)) {
+                auto error = GetLastError();
+                TerminateProcess(module.process.get(), 1);
+                win_error("Start the module's process", error);
+            }
             module.report("running");
         } catch (const std::exception& failure) {
             if (!module.process) module.pid = 0;
@@ -373,10 +386,24 @@ struct TrayHost {
             module.report(module.process ? "running" : "stopped", failure.what());
         }
     }
+    void start_processes() {
+        if (!engine) return;
+        for (auto& module : modules) {
+            if (module.own_process && module.enabled && !module.process && !module.stopping && module.problem.empty()) launch(module);
+        }
+    }
+
+    // The engine unloads a mod that is turned off, which ends its process. The timer ends one that doesn't respond.
+    void expect_exit(Module& module) {
+        if (!module.stopping) SetTimer(window, module.index + 1, 6500, nullptr);
+        module.stopping = true;
+        module.report("stopping");
+    }
 
     void stop(Module& module, bool restart) {
         if (restart && !module.enabled) return;
-        if (module.target) {
+        if (!module.process) {
+            if (restart && !module.injected) { start(module); return; }
             // Unload first. The timer loads the module again once its hooks are gone.
             module.stopping = restart;
             apply_engine({}, &module);
@@ -384,20 +411,11 @@ struct TrayHost {
             return;
         }
         module.restart = restart;
-        if (!module.process) {
-            if (restart) { module.restart = false; start(module); }
-            else module.report("stopped");
-            return;
-        }
-        if (module.stopping) { module.report("stopping"); return; }
-        module.stopping = true;
-        module.send("stop\n");
-        module.pipe.reset();
-        SetTimer(window, module.index + 1, 6500, nullptr);
-        module.report("stopping");
+        expect_exit(module);
+        apply_engine({}, &module);
     }
 
-    // Save the launch preference before changing the running worker.
+    // Save the launch preference before changing the running module.
     void set_enabled(Module& module, bool enabled) {
         if (module.enabled == enabled) return;
         auto preferences = read_worker_preferences(module.state);
@@ -408,32 +426,32 @@ struct TrayHost {
         else stop(module, false);
     }
 
-    void worker_exited(Module& module, DWORD pid) {
+    void process_exited(Module& module, DWORD pid) {
         if (!module.process || module.pid != pid) return;
         UnregisterWaitEx(std::exchange(module.wait, nullptr), INVALID_HANDLE_VALUE);
         KillTimer(window, module.index + 1);
         DWORD code = 1;
         GetExitCodeProcess(module.process.get(), &code);
-        if (code == worker_restart_code && !module.stopping) module.stopping = module.restart = true;
-        std::string detail = module.stopping ? "" : "Worker exited (" + std::to_string(code) + ")";
-        bool failure_reported = false;
-        if (!module.stopping) try {
-            auto status = load_json(module.state / L"status.json");
-            auto reason = status.value("detail", "");
-            failure_reported = status.value("state", "") == "failed";
-            if (!reason.empty()) detail += " · " + reason;
-        } catch (...) {}
-        if (!module.stopping && code && !failure_reported) module.log_error(detail);
+        // A mod can ask to start again with new settings, which ends its process.
+        if (!module.stopping && !code && module.applied && GetTickCount64() - module.applied < 5000) module.stopping = module.restart = true;
+        const std::string detail = module.stopping ? paused(module) ? "Paused" : "" : code == mod_not_loaded_code ? "The module could not be loaded"
+            : "The module exited (" + std::to_string(code) + ")";
+        if (!module.stopping && code) module.log_error(detail);
         module.process.reset();
-        module.pipe.reset();
         module.pid = 0;
         module.stopping = false;
-        const bool restart = std::exchange(module.restart, false);
-        if (!quitting && restart && module.enabled) start(module);
+        module.applied = 0;
+        const bool restart = std::exchange(module.restart, false) && !quitting && module.enabled;
+        if (restart && module.injected) {
+            // Give the other programs time to unload it too.
+            module.stopping = true;
+            module.report("stopping");
+            SetTimer(window, module.index + 1, 1500, nullptr);
+        } else if (restart) start(module);
         else module.report("stopped", detail);
         if (&module == icon_module && !quitting) {
             module_icon = false;
-            update_icon(bool(module.process));
+            update_icon(restart);
         }
         if (quitting && std::ranges::none_of(modules, [](const auto& item) { return bool(item.process); })) DestroyWindow(window);
     }
@@ -441,8 +459,8 @@ struct TrayHost {
     void quit() {
         if (std::exchange(quitting, true)) return;
         notify(NIM_DELETE);
-        if (engine) engine->stop();
-        for (auto& module : modules) if (!module.target) stop(module, false);
+        for (auto& module : modules) if (module.process) expect_exit(module);
+        apply_engine();
         if (std::ranges::none_of(modules, [](const auto& module) { return bool(module.process); })) DestroyWindow(window);
     }
 
@@ -498,6 +516,7 @@ struct TrayHost {
             engine_paused = false;
             last_crash = 0;
             apply_engine();
+            start_processes();
             return 1;
         }
         if (!data.cbData || !data.lpData) return 0;
@@ -514,22 +533,21 @@ struct TrayHost {
             stop(*module, true);
             return 1;
         }
-        if (space == body.npos) return 0;
+        if (space == body.npos && action != HostAction::apply) return 0;
         if (action == HostAction::logging) {
             auto mode = body.substr(space + 1);
-            if (module->target ? mode != "off" && mode != "mod" && mode != "detailed" : !parse_worker_logging(mode)) return 0;
+            if (mode != "off" && mode != "mod" && mode != "detailed") return 0;
             try {
                 auto preferences = read_worker_preferences(module->state);
                 preferences["logging"] = mode;
                 save_json(module->state / L"preferences.json", preferences);
-                if (module->target) { apply_engine({}, &*module); return 1; }
-            }
-            catch (const std::exception&) { return 0; }
-            return !module->process || module->stopping || module->send("logging " + std::string(mode) + "\n") ? 1 : 2;
+                apply_engine({}, &*module);
+                return 1;
+            } catch (const std::exception&) { return 0; }
         }
         if (action == HostAction::processes) {
-            // Which processes an injected module may enter. Only the options named in the request change.
-            if (!module->target) return 0;
+            // Which other processes a module may enter. Only the options named in the request change.
+            if (!module->injected) return 0;
             try {
                 auto lists = Json::parse(body.substr(space + 1));
                 auto preferences = read_worker_preferences(module->state);
@@ -540,17 +558,10 @@ struct TrayHost {
             } catch (const std::exception&) { return 0; }
         }
         if (action != HostAction::apply) return 0;
-        auto revision = body.substr(space + 1);
-        if (revision.empty() || revision.find_first_not_of("{}-0123456789abcdefABCDEF") != revision.npos) return 0;
-        if (module->target) {
-            try { apply_engine({}, &*module); }
-            catch (const std::exception&) { return 4; }
-            return module->enabled ? 5 : 2;
-        }
-        if (!module->enabled) return 2;
-        if (module->reload && !module->stopping && module->send("reload " + std::string(revision) + "\n")) return 1;
-        stop(*module, true);
-        return 3;
+        module->applied = GetTickCount64();
+        try { apply_engine({}, &*module); }
+        catch (const std::exception&) { return 4; }
+        return module->enabled ? 5 : 2;
     }
 
     static LRESULT CALLBACK message(HWND hwnd, UINT event, WPARAM w, LPARAM l) {
@@ -560,7 +571,7 @@ struct TrayHost {
         try {
             if (event == WM_DESTROY) { PostQuitMessage(0); return 0; }
             if (event == WM_CLOSE || (event == WM_ENDSESSION && w)) { host->quit(); return 0; }
-            if (event == worker_exited_message && w < host->modules.size()) { host->worker_exited(host->modules[w], static_cast<DWORD>(l)); return 0; }
+            if (event == process_exited_message && w < host->modules.size()) { host->process_exited(host->modules[w], static_cast<DWORD>(l)); return 0; }
             if (event == settings_exited_message && host->settings_wait) {
                 UnregisterWaitEx(std::exchange(host->settings_wait, nullptr), INVALID_HANDLE_VALUE);
                 host->settings.reset();
@@ -571,9 +582,9 @@ struct TrayHost {
             if (event == WM_TIMER && w && w <= host->modules.size()) {
                 KillTimer(hwnd, w);
                 auto& module = host->modules[w - 1];
-                if (module.target) { host->start(module); return 0; }
-                if (module.stopping && module.process && TerminateProcess(module.process.get(), 1)) {
-                    module.log_error("Worker did not stop within 6.5 seconds and was terminated.");
+                if (!module.process) { if (!host->quitting) host->start(module); }
+                else if (module.stopping && TerminateProcess(module.process.get(), 1)) {
+                    module.log_error("The module did not stop within 6.5 seconds and was terminated.");
                 }
                 return 0;
             }

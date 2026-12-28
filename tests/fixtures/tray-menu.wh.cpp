@@ -93,6 +93,7 @@ BOOL WhTool_ModInit() {
     return TRUE;
 }
 void WhTool_ModSettingsChanged(BOOL* bReload) {
+    Wh_Log(L"settings changed");
     *bReload = Wh_GetIntSetting(L"Restart");
     PostMessageW(window, update_message, 0, 0);
 }

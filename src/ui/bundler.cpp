@@ -519,8 +519,8 @@ struct BundlerWindow {
         try {
             const auto source = read_file(path);
             auto parsed = parse_source(root / L"authoring", source);
-            auto traits = source_traits(source);
-            parsed["traits"] = {{"injected", traits.injected}, {"trayMenu", traits.tray_menu}, {"menuItems", traits.menu_items}};
+            auto traits = source_traits(source, parsed.at("metadata"));
+            parsed["traits"] = {{"targets", traits.targets}, {"trayMenu", traits.tray_menu}, {"menuItems", traits.menu_items}};
             parsed["time"] = time;
             return parsed;
         } catch (const std::exception& error) {
@@ -1082,13 +1082,11 @@ struct BundlerWindow {
                     if (project["modules"][index].at("source") != page) continue;
                     read_source(index);
                     auto detail = fs::path(wide(page)).filename().wstring();
-                    if (parsed_sources[index].value("traits", Json::object()).value("injected", false)) {
-                        std::wstring programs;
-                        for (const auto& include : parsed_sources[index]["metadata"].value("include", std::vector<std::string>{})) {
-                            programs += (programs.empty() ? L" · Target processes: " : L", ") + (include == "*" ? L"All processes" : wide(include));
-                        }
-                        detail += programs;
+                    std::wstring programs;
+                    for (const auto& target : parsed_sources[index].value("traits", Json::object()).value("targets", std::vector<std::string>{})) {
+                        programs += (programs.empty() ? L" · Target processes: " : L", ") + (target == "*" ? L"All processes" : wide(target));
                     }
+                    detail += programs;
                     show(label(module_name(index)), detail);
                     render_module(body, commands, order, block, member);
                 }

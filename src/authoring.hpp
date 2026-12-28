@@ -20,11 +20,11 @@ std::string new_app_id();
 
 // What the Bundler can tell from a mod's source. A build checks the compiled mod instead.
 struct SourceTraits {
-    bool injected = false;  // Runs inside the processes it targets instead of in its own.
+    std::vector<std::string> targets; // The programs it loads into, besides its own process.
     bool tray_menu = false; // Opens a menu from its own tray icon.
     std::vector<std::string> menu_items; // The labels it adds to menus. A separator is empty.
 };
-SourceTraits source_traits(std::string_view source);
+SourceTraits source_traits(std::string_view source, const Json& metadata);
 
 struct ModuleBuildError : std::runtime_error {
     fs::path source, log;
