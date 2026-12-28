@@ -8,9 +8,12 @@ namespace kit {
 inline constexpr DWORD mod_not_loaded_code = 0x57524C44;
 inline constexpr PCWSTR engine_folder = L"engine/1";
 
+inline fs::path preferences_file(const fs::path& directory) { return directory / L"preferences.json"; }
+
+// What to show. The host, which saves them, must know when they can't be read.
 inline Json read_worker_preferences(const fs::path& directory) {
     try {
-        auto preferences = load_json(directory / L"preferences.json");
+        auto preferences = load_json(preferences_file(directory));
         if (preferences.is_object()) return preferences;
     } catch (const std::exception&) {}
     return Json::object();

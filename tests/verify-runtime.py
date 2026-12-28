@@ -424,6 +424,27 @@ def verify_log(app):
     passed("one log for every module, which waits for other readers and starts over when it is full")
 
 
+def verify_damaged_preferences(bundle):
+    """A module whose saved options can't be read might be off, or kept out of a program. It must not run, and nothing may replace the file."""
+    module, folder = "header-lifecycle", bundle / "data" / "header-lifecycle"
+    damaged = '{"enabled": false, "exclude": ["other.exe"'
+    (folder / "preferences.json").write_text(damaged)
+    app = App(bundle, "Runtime Test")
+    try:
+        until("damaged options", lambda: "can't be read" in app.read(module, "controller.json")["detail"])
+        until("the other modules", lambda: app.state("legacy-tool") == "running")
+        assert app.state(module) == "stopped" and not app.ask(LOGGING, f"{module} mod") and not app.ask(RESTART, module)
+        assert (folder / "preferences.json").read_text() == damaged
+        assert app.ask(DISABLE, module) == 1 and app.ask(ENABLE, module) == 1
+        until("starting over", lambda: app.state(module) == "running")
+        assert (folder / "preferences-damaged.json").read_text() == damaged and app.read(module, "preferences.json") == {"enabled": True}
+        assert app.ask(QUIT) == 1 and app.process.wait(15) == 0
+    finally:
+        if app.process.poll() is None:
+            app.process.kill()
+    passed("a module with damaged options stays stopped until the user turns it off and on")
+
+
 def verify_32_bit(artifacts, bundle):
     """The same module also enters a 32-bit program, with its own engine and build."""
     folder = artifacts / "32"
@@ -716,6 +737,7 @@ def main():
         passed("an app without its own icon stays usable, and quits from the module's menu")
         pipeline.build(kit, artifacts, project)
         passed("rebundled over the used app")
+        verify_damaged_preferences(bundle)
     finally:
         if app and app.process.poll() is None:
             app.process.kill()

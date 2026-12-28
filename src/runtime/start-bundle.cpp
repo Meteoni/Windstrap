@@ -28,6 +28,8 @@ struct TrayHost {
         bool active = false;   // Whether the engine was last told to load it.
         bool symbols = false, failed = false; // It is loading symbols, or it couldn't load after that.
         std::string problem;   // Why it could not be installed.
+        Json preferences = Json::object(); // Only this program changes them, so it reads them once.
+        bool unreadable = false; // They can't be read, so nobody knows whether and where the module may run.
         HANDLE wait = nullptr;
         Handle process;
         EngineSession::Target target;
@@ -36,8 +38,22 @@ struct TrayHost {
             try { save_json(state / L"controller.json", {{"state", status}, {"pid", pid}, {"enabled", enabled}, {"detail", detail}}); }
             catch (const std::exception&) {}
         }
+        void read_preferences() {
+            try {
+                preferences = load_json(preferences_file(state));
+                unreadable = !preferences.is_object();
+            } catch (const std::exception&) { unreadable = true; }
+            if (unreadable) preferences = Json::object();
+        }
+        void save_preferences(const Json& changes) {
+            if (unreadable) throw std::runtime_error("The saved options can't be read");
+            auto changed = preferences;
+            changed.update(changes);
+            save_json(preferences_file(state), changed);
+            preferences = std::move(changed);
+        }
         void log_error(std::string_view detail) const {
-            if (logging_mode(read_worker_preferences(state)) != "off") write_log(state.parent_path(), "[" + id + "] " + std::string(detail));
+            if (logging_mode(preferences) != "off") write_log(state.parent_path(), "[" + id + "] " + std::string(detail));
         }
     };
 
@@ -156,8 +172,8 @@ struct TrayHost {
             fs::create_directories(module.state);
             std::error_code ignored;
             fs::remove(module.state / L"worker.log", ignored); // Earlier versions kept a log for each module, which only grew.
-            const auto preferences = read_worker_preferences(module.state);
-            module.enabled = !preferences.contains("enabled") || preferences["enabled"] != false;
+            module.read_preferences();
+            module.enabled = module.preferences.value("enabled", Json()) != false;
             const auto path = module.state / L"settings.json";
             try {
                 auto stored = load_json(path, {{"version", 1}, {"values", Json::object()}});
@@ -217,7 +233,7 @@ struct TrayHost {
     void follow_output() {
         std::map<std::string, std::string> wanted;
         for (const auto& module : modules) if (module.injected) {
-            if (auto mode = logging_mode(read_worker_preferences(module.state)); mode != "off") wanted.emplace(module.id, std::move(mode));
+            if (auto mode = logging_mode(module.preferences); mode != "off") wanted.emplace(module.id, std::move(mode));
         }
         if (wanted == logged) return;
         logged = wanted;
@@ -250,7 +266,7 @@ struct TrayHost {
         bool critical = false;
         for (auto& module : modules) {
             std::string detail = error.empty() ? module.problem : error;
-            const bool active = module.enabled && !module.stopping && !paused(module) && module.problem.empty();
+            const bool active = module.enabled && !module.stopping && !paused(module) && module.problem.empty() && !module.unreadable;
             if (engine && detail.empty() && (!changed || changed == &module)) try {
                 if (std::exchange(module.active, active) != active) {
                     if (active) engine->forget_failures(module.id);
@@ -258,8 +274,9 @@ struct TrayHost {
                 }
                 // Settings that can't be used mustn't keep a module from being turned off.
                 const auto values = active ? load_json(module.state / L"settings.json").at("values") : module.target.values;
-                engine->configure(module.id, module.target, read_worker_preferences(module.state), values, active);
+                engine->configure(module.id, module.target, module.preferences, values, active);
             } catch (const std::exception& failure) { detail = failure.what(); }
+            if (module.unreadable && detail.empty()) detail = "The saved options can't be read. Turn the module off and on to start over.";
             const auto& programs = module.target.processes;
             if (active) {
                 wanted.insert(programs.begin(), programs.end());
@@ -537,7 +554,7 @@ struct TrayHost {
     void start_processes() {
         if (!engine) return;
         for (auto& module : modules) {
-            if (module.own_process && module.enabled && !module.process && !module.stopping && module.problem.empty()) launch(module);
+            if (module.own_process && module.enabled && !module.process && !module.stopping && module.problem.empty() && !module.unreadable) launch(module);
         }
     }
 
@@ -549,7 +566,7 @@ struct TrayHost {
     }
 
     void stop(Module& module, bool restart) {
-        if (restart && !module.enabled) return;
+        if (restart && (!module.enabled || module.unreadable)) return;
         if (!module.process) {
             if (restart && !module.injected) { start(module); return; }
             // Unload first. The timer loads the module again once its hooks are gone.
@@ -566,9 +583,12 @@ struct TrayHost {
     // Save the launch preference before changing the running module.
     void set_enabled(Module& module, bool enabled) {
         if (module.enabled == enabled) return;
-        auto preferences = read_worker_preferences(module.state);
-        preferences["enabled"] = enabled;
-        save_json(module.state / L"preferences.json", preferences);
+        if (module.unreadable) module.read_preferences(); // Another program may only have had the file open.
+        if (module.unreadable) {
+            fs::rename(preferences_file(module.state), module.state / L"preferences-damaged.json");
+            module.unreadable = false;
+        }
+        module.save_preferences({{"enabled", enabled}});
         module.enabled = enabled;
         if (enabled) start(module);
         else stop(module, false);
@@ -709,7 +729,7 @@ struct TrayHost {
             catch (const std::exception&) { return 0; }
         }
         if (action == HostAction::restart) {
-            if (!module->enabled) return 0;
+            if (!module->enabled || module->unreadable) return 0;
             if (module->stopping) return 1; // It is already on its way.
             stop(*module, true);
             return 1;
@@ -718,11 +738,8 @@ struct TrayHost {
         if (action == HostAction::logging) {
             auto mode = body.substr(space + 1);
             if (mode != "off" && mode != "mod" && mode != "detailed") return 0;
-            try {
-                auto preferences = read_worker_preferences(module->state);
-                preferences["logging"] = mode;
-                save_json(module->state / L"preferences.json", preferences);
-            } catch (const std::exception&) { return 0; }
+            try { module->save_preferences({{"logging", mode}}); }
+            catch (const std::exception&) { return 0; }
             follow_output();
             try { apply_engine({}, &*module); }
             catch (const std::exception&) {} // Saved, and the module's status says what is wrong.
@@ -733,9 +750,9 @@ struct TrayHost {
             if (!module->injected) return 0;
             try {
                 auto lists = Json::parse(body.substr(space + 1));
-                auto preferences = read_worker_preferences(module->state);
-                for (auto key : {"include", "exclude", "customOnly", "criticalPatterns"}) if (lists.contains(key)) preferences[key] = lists[key];
-                save_json(module->state / L"preferences.json", preferences);
+                Json changes = Json::object();
+                for (auto key : {"include", "exclude", "customOnly", "criticalPatterns"}) if (lists.contains(key)) changes[key] = lists[key];
+                module->save_preferences(changes);
             } catch (const std::exception&) { return 0; }
             try { apply_engine({}, &*module); }
             catch (const std::exception&) {}
