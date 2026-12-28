@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "context.hpp"
+#include "tray_menu.hpp"
 #include <atomic>
 #include <iostream>
 #include <thread>
@@ -7,8 +8,8 @@
 using namespace kit;
 
 int wmain(int argc, wchar_t** argv) {
-    if (argc != 3) {
-        fputs("Usage: Worker.exe <module.dll> <state directory>\n", stderr);
+    if (argc != 3 && argc != 5) {
+        fputs("Usage: Worker.exe <module.dll> <state directory> [<host window> <Settings menu label>]\n", stderr);
         return 2;
     }
     ModContext context;
@@ -55,6 +56,9 @@ int wmain(int argc, wchar_t** argv) {
         bool modern = GetProcAddress(module, "InternalWhToolModMarker") != nullptr;
         if (!slot || (!modern && !init) || (!modern && entry)) throw std::runtime_error("Expected Windhawk tool-mod exports");
         *slot = &context;
+        if (argc == 5) {
+            TrayMenu::attach(module, path.stem().wstring(), reinterpret_cast<HWND>(std::stoull(argv[3])), argv[4]);
+        }
 
         auto read_settings = [&](std::string_view expected = {}) {
             auto snapshot = load_json(context.directory / L"settings.json");

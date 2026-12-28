@@ -4,8 +4,11 @@
 #include "../settings_model.hpp"
 #include "../tray_model.hpp"
 #include "../worker_preferences.hpp"
+#include "engine_session.hpp"
 #include <shellapi.h>
+#include <winevt.h>
 #include <functional>
+#include <optional>
 #include <utility>
 
 using namespace kit;
@@ -21,6 +24,7 @@ struct TrayHost {
         size_t index = 0;
         HANDLE wait = nullptr;
         Handle process, pipe;
+        std::optional<EngineSession::Target> target; // Set for modules that run inside other processes.
 
         bool send(std::string_view line) const {
             DWORD written;
@@ -51,14 +55,29 @@ struct TrayHost {
     DWORD settings_pid = 0;
     HICON icon = nullptr;
     UINT explorer_restarted = RegisterWindowMessageW(L"TaskbarCreated");
+    UINT open_page = RegisterWindowMessageW(open_settings_name);
+    UINT module_icon_changed = RegisterWindowMessageW(module_icon_name);
     bool tray_registered = false, quitting = false;
     bool settings_closing = false, reopen_settings = false;
+    uint32_t requested_page = 0;
     std::vector<Module> modules;
+    Json groups = Json::array();
+    std::unique_ptr<EngineSession> engine;
+    bool engine_paused = false;
+    ULONGLONG last_crash = 0;
+    EVT_HANDLE crashes = nullptr;
+    // The module whose tray menu holds the Settings item, if the author chose one.
+    Module* icon_module = nullptr;
+    bool module_icon = false, waiting_for_icon = false;
     static constexpr UINT tray_message = WM_APP + 8;
     static constexpr UINT worker_exited_message = WM_APP + 10;
     static constexpr UINT settings_exited_message = WM_APP + 11;
+    static constexpr UINT explorer_crashed_message = WM_APP + 12;
+    static constexpr UINT_PTR icon_timer = 0x10000;
 
     ~TrayHost() {
+        if (crashes) EvtClose(crashes);
+        engine.reset();
         if (settings_wait) UnregisterWaitEx(settings_wait, INVALID_HANDLE_VALUE);
         for (auto& module : modules) if (module.wait) UnregisterWaitEx(module.wait, INVALID_HANDLE_VALUE);
         job.reset();
@@ -100,6 +119,14 @@ struct TrayHost {
 
         icon = LoadIconW(program, MAKEINTRESOURCEW(101));
         if (!icon) icon = LoadIconW(nullptr, IDI_APPLICATION);
+        // Mods in ordinary processes must still reach an app that runs as administrator.
+        ChangeWindowMessageFilterEx(window, open_page, MSGFLT_ALLOW, nullptr);
+        ChangeWindowMessageFilterEx(window, explorer_restarted, MSGFLT_ALLOW, nullptr);
+        engine_paused = load_host_state().value("enginePaused", false);
+        std::string engine_error;
+        if (std::ranges::any_of(catalog.at("modules"), runs_in_engine)) try { engine = std::make_unique<EngineSession>(app, state); }
+        catch (const std::exception& failure) { engine_error = failure.what(); }
+        std::set<std::wstring> engine_files;
         modules.reserve(catalog.at("modules").size());
         for (const auto& definition : catalog.at("modules")) {
             auto& module = modules.emplace_back();
@@ -126,18 +153,116 @@ struct TrayHost {
                     }
                 }
             } catch (const std::exception&) {} // Leave a damaged snapshot available for repair in Settings.
-            if (module.enabled) start(module);
+            if (module.id == tray.value("settingsIn", "")) icon_module = &module;
+            if (runs_in_engine(definition)) {
+                module.target.emplace();
+                if (engine) try {
+                    module.target = engine->install(app / L"modules" / (wide(module.id) + L".dll"), module.id,
+                        definition.at("dllSha256").get<std::string>(), definition.at("metadata"));
+                    engine_files.insert({module.target->library, wide(module.id) + L".ini"});
+                } catch (const std::exception& failure) { engine_error = failure.what(); }
+            } else if (module.enabled) start(module);
             else module.report("stopped");
         }
+        groups = catalog.value("groups", Json::array());
         catalog = Json();
-        notify(NIM_ADD);
-        if (!tray_registered) open_settings();
+        if (engine) {
+            engine->clean(engine_files);
+            watch_explorer();
+        }
+        apply_engine(engine_error);
+        update_icon(true);
         MSG event;
         while (GetMessageW(&event, nullptr, 0, 0) > 0) {
             TranslateMessage(&event);
             DispatchMessageW(&event);
         }
         return 0;
+    }
+
+    Json load_host_state() const {
+        try {
+            auto stored = load_json(state / L"host.json");
+            if (stored.is_object()) return stored;
+        } catch (const std::exception&) {}
+        return Json::object();
+    }
+
+    // Bring the engine and its reported state in line with the saved settings of every module it runs.
+    void apply_engine(std::string error = {}, Module* changed = nullptr) {
+        std::set<std::wstring> wanted;
+        for (auto& module : modules) if (module.target) {
+            std::string detail = error;
+            const bool active = module.enabled && !module.stopping && !engine_paused;
+            if (engine && error.empty() && (!changed || changed == &module)) try {
+                auto settings = load_json(module.state / L"settings.json");
+                engine->configure(module.id, *module.target, read_worker_preferences(module.state), settings.at("values"), active);
+            } catch (const std::exception& failure) { detail = failure.what(); }
+            if (active) wanted.insert(module.target->processes.begin(), module.target->processes.end());
+            if (!detail.empty()) module.report("stopped", detail);
+            else module.report(module.stopping ? "stopping" : active ? "running" : "stopped", module.enabled && engine_paused ? "Paused" : "");
+            if (changed == &module && !detail.empty()) error = detail;
+        }
+        if (engine) try { engine->follow(wanted); }
+        catch (const std::exception& failure) {
+            error = failure.what();
+            for (auto& module : modules) if (module.target && module.enabled) module.report("stopped", error);
+        }
+        save_json(state / L"host.json", {{"enginePaused", engine_paused}});
+        if (changed && !error.empty()) throw std::runtime_error(error);
+    }
+
+    // Windhawk's crash monitor watches the same event: an application error in explorer.exe.
+    void watch_explorer() {
+        crashes = EvtSubscribe(nullptr, nullptr, L"Application",
+            L"*[System[Level=2 and EventID=1000] and EventData[Data='explorer.exe' or Data='Explorer.EXE' or Data='Explorer.exe']]",
+            nullptr, this, [](EVT_SUBSCRIBE_NOTIFY_ACTION action, PVOID data, EVT_HANDLE) -> DWORD {
+                if (action == EvtSubscribeActionDeliver) PostMessageW(static_cast<TrayHost*>(data)->window, explorer_crashed_message, 0, 0);
+                return 0;
+            }, EvtSubscribeToFutureEvents);
+    }
+
+    // Two crashes in a minute point at a loaded module, so take them all out until the user decides.
+    void explorer_crashed() {
+        auto now = GetTickCount64();
+        const bool repeated = last_crash && now - last_crash <= 60000;
+        last_crash = now;
+        const bool running = std::ranges::any_of(modules, [](const auto& module) { return module.target && module.enabled; });
+        if (!repeated || engine_paused || !running) return;
+        engine_paused = true;
+        apply_engine();
+        open_settings();
+    }
+
+    // Use the module's own icon when it has one in the tray, and Windstrap's icon otherwise.
+    void update_icon(bool allow_delay = false) {
+        KillTimer(window, icon_timer);
+        waiting_for_icon = false;
+        if (module_icon) {
+            if (tray_registered) notify(NIM_DELETE);
+            return;
+        }
+        if (allow_delay && icon_module && icon_module->enabled) {
+            waiting_for_icon = true;
+            SetTimer(window, icon_timer, 5000, nullptr);
+            return;
+        }
+        if (!tray_registered) notify(NIM_ADD);
+        if (!tray_registered) open_settings();
+    }
+
+    // An item in the tray menu can name a module or a group of combined modules.
+    std::vector<Module*> targets(const std::string& id) {
+        std::vector<Module*> found;
+        for (const auto& group : groups) if (group.at("id") == id) {
+            for (auto& module : modules) if (lists_id(group.at("modules"), module.id)) found.push_back(&module);
+        }
+        for (auto& module : modules) if (module.id == id) found.push_back(&module);
+        return found;
+    }
+    std::wstring caption_for(const std::string& id) {
+        for (const auto& group : groups) if (group.at("id") == id) return wide(group.at("name").get<std::string>());
+        return targets(id).front()->name;
     }
 
     void notify(DWORD action) {
@@ -152,8 +277,9 @@ struct TrayHost {
         tray_registered = action == NIM_ADD && success;
     }
 
-    void open_settings() {
+    void open_settings(uint32_t page = 0) {
         if (settings) {
+            requested_page = page;
             if (settings_closing || WaitForSingleObject(settings.get(), 0) != WAIT_TIMEOUT) {
                 reopen_settings = true;
                 return;
@@ -161,15 +287,16 @@ struct TrayHost {
             EnumWindows([](HWND candidate, LPARAM data) -> BOOL {
                 DWORD pid;
                 GetWindowThreadProcessId(candidate, &pid);
-                if (pid != static_cast<DWORD>(data) || !GetPropW(candidate, settings_window_property)) return TRUE;
+                auto host = reinterpret_cast<const TrayHost*>(data);
+                if (pid != host->settings_pid || !GetPropW(candidate, settings_window_property)) return TRUE;
                 AllowSetForegroundWindow(pid);
-                PostMessageW(candidate, open_settings_message, 0, 0);
+                PostMessageW(candidate, open_settings_message, host->requested_page, 0);
                 return FALSE;
-            }, settings_pid);
+            }, reinterpret_cast<LPARAM>(this));
             return;
         }
         auto exe = app / (name + L".exe");
-        auto command = quote(exe.wstring());
+        auto command = quote(exe.wstring()) + L" --page " + std::to_wstring(page);
         STARTUPINFOW startup{sizeof(startup)};
         PROCESS_INFORMATION child{};
         if (!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_SUSPENDED, nullptr, app.c_str(), &startup, &child)) {
@@ -191,6 +318,7 @@ struct TrayHost {
 
     void start(Module& module) {
         if (!module.enabled) return;
+        if (module.target) { module.stopping = false; apply_engine({}, &module); return; }
         if (module.process) {
             if (module.stopping) {
                 module.restart = true;
@@ -208,7 +336,13 @@ struct TrayHost {
             save_json(module.state / L"status.json", {{"state", "starting"}});
             auto runtime = app / L"runtime";
             auto dll = app / L"modules" / (wide(module.id) + L".dll");
-            auto child = launch(runtime / L"Worker.exe", {dll.wstring(), module.state.wstring()}, runtime,
+            std::vector<std::wstring> arguments{dll.wstring(), module.state.wstring()};
+            if (&module == icon_module) {
+                auto label = tray.value("settingsLabel", "");
+                arguments.push_back(std::to_wstring(reinterpret_cast<ULONG_PTR>(window)));
+                arguments.push_back(label.empty() ? name + L" settings" : wide(label));
+            }
+            auto child = launch(runtime / L"Worker.exe", arguments, runtime,
                 input.get(), output.get(), CREATE_NO_WINDOW | CREATE_SUSPENDED);
             Handle pending(child.hProcess), thread(child.hThread);
             module.pid = child.dwProcessId;
@@ -234,6 +368,13 @@ struct TrayHost {
 
     void stop(Module& module, bool restart) {
         if (restart && !module.enabled) return;
+        if (module.target) {
+            // Unload first. The timer loads the module again once its hooks are gone.
+            module.stopping = restart;
+            apply_engine({}, &module);
+            if (restart) SetTimer(window, module.index + 1, 1500, nullptr);
+            return;
+        }
         module.restart = restart;
         if (!module.process) {
             if (restart) { module.restart = false; start(module); }
@@ -281,13 +422,18 @@ struct TrayHost {
         const bool restart = std::exchange(module.restart, false);
         if (!quitting && restart && module.enabled) start(module);
         else module.report("stopped", detail);
+        if (&module == icon_module && !quitting) {
+            module_icon = false;
+            update_icon(bool(module.process));
+        }
         if (quitting && std::ranges::none_of(modules, [](const auto& item) { return bool(item.process); })) DestroyWindow(window);
     }
 
     void quit() {
         if (std::exchange(quitting, true)) return;
         notify(NIM_DELETE);
-        for (auto& module : modules) stop(module, false);
+        if (engine) engine->stop();
+        for (auto& module : modules) if (!module.target) stop(module, false);
         if (std::ranges::none_of(modules, [](const auto& module) { return bool(module.process); })) DestroyWindow(window);
     }
 
@@ -308,15 +454,17 @@ struct TrayHost {
             else if (action == "settings") add(caption.empty() ? L"Settings" : caption, [this] { open_settings(); });
             else if (action == "quit") add(caption.empty() ? L"Quit" : caption, [this] { quit(); });
             else {
-                auto module = std::ranges::find_if(modules, [&](const auto& worker) { return item.at("module") == worker.id; });
-                if (module == modules.end()) continue;
+                const auto id = item.at("module").get<std::string>();
+                const auto chosen = targets(id);
+                if (chosen.empty()) continue;
+                if (caption.empty()) caption = (action == "restart" ? L"Restart " : L"") + caption_for(id);
+                const bool enabled = std::ranges::any_of(chosen, [](auto module) { return module->enabled; });
+                const bool settled = std::ranges::none_of(chosen, [](auto module) { return module->stopping; });
                 if (action == "restart") {
-                    add(caption.empty() ? L"Restart " + module->name : caption,
-                        [this, module] { stop(*module, true); }, module->enabled && !module->stopping);
-                }
-                else if (action == "toggle") {
-                    add((module->enabled ? L"Disable " : L"Enable ") + (caption.empty() ? module->name : caption),
-                        [this, module] { set_enabled(*module, !module->enabled); }, !module->stopping);
+                    add(caption, [this, chosen] { for (auto module : chosen) stop(*module, true); }, enabled && settled);
+                } else if (action == "toggle") {
+                    add((enabled ? L"Disable " : L"Enable ") + caption,
+                        [this, chosen, enabled] { for (auto module : chosen) set_enabled(*module, !enabled); }, settled);
                 }
             }
         }
@@ -330,13 +478,19 @@ struct TrayHost {
     }
 
     LRESULT request(const COPYDATASTRUCT& data) {
-        if (data.cbData > 256 || quitting) return 0;
+        if (data.cbData > 65536 || quitting) return 0;
         auto action = static_cast<HostAction>(data.dwData);
-        if (action == HostAction::quit || (action == HostAction::settings_closed && !tray_registered)) {
+        if (action == HostAction::quit || (action == HostAction::settings_closed && !tray_registered && !module_icon && !waiting_for_icon)) {
             PostMessageW(window, WM_CLOSE, 0, 0);
             return 1;
         }
         if (action == HostAction::settings_closed) { settings_closing = true; return 1; }
+        if (action == HostAction::resume_engine) {
+            engine_paused = false;
+            last_crash = 0;
+            apply_engine();
+            return 1;
+        }
         if (!data.cbData || !data.lpData) return 0;
         std::string_view body(static_cast<const char*>(data.lpData), data.cbData);
         auto space = body.find(' ');
@@ -354,18 +508,36 @@ struct TrayHost {
         if (space == body.npos) return 0;
         if (action == HostAction::logging) {
             auto mode = body.substr(space + 1);
-            if (!parse_worker_logging(mode)) return 0;
+            if (module->target ? mode != "off" && mode != "mod" && mode != "detailed" : !parse_worker_logging(mode)) return 0;
             try {
                 auto preferences = read_worker_preferences(module->state);
                 preferences["logging"] = mode;
                 save_json(module->state / L"preferences.json", preferences);
+                if (module->target) { apply_engine({}, &*module); return 1; }
             }
             catch (const std::exception&) { return 0; }
             return !module->process || module->stopping || module->send("logging " + std::string(mode) + "\n") ? 1 : 2;
         }
+        if (action == HostAction::processes) {
+            // Which processes an injected module may enter. Only the options named in the request change.
+            if (!module->target) return 0;
+            try {
+                auto lists = Json::parse(body.substr(space + 1));
+                auto preferences = read_worker_preferences(module->state);
+                for (auto key : {"include", "exclude", "customOnly", "criticalPatterns"}) if (lists.contains(key)) preferences[key] = lists[key];
+                save_json(module->state / L"preferences.json", preferences);
+                apply_engine({}, &*module);
+                return 1;
+            } catch (const std::exception&) { return 0; }
+        }
         if (action != HostAction::apply) return 0;
         auto revision = body.substr(space + 1);
         if (revision.empty() || revision.find_first_not_of("{}-0123456789abcdefABCDEF") != revision.npos) return 0;
+        if (module->target) {
+            try { apply_engine({}, &*module); }
+            catch (const std::exception&) { return 4; }
+            return module->enabled ? 5 : 2;
+        }
         if (!module->enabled) return 2;
         if (module->reload && !module->stopping && module->send("reload " + std::string(revision) + "\n")) return 1;
         stop(*module, true);
@@ -384,22 +556,33 @@ struct TrayHost {
                 UnregisterWaitEx(std::exchange(host->settings_wait, nullptr), INVALID_HANDLE_VALUE);
                 host->settings.reset();
                 host->settings_closing = false;
-                if (!host->quitting && std::exchange(host->reopen_settings, false)) host->open_settings();
+                if (!host->quitting && std::exchange(host->reopen_settings, false)) host->open_settings(host->requested_page);
                 return 0;
             }
             if (event == WM_TIMER && w && w <= host->modules.size()) {
                 KillTimer(hwnd, w);
                 auto& module = host->modules[w - 1];
+                if (module.target) { host->start(module); return 0; }
                 if (module.stopping && module.process && TerminateProcess(module.process.get(), 1)) {
                     module.log_error("Worker did not stop within 6.5 seconds and was terminated.");
                 }
                 return 0;
             }
+            if (event == WM_TIMER && w == icon_timer) { host->update_icon(); return 0; }
+            if (event == explorer_crashed_message && !host->quitting) { host->explorer_crashed(); return 0; }
+            if (event == host->open_page && !host->quitting) { host->open_settings(static_cast<uint32_t>(w)); return 0; }
+            if (event == host->module_icon_changed && !host->quitting) {
+                if (!host->icon_module || module_key(wide(host->icon_module->id)) != w) return 0;
+                // Give a module that is updating its icon a moment to add it again.
+                host->module_icon = l && host->icon_module->process;
+                host->update_icon(true);
+                return 0;
+            }
             if (event == WM_COPYDATA) return host->request(*reinterpret_cast<const COPYDATASTRUCT*>(l));
             if (event == open_settings_message && !host->quitting) { host->open_settings(); return 0; }
             if (event == host->explorer_restarted && !host->quitting) {
-                host->notify(NIM_ADD);
-                if (!host->tray_registered) host->open_settings();
+                host->tray_registered = host->module_icon = false;
+                host->update_icon(true);
                 return 0;
             }
             if (event == tray_message && !host->quitting) {

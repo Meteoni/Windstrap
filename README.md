@@ -1,60 +1,115 @@
 # Windstrap
 
-Build an x64 Windows 11 tray app from original Windhawk `.wh.cpp` tool mods. Windstrap compiles each source snapshot once and creates the settings catalog and optional Windhawk export from that snapshot. Each module runs in its own worker. The bundler and on-demand Settings window use native WinUI Compact density and Mica.
+Turn [Windhawk](https://windhawk.net/) mods into a standalone Windows 11 tray app. Give Windstrap the original `.wh.cpp` files and it builds a portable x64 app with a tray icon, a Home page for turning modules on and off, and a Settings page for each one. The people you share it with don't need Windhawk or a compiler.
 
-## Run Windstrap
+Mods that run in their own process get a worker process each. Mods that target other programs, such as Explorer, are loaded by a bundled copy of Windhawk's own engine.
 
-After building Windstrap, open **Windstrap.exe** in `dist/Windstrap` and keep the `app` folder beside it. The `app` folder contains the WinUI application, runtime, and command-line bundler. Drop your `.wh.cpp` files in the empty drop zone or choose **Add mods…**. Expand a module to configure its name or icon. Open its **Module actions** menu and choose **Preview settings…** to inspect the settings before compiler setup.
+## Bundle an app
 
-Mod sources can use UTF-8 or BOM-marked UTF-16. Windstrap converts UTF-16 to UTF-8 for parsing, compilation, and export while leaving the input file untouched.
+After [building Windstrap](#build-windstrap-from-source), open **Windstrap.exe** in `dist/Windstrap`. Keep the `app` folder beside it.
 
-Under **Build options**, browse to an LLVM-MinGW `clang++.exe` or paste its path and press Enter. The compiler needs an x64 GNU linker, C++ libraries, and Windows headers. Windhawk’s portable compiler works. Windstrap remembers the validated executable and supplies the Windhawk mod headers and import library.
+1. Drop your `.wh.cpp` files in the window or choose **Add mods…**.
+2. On the **App** page, set the name and icon.
+3. Under **Output**, choose a folder and an LLVM-MinGW `clang++.exe`. The one that comes with portable Windhawk works. Windstrap supplies the Windhawk headers and import library.
+4. Choose **Bundle**.
 
-Expand a module and use **Choose icon…** to search the built-in Fluent icons or import a static `.svg` or `.png`. Windstrap previews the selection at sidebar size and includes imported artwork in the bundle. Under **App icon**, choose a `.ico` or `.svg` for the generated EXE, window, and tray icon. Windstrap turns an app SVG into a multi-size Windows icon during bundling. **Reset** restores the gear for either field.
+Select a module in the sidebar to rename it, change its icon, or preview its settings. Icons can be built-in Fluent icons or an imported `.svg` or `.png`. The app icon can be an `.ico` or `.svg`.
 
-Use **Tray behavior…** to set the generated app’s left-click and right-click actions and order its tray commands. Module actions use the source ID and survive display name changes. **Enable / Disable** follows the module’s saved preference. Older projects’ per-module restart labels migrate into the default menu when saved.
+**Require administrator privileges** elevates the app and everything it runs. Leave it off unless a mod needs it.
 
-Windstrap and generated apps deploy the Windows App Runtime alongside their executables. Bundler users need a compatible compiler only to build modules. Generated apps run without a compiler, Windhawk installation, Visual Studio, or a separately installed Windows App SDK or runtime.
+### Profiles
 
-The included settings demo uses Windstrap’s own tool mod fixture. Open it in the Bundler, build it directly, or inspect its source as JSON.
+The drop-down in the title bar switches between profiles. Each one is a separate app with its own mods, icon, tray menu, and output. Use it to create, duplicate, or delete a profile. Deleting a profile keeps the apps you already bundled.
+
+### Combine modules
+
+Open a module's page and use **Combine with** to show several modules as one. They get one switch, one place for their settings, and shared advanced options. Each is still a separate mod with its own saved settings. **Separate** undoes it.
+
+### Tray icon
+
+The **Tray icon** page sets what a left or right click does and what the menu contains.
+
+If a mod already has a tray icon, the app doesn't need a second one. Under **Open Settings from**, choose **A module's tray menu** and Windstrap adds a Settings item to that mod's own menu. The mod's code stays the same. The app's own icon comes back whenever the module's icon isn't there, for example while the module is off.
+
+This works for mods that run in their own process and show a standard Windows popup menu.
+
+### Open Settings from a mod's code
+
+Windstrap defines `WINDSTRAP` when it compiles a mod, so the same source still builds in Windhawk:
+
+```cpp
+#ifdef WINDSTRAP
+    Windstrap_OpenSettings();
+#endif
+```
+
+It opens that mod's settings page and works from both kinds of mods. See [windstrap_api.h](src/windstrap_api.h).
+
+## Use a bundled app
+
+Run the `.exe` in the output folder and keep the `app` folder beside it. The app creates `data` there for settings and logs. Keep `data` when you move or update the app.
+
+- **Home** turns modules on and off and opens their settings. An app with a single module opens straight to its settings.
+- **Advanced**, on each module's page, follows the Advanced tab in Windhawk: debug logging, mod settings as JSON, and, for mods that load into other programs, custom process inclusion and exclusion lists. It can also edit settings as YAML and restart the module.
+- Closing the window leaves the modules running. **Quit** is at the bottom of the sidebar and in the tray menu. In a single-module app it's under **Advanced**.
+- If Explorer crashes repeatedly, the app pauses the modules that load into other programs until you choose **Resume**.
+
+Logs of modules with their own process open from **Show log output**. Modules inside other programs write to the debug output, which you can view with a tool such as [DebugView](https://learn.microsoft.com/sysinternals/downloads/debugview).
+
+Mods that use symbols download them from Microsoft the first time they load, which can take a minute or more. They are kept in `data`.
+
+## Limits
+
+- x64 only. 32-bit programs and native ARM64 programs aren't supported.
+- Mods that load into other programs can't bring their own extra DLLs.
+- UIAccess isn't available. Administrator mode covers most elevated windows.
+- A bundled app can run alongside Windhawk, but don't run the same mod in both.
+
+## Command line
+
+A profile is a JSON project file, and the command-line bundler builds the same files. The examples use mods from this repository.
 
 ```powershell
-& '.\dist\Windstrap\Windstrap.exe' '.\examples\settings-demo.json'
+& '.\dist\Windstrap\Windstrap.exe' '.\examples\combined-demo.json'
 & '.\dist\Windstrap\app\Bundle.exe' '.\examples\settings-demo.json'
 & '.\dist\Windstrap\app\Bundle.exe' --inspect '.\tests\fixtures\header-lifecycle.wh.cpp'
 ```
 
-Windstrap saves its default project to `data/project.json` beside the top-level EXE. Compiler preferences go in `data/compiler.json` and build logs in `data/build-logs/`. Bundles default to `Documents\Windstrap Bundles\<app name>`. Paths in a project are relative to the project file unless absolute. Windstrap saves paths inside its folder as relative references. Set `compiler` in a CLI project or use `WINDSTRAP_COMPILER` to select an executable for an automated build.
+- Paths are relative to the project file unless absolute.
+- `compiler` in the project or the `WINDSTRAP_COMPILER` environment variable selects the compiler.
+- `administrator` and `exportWindhawk` match the options on the **App** page. **Export Windhawk files** writes the matching source and DLLs to a separate folder, for use in Windhawk.
+- `groups` combines modules, and `tray.settingsIn` adds Settings to a module's tray menu. See [combined-demo.json](examples/combined-demo.json).
+- `presentation.sections` and `presentation.fields` arrange and label settings by their original key, and `defaults` changes their defaults. See [desktop-tools.json](examples/desktop-tools.json).
 
-Set `WINDHAWK_KIT_STARTUP_LOG=1` to write an optional WinUI startup trace to `data/winui-startup.log`.
+Windstrap keeps its profiles, compiler choice, and build logs in `data` beside `Windstrap.exe`. Bundles go to `Documents\Windstrap Bundles` by default. Bundling again keeps `data` and any files you added, and stops if a file it needs to write would replace one of yours. A failed build leaves the previous app usable.
 
-Set `administrator` in the definition or **Require administrator privileges** in Windstrap to request elevation for the launcher and all its workers. Standard is the default. Rebundling preserves extra files in the output folder. Windstrap stops publishing if a generated filename conflicts with a user file.
+Set `WINDHAWK_KIT_STARTUP_LOG=1` to write a startup trace to `data/winui-startup.log`.
 
 ## Build Windstrap from source
 
-Use the x64 C++ workload in standalone Visual Studio 2022 Build Tools, Windows SDK `10.0.26100.0`, and the compiler and authoring files from [Windhawk 2.0 alpha 8](https://github.com/ramensoftware/windhawk/releases/tag/2.0.0-alpha.8). The source build restores pinned WinUI development packages and uses LLVM-MinGW for the worker, compatibility DLL, and CLI. Run this from PowerShell in the repository root.
+You need Git, Visual Studio 2022 Build Tools with the C++ x64 workload, Windows SDK `10.0.26100.0`, and [Windhawk 2.0 alpha 8](https://github.com/ramensoftware/windhawk/releases/tag/2.0.0-alpha.8) for its compiler, settings parser, and symbol DLLs. Run this in the repository root:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build-kit.ps1 -Restore
 ```
 
-Supply `-WindhawkRoot` to seed the authoring files from Windhawk `2.0.0-alpha.8` outside the discovery paths. You can also pass `-Compiler` for the compiler executable and `-AuthoringSupport` for a directory containing `windhawk-core.dll`, `windhawk.lib`, and `include` with the pinned Windhawk headers. Use `-Distribution` to build into a separate folder while another copy is open. Subsequent builds can omit `-Restore` once the dependencies are present in `build/deps`.
+The script downloads the pinned dependencies, applies [a small patch](src/engine/windhawk-engine.patch) to Windhawk's engine, and builds everything. Later builds can omit `-Restore`.
 
-## Output and settings
-
-- Run the named top-level `.exe` and keep the `app` folder beside it. `app` contains the WinUI executable, resources, worker runtime, and mod DLLs. The app creates `data/` alongside it for settings, module preferences, and logs. Keep `data/` when moving or replacing the app. Enable **Export Windhawk files** to also write the exact source snapshots, matching x64 DLLs, and build identities into a separate `<output name> Windhawk` folder. The CLI project switch is `exportWindhawk`.
-- The Win32 tray host starts enabled workers in the background. Open Settings from the tray or by running the top-level EXE again. Closing Settings exits its WinUI process and the workers continue. The **Enable module** toggle under **…** applies immediately and survives a full app restart. **Restart module** retries an enabled worker. Apply saves a new settings revision, and disabled workers pick it up when enabled again.
-- Single-module bundles open Settings at full width. The Settings menu opens a YAML editor and worker log. Group expansion is stored with the module’s local preferences. Form changes are tracked independently for each module.
-- The Bundler and Settings remember their normal window size and maximized state in `data/window.json`. The Bundler remembers expanded cards for each project. Multi-module Settings remembers the selected module, the wide-window pane preference, and **Full-width settings**.
-- In a generated app’s Settings window, choose **… → Logging** to set the selected module to **Off** (default), **Errors only**, or **Mod logs**. Changes apply without a worker restart. **Open worker log** opens the module’s saved log when one exists. Worker errors still appear in Settings with logging off.
-- Use `presentation.sections` and `presentation.fields` to place and label individual settings by original key. `defaults` merges author defaults into the compiled schema. The example excludes `Desktop Tools.exe` using MultiWM’s existing window rules.
+- `-WindhawkRoot` points to a Windhawk folder that isn't found automatically.
+- `-Compiler` and `-AuthoringSupport` select the compiler and the authoring files separately.
+- `-Distribution` builds into another folder, for example while Windstrap is open.
 
 ## Test Windstrap
 
-Run `python tests/verify-bundle.py` after building. It checks both privilege modes, source and DLL hashes, notice files, worker startup and reload, and failed-build rollback using the included fixture. To test a build in another folder, pass its distribution path as the first argument.
+```powershell
+python tests/verify-bundle.py
+python tests/verify-runtime.py
+```
 
-The optional [Desktop Tools recipe](examples/desktop-tools.json) expects your own copies of `multiwm.wh.cpp` and `virtual-desktop-helper.wh.cpp` under `reference-mods/`. With those files present, pass `--reference-mods` to also exercise the recipe. The Virtual Desktop Helper test uses the Windows desktop session.
+The first checks bundling: both privilege modes, hashes, settings reload, combined modules, and rollback after a failed build. The second runs a generated app for about a minute, with real tray icons and windows, and checks loading, settings, tray menus, the settings API, and unloading. Its injected test mod only enters the test's own process.
+
+Pass a folder to test a build other than `dist/Windstrap`. The optional [Desktop Tools recipe](examples/desktop-tools.json) needs your own copies of `multiwm.wh.cpp` and `virtual-desktop-helper.wh.cpp` in `reference-mods/`. Pass `--reference-mods` to `verify-bundle.py` to test it too.
 
 ## License
 
-Windstrap is licensed under GPL-3.0-only. See [LICENSE](LICENSE), [third-party notices](THIRD-PARTY.md), and [release preparation](RELEASING.md).
+Windstrap is licensed under GPL-3.0-only. See [LICENSE](LICENSE), [third-party notices](THIRD-PARTY.md), and [release preparation](RELEASING.md). [ARCHITECTURE.md](ARCHITECTURE.md) explains how it works.

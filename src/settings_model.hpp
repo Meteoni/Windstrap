@@ -104,4 +104,32 @@ inline void flatten_values(const Json& value, Json& flat, const std::string& pat
         flat[path] = value.is_boolean() ? Json(value.get<bool>() ? 1 : 0) : value;
     }
 }
+
+// Rebuild groups and lists from the flat names that Windhawk uses when it exports settings.
+inline Json unflatten_values(const Json& flat) {
+    if (!flat.is_object()) throw std::runtime_error("Settings must be a JSON object");
+    Json result = Json::object();
+    for (const auto& [path, value] : flat.items()) {
+        if (value.is_structured()) throw std::runtime_error(path + " expects a single value");
+        Json* node = &result;
+        for (size_t at = 0; at < path.size();) {
+            if (path[at] == '[') {
+                const auto close = path.find(']', at);
+                const auto digits = close == path.npos ? "" : path.substr(at + 1, close - at - 1);
+                if (digits.empty() || digits.size() > 4 || digits.find_first_not_of("0123456789") != digits.npos) {
+                    throw std::runtime_error("Invalid setting name " + path);
+                }
+                node = &(*node)[static_cast<size_t>(std::stoul(digits))];
+                at = close + 1;
+            } else {
+                if (path[at] == '.') ++at;
+                const auto end = (std::min)(path.find_first_of(".[", at), path.size());
+                node = &(*node)[path.substr(at, end - at)];
+                at = end;
+            }
+        }
+        *node = value;
+    }
+    return result;
+}
 }  // namespace kit

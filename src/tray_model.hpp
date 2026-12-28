@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
-#include "common.hpp"
-#include <algorithm>
+#include "entries.hpp"
 
 namespace kit {
-inline constexpr auto default_module_glyph = "\xEE\x9C\x93";
-
 // Populate the default menu for new projects and migrate the old per-module restart labels.
 inline Json tray_definition(const Json& project, const Json& modules) {
     if (!project.contains("tray")) {
@@ -26,12 +23,19 @@ inline Json tray_definition(const Json& project, const Json& modules) {
             throw std::runtime_error("Choose a valid tray click action");
         }
     }
+    auto included = [&](const Json& list, const std::string& id) {
+        return std::ranges::any_of(list, [&](auto const& module) { return module.at("id") == id; });
+    };
+    // Settings can live in the menu of a module that already has a tray icon.
+    if (auto id = tray.value("settingsIn", ""); !id.empty() && !included(modules, id)) {
+        throw std::runtime_error("Select an included module for the Settings menu item");
+    }
     if (!tray.at("items").is_array()) throw std::runtime_error("Tray menu items must be an ordered list");
     for (const auto& item : tray.at("items")) {
         auto action = item.at("action").get<std::string>();
         if (action == "restart" || action == "toggle") {
             auto id = item.value("module", "");
-            if (std::ranges::none_of(modules, [&](auto const& module) { return module.at("id") == id; })) {
+            if (!included(modules, id) && !included(project.value("groups", Json::array()), id)) {
                 throw std::runtime_error("Select an included module for every Restart or Enable / Disable item");
             }
         } else if (action != "settings" && action != "separator" && action != "quit") {

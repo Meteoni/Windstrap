@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "appId": "8c1b7a54-0c0e-4d0b-9a67-3c5a0d2f6e41",
+  "name": "Combined Demo",
+  "output": "../dist/Combined Demo",
+  "modules": [
+    { "source": "../tests/fixtures/header-lifecycle.wh.cpp", "name": "Example settings" },
+    { "source": "../tests/fixtures/tray-menu.wh.cpp", "name": "Example tray menu" }
+  ],
+  "groups": [
+    {
+      "id": "group:examples",
+      "name": "Examples",
+      "description": "Two modules that share one switch and one settings page.",
+      "modules": ["header-lifecycle", "tray-menu"]
+    }
+  ],
+  "tray": {
+    "leftClick": "settings",
+    "rightClick": "menu",
+    "settingsIn": "tray-menu",
+    "settingsLabel": "Combined Demo settings",
+    "items": [
+      { "action": "settings" },
+      { "action": "toggle", "module": "group:examples" },
+      { "action": "separator" },
+      { "action": "quit" }
+    ]
+  }
+}

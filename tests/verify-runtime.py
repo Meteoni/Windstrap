@@ -1,0 +1,323 @@
+"""Run a generated app: injected mods, combined modules, and Settings inside a module's tray menu.
+
+This shows real tray icons and Settings windows for about a minute. Injected mods only enter the test's own process.
+"""
+
+import argparse
+import ctypes as C
+import ctypes.wintypes as W
+import importlib.util
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import tempfile
+import time
+import uuid
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location("verify_bundle", ROOT / "tests" / "verify-bundle.py")
+pipeline = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(pipeline)
+
+user32 = C.WinDLL("user32", use_last_error=True)
+shell32 = C.WinDLL("shell32")
+kernel32 = C.WinDLL("kernel32", use_last_error=True)
+psapi = C.WinDLL("psapi", use_last_error=True)
+user32.FindWindowExW.restype = user32.SendMessageW.restype = C.c_void_p
+user32.FindWindowExW.argtypes = [C.c_void_p, C.c_void_p, C.c_wchar_p, C.c_wchar_p]
+user32.SendMessageW.argtypes = user32.PostMessageW.argtypes = [C.c_void_p, W.UINT, C.c_size_t, C.c_ssize_t]
+user32.GetWindowThreadProcessId.argtypes = [C.c_void_p, C.c_void_p]
+user32.GetPropW.argtypes = [C.c_void_p, C.c_wchar_p]
+user32.GetPropW.restype = C.c_void_p
+user32.GetMenuItemCount.argtypes = [C.c_void_p]
+user32.GetMenuStringW.argtypes = [C.c_void_p, W.UINT, C.c_wchar_p, C.c_int, W.UINT]
+kernel32.OpenProcess.restype = C.c_void_p
+psapi.EnumProcessModulesEx.argtypes = [C.c_void_p, C.c_void_p, W.DWORD, C.c_void_p, W.DWORD]
+psapi.GetModuleFileNameExW.argtypes = [C.c_void_p, C.c_void_p, C.c_wchar_p, W.DWORD]
+kernel32.CloseHandle.argtypes = [C.c_void_p]
+
+ENABLE, DISABLE, APPLY, QUIT, RESTART, PROCESSES, RESUME = 1, 2, 3, 4, 7, 8, 9
+EXPLORER_CRASHED = 0x8000 + 12
+
+
+class CopyData(C.Structure):
+    _fields_ = [("action", C.c_size_t), ("size", W.DWORD), ("data", C.c_char_p)]
+
+
+class IconId(C.Structure):
+    _fields_ = [("size", W.DWORD), ("window", C.c_void_p), ("id", W.UINT), ("guid", C.c_byte * 16)]
+
+
+def windows(pid, name=None):
+    found, window = [], None
+    while window := user32.FindWindowExW(None, window, name, None):
+        owner = W.DWORD()
+        user32.GetWindowThreadProcessId(window, C.byref(owner))
+        if owner.value == pid:
+            found.append(window)
+    return found
+
+
+def until(what, check, limit=10):
+    deadline = time.monotonic() + limit
+    while time.monotonic() < deadline:
+        try:
+            if result := check():
+                return result
+        except (OSError, ValueError, IndexError, KeyError):
+            pass  # The app may be replacing the file at this instant.
+        time.sleep(0.05)
+    raise AssertionError(f"Timed out: {what}")
+
+
+def passed(what):
+    print(f"PASS {what}", flush=True)
+
+
+def loaded(pid, folder):
+    process = kernel32.OpenProcess(0x410, False, pid)
+    modules, needed = (C.c_void_p * 1024)(), W.DWORD()
+    psapi.EnumProcessModulesEx(process, modules, C.sizeof(modules), C.byref(needed), 3)
+    names, name = [], C.create_unicode_buffer(1024)
+    for module in modules[:needed.value // C.sizeof(C.c_void_p)]:
+        psapi.GetModuleFileNameExW(process, module, name, 1024)
+        names.append(name.value.lower())
+    kernel32.CloseHandle(process)
+    return [name for name in names if name.startswith(str(folder).lower())]
+
+
+class App:
+    def __init__(self, bundle, name):
+        self.data = bundle / "data"
+        self.process = subprocess.Popen([bundle / f"{name}.exe"])
+        self.host = until("tray host window", lambda: windows(self.process.pid, "Windstrap.TrayHost"))[0]
+
+    def read(self, module, file):
+        return json.loads((self.data / module / file).read_text(encoding="utf-8"))
+
+    def ask(self, action, body=""):
+        payload = body.encode()
+        request = CopyData(action, len(payload), payload)
+        return user32.SendMessageW(self.host, 0x4A, 0, C.addressof(request))
+
+    def state(self, module):
+        return self.read(module, "controller.json")["state"]
+
+    def apply(self, module, **values):
+        settings = self.read(module, "settings.json")
+        settings["values"] |= values
+        settings["draft"] |= values
+        settings["revision"] = "{" + str(uuid.uuid4()) + "}"
+        pipeline.write_json(self.data / module / "settings.json", settings)
+        return self.ask(APPLY, f'{module} {settings["revision"]}')
+
+    def has_icon(self):
+        icon, area = IconId(C.sizeof(IconId), self.host, 1), W.RECT()
+        return shell32.Shell_NotifyIconGetRect(C.byref(icon), C.byref(area)) == 0
+
+    def settings_window(self):
+        windows_with_property = []
+
+        def visit(window, _):
+            if user32.GetPropW(window, "Windstrap.Settings"):
+                owner = W.DWORD()
+                user32.GetWindowThreadProcessId(window, C.byref(owner))
+                if self.owns(owner.value):
+                    windows_with_property.append(window)
+            return True
+        user32.EnumWindows(C.WINFUNCTYPE(W.BOOL, C.c_void_p, C.c_ssize_t)(visit), 0)
+        return windows_with_property
+
+    def owns(self, pid):
+        process = kernel32.OpenProcess(0x1000, False, pid)
+        name, size = C.create_unicode_buffer(1024), W.DWORD(1024)
+        kernel32.QueryFullProcessImageNameW(C.c_void_p(process), 0, name, C.byref(size))
+        kernel32.CloseHandle(process)
+        return name.value.lower().startswith(str(self.data.parent).lower())
+
+    def close_settings(self):
+        for window in self.settings_window():
+            user32.PostMessageW(window, 0x10, 0, 0)
+        until("Settings closed", lambda: not self.settings_window())
+        time.sleep(0.5)  # The host still has to notice that the process ended.
+
+
+def click(app, keys):
+    """Right-click the fixture's icon, then press keys in the menu it opens. Returns the menu's labels."""
+    worker = app.read("tray-menu", "controller.json")["pid"]
+    window = until("fixture window", lambda: windows(worker, "WindstrapTrayMenuTest"))[0]
+    user32.PostMessageW(window, 0x8001, 0, 0x205)
+    popup = until("tray menu", lambda: windows(worker, "#32768"))[0]
+    menu = until("menu contents", lambda: user32.SendMessageW(popup, 0x1E1, 0, 0))
+    labels, label = [], C.create_unicode_buffer(256)
+    for index in range(user32.GetMenuItemCount(menu)):
+        user32.GetMenuStringW(menu, index, label, 256, 0x400)
+        labels.append(label.value)
+    for key in keys:
+        user32.PostMessageW(popup, 0x100, key, 0)
+    until("menu closed", lambda: not windows(worker, "#32768"))
+    return labels
+
+
+UP, DOWN, ENTER, ESCAPE = 0x26, 0x28, 0x0D, 0x1B
+
+
+def verify_tray(app):
+    log = app.data / "tray-menu" / "worker.log"
+    logged = lambda text: text in log.read_text(encoding="utf-8")
+    until("module icon replaced the app's icon", lambda: logged("icon 1: 1") and not app.has_icon())
+    passed("the module's tray icon is the only one")
+
+    for style in ("returned", "command"):
+        app.apply("tray-menu", Style=style)
+        until("style applied", lambda: app.read("tray-menu", "status.json")["state"] == "reloaded")
+        labels = click(app, [UP, ENTER])
+        assert labels == ["Say &hello", "", "Mod settings\tF2", "", "App settings"], labels
+        until("Settings from the added item", app.settings_window)
+        app.close_settings()
+        count = log.read_text(encoding="utf-8").count("chose 1")
+        click(app, [DOWN, ENTER])
+        until("the module's own item", lambda: log.read_text(encoding="utf-8").count("chose 1") == count + 1)
+        passed(f"Settings item and the module's own items work ({style})")
+
+    click(app, [DOWN, DOWN, ENTER])
+    until("Windstrap_OpenSettings", lambda: logged("opened settings: 1") and app.settings_window())
+    app.close_settings()
+    passed("a tool mod opened Settings through the API")
+
+    app.apply("tray-menu", Hidden=1)
+    until("app icon after the module hid its icon", app.has_icon)
+    app.apply("tray-menu", Hidden=0)
+    until("module icon again", lambda: not app.has_icon())
+    assert app.ask(DISABLE, "tray-menu") == 1
+    until("app icon after disabling", app.has_icon)
+    assert app.ask(ENABLE, "tray-menu") == 1
+    until("module icon after enabling", lambda: not app.has_icon())
+    subprocess.run(["taskkill", "/f", "/pid", str(app.read("tray-menu", "controller.json")["pid"])], check=True, capture_output=True)
+    until("app icon after the module crashed", app.has_icon)
+    app.ask(RESTART, "tray-menu")
+    until("module icon after restarting", lambda: not app.has_icon())
+    passed("the app's icon returns when the module hides its icon, is disabled, or crashes")
+
+
+def verify_engine(app, target, output, bundle):
+    lines = lambda: output.read_text(encoding="utf-8").splitlines()
+    last = lambda event, answer, label="quoted text": until(
+        f"{event} {answer}", lambda: lines()[-1] == f"{event} answer={answer} label=[{label}]")
+    unloaded = lambda: until("unloaded", lambda: lines()[-1].startswith("unloaded answer=") and "4321" not in lines()[-1])
+    last("loaded", 1234)
+    assert app.state("injected-probe") == "running"
+    passed("an injected mod loaded and hooked its target")
+
+    for label in ('"quoted"', "  padded  ", "a;b=c|d", "Grüße 日本"):
+        assert app.apply("injected-probe", Answer=77, Label=label) == 5
+        last("changed", 77, label)
+    app.apply("injected-probe", Label="line\nbreak")
+    assert app.state("injected-probe") == "stopped" and "line breaks" in app.read("injected-probe", "controller.json")["detail"]
+    app.apply("injected-probe", Label="quoted text")
+    last("changed", 77)
+    passed("settings changes reached the target, and a line break was reported")
+
+    app.ask(DISABLE, "injected-probe")
+    unloaded()
+    assert app.state("injected-probe") == "stopped"
+    app.ask(ENABLE, "injected-probe")
+    last("loaded", 77)
+    count = len(lines())
+    assert app.ask(RESTART, "injected-probe") == 1
+    until("restart", lambda: len(lines()) == count + 2 and lines()[-1].startswith("loaded"))
+    passed("disable, enable, and restart")
+
+    lists = lambda **changes: "injected-probe " + json.dumps({"include": [], "exclude": [], "customOnly": False} | changes)
+    assert app.ask(PROCESSES, lists(exclude=["windstrap-probe-target.exe"])) == 1
+    unloaded()
+    assert app.ask(PROCESSES, lists(include=["windstrap-probe-target.exe"], customOnly=True)) == 1
+    last("loaded", 77)
+    assert app.ask(PROCESSES, lists()) == 1
+    ini = lambda: (app.data / "engine" / "Mods" / "injected-probe.ini").read_text(encoding="utf-16")
+    assert app.ask(PROCESSES, "injected-probe " + json.dumps({"exclude": ["other.exe"]})) == 1
+    assert app.ask(PROCESSES, "injected-probe " + json.dumps({"criticalPatterns": True})) == 1
+    assert "ExcludeCustom=other.exe" in ini() and "PatternsMatchCriticalSystemProcesses=1" in ini(), "Options must be saved one at a time"
+    assert app.ask(PROCESSES, lists(criticalPatterns=False)) == 1
+    assert "PatternsMatchCriticalSystemProcesses=0" in ini()
+    passed("custom process lists and options")
+
+    app.apply("injected-probe", Answer=4321)
+    app.ask(RESTART, "injected-probe")
+    last("opened", 4321)
+    until("Settings from the target process", app.settings_window)
+    app.close_settings()
+    passed("an injected mod opened Settings through the API")
+
+    user32.PostMessageW(app.host, EXPLORER_CRASHED, 0, 0)
+    time.sleep(0.5)
+    assert app.state("injected-probe") == "running", "One crash must not pause modules"
+    user32.PostMessageW(app.host, EXPLORER_CRASHED, 0, 0)
+    unloaded()
+    assert app.read("injected-probe", "controller.json")["detail"] == "Paused"
+    assert json.loads((app.data / "host.json").read_text())["enginePaused"]
+    until("Settings after repeated crashes", app.settings_window)
+    app.close_settings()
+    app.apply("injected-probe", Answer=55)
+    assert app.ask(RESUME) == 1
+    last("loaded", 55)
+    passed("two reported Explorer crashes paused injected mods until they were resumed")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("kit", nargs="?", type=pathlib.Path, default=ROOT / "dist" / "Windstrap")
+    kit = parser.parse_args().kit.resolve()
+    artifacts = pathlib.Path(tempfile.mkdtemp(prefix="windstrap-runtime-")).resolve()
+    print(f"Test output: {artifacts}")
+    fixtures = ROOT / "tests" / "fixtures"
+    project = {
+        "version": 1, "appId": str(uuid.uuid4()), "name": "Runtime Test", "output": str(artifacts / "app"), "exportWindhawk": True,
+        "modules": [{"source": str(fixtures / f"{name}.wh.cpp")} for name in ("tray-menu", "injected-probe", "header-lifecycle")],
+        "groups": [{"id": "group:probes", "name": "Combined probes", "description": "Two modules shown as one.",
+                    "modules": ["tray-menu", "injected-probe"]}],
+        "tray": {"leftClick": "settings", "rightClick": "menu", "settingsIn": "tray-menu", "settingsLabel": "App settings",
+                 "items": [{"action": "settings"}, {"action": "toggle", "module": "group:probes"}, {"action": "quit"}]},
+    }
+    bundle = pipeline.build(kit, artifacts, project)
+    catalog = json.loads((bundle / "app/resources/app-catalog.json").read_text(encoding="utf-8"))
+    kinds = {module["id"]: module["workerLifecycle"] for module in catalog["modules"]}
+    assert kinds == {"tray-menu": "header", "injected-probe": "engine", "header-lifecycle": "header"}, kinds
+    pipeline.write_json(bundle.joinpath("data", "tray-menu").mkdir(parents=True) or bundle / "data/tray-menu/preferences.json", {"logging": "mod"})
+
+    output = artifacts / "probe.txt"
+    executable = artifacts / "windstrap-probe-target.exe"
+    shutil.copy(pathlib.Path(os.environ["SystemRoot"]) / "System32/cmd.exe", executable)
+    target = subprocess.Popen([executable, "/k"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                              env=os.environ | {"WINDSTRAP_PROBE_OUTPUT": str(output)}, creationflags=subprocess.CREATE_NO_WINDOW)
+    app = None
+    try:
+        time.sleep(1)
+        assert not output.exists(), "Quit the other running app that contains this test's mods"
+        app = App(bundle, "Runtime Test")
+        verify_engine(app, target, output, bundle)
+        verify_tray(app)
+        assert app.ask(QUIT) == 1
+        assert app.process.wait(15) == 0
+        until("unloaded after quitting", lambda: not loaded(target.pid, bundle))
+        passed("quitting unloaded everything from the target")
+
+        app = App(bundle, "Runtime Test")
+        until("second start", lambda: output.read_text(encoding="utf-8").splitlines()[-1].startswith("loaded"))
+        app.process.kill()
+        until("unloaded after a crash", lambda: not loaded(target.pid, bundle))
+        assert output.read_text(encoding="utf-8").splitlines()[-1].startswith("unloaded") and target.poll() is None
+        passed("killing the app unloaded everything from the target")
+        pipeline.build(kit, artifacts, project)
+        passed("rebundled over the used app")
+    finally:
+        if app and app.process.poll() is None:
+            app.process.kill()
+        target.kill()
+    print("All runtime checks passed")
+
+
+if __name__ == "__main__":
+    main()

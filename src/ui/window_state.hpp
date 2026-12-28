@@ -55,7 +55,7 @@ struct WindowState {
         return cy;
     }
 
-    void on_message(HWND window, UINT message, WPARAM size_kind, int auto_height = -1) {
+    void on_message(HWND window, UINT message, WPARAM size_kind) {
         if (message == WM_SIZE) {
             if (size_kind == SIZE_MAXIMIZED || size_kind == SIZE_RESTORED) maximized = size_kind == SIZE_MAXIMIZED;
             return;
@@ -70,7 +70,6 @@ struct WindowState {
                 values["width"] = MulDiv(width, 96, dpi);
                 values["height"] = MulDiv(height, 96, dpi);
                 values["maximized"] = maximized;
-                if (auto_height >= 0) values["autoHeight"] = std::abs(height - auto_height) <= 2;
             }
         }
         save();

@@ -103,6 +103,29 @@ Json kit::parse_source(const fs::path& support, std::string_view source, const s
     return parse_utf8_source(support, source_as_utf8(source), language);
 }
 
+SourceTraits kit::source_traits(std::string_view bytes) {
+    const auto source = source_as_utf8(bytes);
+    SourceTraits traits;
+    traits.injected = source.find("WhTool_ModInit") == source.npos;
+    traits.tray_menu = !traits.injected && source.find("Shell_NotifyIcon") != source.npos && source.find("TrackPopupMenu") != source.npos;
+    for (size_t at = 0; traits.tray_menu && (at = source.find("AppendMenu", at)) != source.npos; ++at) {
+        auto call = std::string_view(source).substr(at, 400);
+        call = call.substr(0, call.find(";"));
+        if (call.find("MF_SEPARATOR") != call.npos) { traits.menu_items.emplace_back(); continue; }
+        auto start = call.find("L\"");
+        if (start == call.npos) { traits.menu_items.emplace_back("…"); continue; } // Only known at run time.
+        std::string label;
+        for (size_t index = start + 2; index < call.size() && call[index] != '"'; ++index) {
+            if (call[index] == '\\' && index + 1 < call.size()) {
+                if (call[++index] == 't') break; // The rest is a keyboard shortcut.
+                label += call[index];
+            } else if (call[index] != '&') label += call[index];
+        }
+        if (!label.empty()) traits.menu_items.push_back(std::move(label));
+    }
+    return traits;
+}
+
 std::string kit::new_app_id() {
     GUID guid;
     if (FAILED(CoCreateGuid(&guid))) throw std::runtime_error("Could not create app ID");
@@ -139,6 +162,11 @@ static std::string sha256(std::string_view bytes) {
 struct PeImage {
     std::set<std::string> exports;
     std::map<std::string, std::vector<std::string>> imports;
+    bool delay_loads = false;
+    bool uses(const std::string& dll, std::string_view symbol) const {
+        auto found = imports.find(dll);
+        return found != imports.end() && std::ranges::find(found->second, symbol) != found->second.end();
+    }
 };
 
 // Resolve PE addresses against raw section data without executing the image.
@@ -197,9 +225,7 @@ static PeImage inspect_pe(std::string_view bytes) {
             }
         }
     }
-    if (directories[IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT].VirtualAddress) {
-        throw std::runtime_error("Delay-loaded DLL dependencies require explicit compatibility support");
-    }
+    image.delay_loads = directories[IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT].VirtualAddress != 0;
     return image;
 }
 
@@ -242,7 +268,7 @@ std::string kit::compiler_version(const fs::path& compiler, const fs::path& supp
 // The compiler argument order and compatibility includes follow Windhawk's
 // GPL-3.0 flags.rs at the pinned revision. Compile the same UTF-8 snapshot used for parsing.
 static std::vector<std::wstring> compiler_args(const Json& metadata, const fs::path& support,
-    const fs::path& source, const fs::path& original, const fs::path& result) {
+    const fs::path& source, const fs::path& original, const fs::path& result, bool windstrap) {
     const auto id = metadata.at("id").get<std::string>();
     const auto version = metadata.value("version", "1.0");
     std::vector<std::wstring> options;
@@ -283,6 +309,7 @@ static std::vector<std::wstring> compiler_args(const Json& metadata, const fs::p
         L"-I", (support / L"include").wstring(), L"-iquote", original.parent_path().wstring(),
         source.wstring(), (support / L"windhawk.lib").wstring(), L"-include", L"windhawk_api.h",
         L"-Wl,--export-all-symbols", L"-o", result.wstring()});
+    if (windstrap) args.insert(args.end(), {L"-DWINDSTRAP=1", L"-include", L"windstrap_api.h"});
     args.insert(args.end(), options.begin(), options.end());
     auto identity = id + '\n' + version;
     if (identity == "chrome-ui-tweaks\n1.0.0" || identity == "sib-plusplus-tweaker\n0.7.1") args.insert(args.end(), {L"-include", L"atomic"});
@@ -413,6 +440,17 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
         if (export_windhawk) fs::create_directories(export_stage / L"x64");
         fs::copy(kit_directory / L"runtime", payload / L"runtime", fs::copy_options::recursive);
         const auto compat = inspect_pe(read_file(payload / L"runtime/windhawk.dll"));
+        const auto engine = inspect_pe(read_file(kit_directory / L"engine/1/64/windhawk.dll"));
+        auto package_icon = [&](const std::string& icon, const std::wstring& stem) {
+            auto source = project_directory / wide(icon);
+            auto extension = source.extension().wstring();
+            if (_wcsicmp(extension.c_str(), L".svg") == 0) extension = L".svg";
+            else if (_wcsicmp(extension.c_str(), L".png") == 0) extension = L".png";
+            else throw std::runtime_error("Module icon must be an SVG or PNG file");
+            auto destination = fs::path(L"resources") / (stem + extension);
+            fs::copy_file(source, payload / destination);
+            return utf8(destination.generic_wstring());
+        };
         const auto version = compiler_version(clang, support, diagnostics);
         std::set<std::string> ids;
         wchar_t system_directory[MAX_PATH];
@@ -441,7 +479,13 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
                 auto dll = payload / L"modules" / (wide(id) + L".dll");
                 write_file(snapshot, source);
                 progress(L"Compiling " + wide(metadata.value("name", id)) + L"…");
-                const auto exit_code = run_logged(clang, compiler_args(metadata, support, snapshot, input, dll), input.parent_path(), log);
+                // A mod that uses Windstrap's API needs a second DLL without it for Windhawk.
+                const bool windstrap = source.find("WINDSTRAP") != source.npos;
+                const auto export_dll = export_stage / L"x64" / dll.filename();
+                auto exit_code = run_logged(clang, compiler_args(metadata, support, snapshot, input, dll, windstrap), input.parent_path(), log);
+                if (!exit_code && windstrap && export_windhawk) {
+                    exit_code = run_logged(clang, compiler_args(metadata, support, snapshot, input, export_dll, false), input.parent_path(), log);
+                }
                 // The staged source disappears on failure. Keep source locations clickable in the log.
                 auto compiler_output = read_file(log);
                 for (const auto& staged_name : {utf8(snapshot.wstring()), utf8(snapshot.generic_wstring())}) {
@@ -458,14 +502,20 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
                 const bool modern = image.exports.contains("InternalWhToolModMarker");
                 const bool legacy = image.exports.contains("_Z14WhTool_ModInitv") && image.exports.contains("_Z10Wh_ModInitv") &&
                     (source.find("L\"-tool-mod\"") != source.npos || source.find("L\"-windhawk-tool-mod\"") != source.npos);
-                if (!image.exports.contains("InternalWhModPtr") || (!modern && !legacy)) {
-                    throw std::runtime_error("PE exports do not identify a supported Windhawk tool mod");
+                const bool injected = !modern && !legacy;
+                if (!image.exports.contains("InternalWhModPtr") || !image.exports.contains("_Z10Wh_ModInitv")) {
+                    throw std::runtime_error("PE exports do not identify a supported Windhawk mod");
                 }
+                if (injected && std::ranges::all_of(metadata.value("include", std::vector<std::string>{}),
+                    [](const auto& process) { return _stricmp(process.c_str(), "windhawk.exe") == 0; })) {
+                    throw std::runtime_error("The mod has no @include process that Windstrap can load it into");
+                }
+                if (image.delay_loads) throw std::runtime_error("Delay-loaded DLL dependencies require explicit compatibility support");
                 std::set<std::string> dependencies;
                 std::function<void(const PeImage&)> package_dependencies = [&](const PeImage& pe) {
                     for (const auto& [dependency, symbols] : pe.imports) {
                         if (dependency == "windhawk.dll") {
-                            for (const auto& symbol : symbols) if (!compat.exports.contains(symbol)) {
+                            for (const auto& symbol : symbols) if (!(injected ? engine : compat).exports.contains(symbol)) {
                                 throw std::runtime_error("Unsupported Windhawk API import: " + symbol);
                             }
                             continue;
@@ -475,6 +525,7 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
                         if (!std::regex_match(dependency, std::regex("[a-z0-9_+.-]+\\.(dll|whl)"))) {
                             throw std::runtime_error("Invalid DLL dependency name: " + dependency);
                         }
+                        if (injected) throw std::runtime_error("Mods that run inside other processes can't bring their own DLL: " + dependency);
                         if (!dependencies.insert(dependency).second) continue;
                         const auto bin = clang.parent_path();
                         const fs::path locations[]{bin, bin.parent_path() / L"x86_64-w64-mingw32/bin",
@@ -491,14 +542,18 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
                 package_dependencies(image);
                 if (export_windhawk) {
                     fs::copy_file(snapshot, export_stage / snapshot.filename());
-                    fs::copy_file(dll, export_stage / L"x64" / dll.filename());
+                    if (!windstrap) fs::copy_file(dll, export_dll);
                 }
                 Json module = {{"id", id}, {"name", definition.value("name", metadata.value("name", id))},
                     {"metadata", metadata}, {"schema", parsed["initialSettings"]}, {"glyph", definition.value("glyph", default_module_glyph)},
                     {"restartLabel", definition.value("restartLabel", "")}, {"presentation", definition.value("presentation", Json::object())},
-                    {"workerLifecycle", modern ? "header" : "legacy"}, {"reload", image.exports.contains("_Z25WhTool_ModSettingsChangedv")},
+                    {"workerLifecycle", injected ? "engine" : modern ? "header" : "legacy"},
+                    {"reload", injected || image.exports.contains("_Z25WhTool_ModSettingsChangedv")},
+                    {"trayMenu", !injected && image.uses("shell32.dll", "Shell_NotifyIconW") &&
+                        (image.uses("user32.dll", "TrackPopupMenu") || image.uses("user32.dll", "TrackPopupMenuEx"))},
                     {"sourceSha256", sha256(source)}, {"dllSha256", sha256(dll_bytes)}, {"dependencies", dependencies},
                     {"compiler", version}};
+                if (windstrap && export_windhawk) module["exportDllSha256"] = sha256(read_file(export_dll));
                 static const std::regex localized(R"(\$(?:name|description|options):([a-zA-Z0-9_-]+)[ \t]*:)");
                 Json translations = Json::object();
                 for (auto match = std::sregex_iterator(source.begin(), source.end(), localized); match != std::sregex_iterator(); ++match) {
@@ -507,16 +562,7 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
                 }
                 if (!translations.empty()) module["translations"] = std::move(translations);
                 if (definition.contains("defaults")) module["defaults"] = definition["defaults"];
-                if (auto icon = definition.value("icon", ""); !icon.empty()) {
-                    auto source = project_directory / wide(icon);
-                    auto extension = source.extension().wstring();
-                    if (_wcsicmp(extension.c_str(), L".svg") == 0) extension = L".svg";
-                    else if (_wcsicmp(extension.c_str(), L".png") == 0) extension = L".png";
-                    else throw std::runtime_error("Module icon must be an SVG or PNG file");
-                    auto destination = fs::path(L"resources") / (wide(id) + extension);
-                    fs::copy_file(source, payload / destination);
-                    module["icon"] = utf8(destination.generic_wstring());
-                }
+                if (auto icon = definition.value("icon", ""); !icon.empty()) module["icon"] = package_icon(icon, wide(id));
                 catalog["modules"].push_back(std::move(module));
             } catch (const std::exception& error) {
                 std::ofstream details(log, std::ios::binary | std::ios::app);
@@ -524,7 +570,23 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
                 throw ModuleBuildError(filename + ": " + error.what(), input, log);
             }
         }
+        if (auto groups = group_definitions(project, catalog.at("modules")); !groups.empty()) {
+            for (size_t index = 0; index < groups.size(); ++index) {
+                if (auto icon = groups[index].value("icon", ""); !icon.empty()) {
+                    groups[index]["icon"] = package_icon(icon, L"group." + std::to_wstring(index + 1));
+                }
+            }
+            catalog["groups"] = std::move(groups);
+        }
         catalog["tray"] = tray_definition(project, catalog.at("modules"));
+        if (auto id = catalog["tray"].value("settingsIn", ""); !id.empty()) {
+            for (const auto& module : catalog["modules"]) if (module["id"] == id && !module["trayMenu"].get<bool>()) {
+                throw std::runtime_error(module["name"].get<std::string>() + " doesn't open a tray menu that Settings can be added to");
+            }
+        }
+        if (std::ranges::any_of(catalog["modules"], runs_in_engine)) {
+            fs::copy(kit_directory / L"engine", payload / L"engine", fs::copy_options::recursive);
+        }
         if (fs::is_directory(kit_directory / L"licenses")) fs::copy(kit_directory / L"licenses", payload / L"licenses", fs::copy_options::recursive);
         for (const auto& publication : publications) {
             auto identity = catalog;
@@ -544,7 +606,7 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
             for (int attempt = 0;; ++attempt) {
                 if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH)) return;
                 DWORD error = GetLastError();
-                if (attempt == 20 || (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION)) {
+                if (attempt == 60 || (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION)) {
                     win_error("Publish output directory", error);
                 }
                 Sleep(100);

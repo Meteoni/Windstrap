@@ -16,6 +16,7 @@
 #include <winrt/Microsoft.UI.Xaml.Media.h>
 #include <winrt/Microsoft.UI.Xaml.Media.Imaging.h>
 #include <winrt/Microsoft.UI.Dispatching.h>
+#include <winrt/Microsoft.UI.Windowing.h>
 #include <winrt/Windows.ApplicationModel.DataTransfer.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Storage.h>
@@ -23,13 +24,15 @@
 #include <winrt/Windows.System.h>
 #include <winrt/Windows.UI.Text.h>
 #include <algorithm>
+#include <memory>
 
 namespace kit::ui {
 using namespace winrt;
 using namespace Microsoft::UI::Xaml;
 using namespace Microsoft::UI::Xaml::Controls;
 
-Windows::Foundation::IAsyncAction preview_settings(FrameworkElement owner, Json module, IconElement icon);
+// Fill a panel with a module's settings page. Keep the result for as long as the controls are on screen.
+std::shared_ptr<void> preview_settings(StackPanel target, Json module);
 
 inline HWND hwnd(const Window& window) {
     HWND handle;
@@ -38,7 +41,7 @@ inline HWND hwnd(const Window& window) {
 }
 
 // Keep the window material continuous behind the native caption buttons.
-inline void set_mica_content(const Window& window, const FrameworkElement& content) {
+inline void set_mica_content(const Window& window, const FrameworkElement& content, const UIElement& title_content = nullptr) {
     Grid shell;
     RowDefinition header, body;
     header.Height({0, GridUnitType::Auto});
@@ -53,6 +56,10 @@ inline void set_mica_content(const Window& window, const FrameworkElement& conte
     window.Content(shell);
     window.ExtendsContentIntoTitleBar(true);
     window.SetTitleBar(title_bar);
+    if (title_content) {
+        title_bar.Content(title_content);
+        window.AppWindow().TitleBar().PreferredHeightOption(Microsoft::UI::Windowing::TitleBarHeightOption::Tall);
+    }
 }
 
 inline hstring label(const std::string& text) { return hstring(wide(text)); }
@@ -72,6 +79,56 @@ inline TextBlock paragraph(std::wstring_view value) {
     block.Text(value);
     block.TextWrapping(TextWrapping::Wrap);
     return block;
+}
+
+inline Media::Brush theme_brush(std::wstring_view name) {
+    return Application::Current().Resources().Lookup(box_value(hstring(name))).as<Media::Brush>();
+}
+
+inline TextBlock secondary(std::wstring_view text) {
+    auto block = paragraph(text);
+    block.FontSize(13);
+    block.Foreground(theme_brush(L"TextFillColorSecondaryBrush"));
+    return block;
+}
+
+inline Border card(UIElement const& contents, Thickness padding = {0, 1, 0, 1}) {
+    Border border;
+    border.Background(theme_brush(L"CardBackgroundFillColorDefaultBrush"));
+    border.BorderBrush(theme_brush(L"CardStrokeColorDefaultBrush"));
+    border.BorderThickness({1, 1, 1, 1});
+    border.CornerRadius({7, 7, 7, 7});
+    border.Padding(padding);
+    border.Child(contents);
+    return border;
+}
+
+// A titled option with its control on the right, its editor below, or both.
+inline Border setting_card(std::wstring_view title, std::wstring_view detail, FrameworkElement const& control, FrameworkElement const& below = nullptr) {
+    Grid row;
+    ColumnDefinition text_column, control_column;
+    control_column.Width({1, GridUnitType::Auto});
+    row.ColumnDefinitions().Append(text_column);
+    row.ColumnDefinitions().Append(control_column);
+    row.ColumnSpacing(16);
+    StackPanel texts;
+    texts.Spacing(2);
+    texts.VerticalAlignment(VerticalAlignment::Center);
+    auto name = paragraph(title);
+    name.FontSize(15);
+    texts.Children().Append(name);
+    if (!detail.empty()) texts.Children().Append(secondary(detail));
+    row.Children().Append(texts);
+    if (control) {
+        control.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(control, 1);
+        row.Children().Append(control);
+    }
+    StackPanel contents;
+    contents.Spacing(8);
+    contents.Children().Append(row);
+    if (below) contents.Children().Append(below);
+    return card(contents, {14, 10, 14, 10});
 }
 
 inline Button button(std::wstring_view caption, auto handler) {

@@ -25,7 +25,7 @@ if ($legacyLayout -and $Target -in 'All','Bundler' -and (Test-Path -LiteralPath 
 }
 $app = if ($legacyLayout) { $dist } else { Join-Path $dist 'app' }
 $bundlerEntry = "$build/native/BundlerEntry-standard/Windstrap.exe"
-$kitItems = @('Windstrap.exe','Windstrap.pri','bundler.xaml','Bundle.exe','authoring','runtime','templates','licenses')
+$kitItems = @('Windstrap.exe','Windstrap.pri','bundler.xaml','Bundle.exe','authoring','runtime','engine','templates','licenses')
 $upstream = '7413a57a3f964a6e0e11f491f388da103d947a5d'
 New-Item -ItemType Directory -Force $deps, $nuget, "$deps/include", $app | Out-Null
 
@@ -77,7 +77,18 @@ if (!(Test-Path "$deps/include/json.hpp") -or !(Test-Path "$deps/windhawk-$upstr
     throw 'Restore the pinned dependencies first by passing -Restore.'
 }
 
+$visualStudio = & "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+if (!$visualStudio) { throw 'Visual Studio Build Tools with the C++ x64 workload are required.' }
+$msbuild = Join-Path $visualStudio 'MSBuild/Current/Bin/amd64/MSBuild.exe'
+
 if ($Target -in 'All','Runtime') {
+    # Build the pinned engine with the two changes that let it share a process with another copy.
+    $engineSource = "build/deps/windhawk-$upstream"
+    $patch = "$root/src/engine/windhawk-engine.patch"
+    & git -C $root apply "--directory=$engineSource" --reverse --check $patch 2>$null
+    if ($LASTEXITCODE -ne 0) { Invoke-Checked git @('-C', $root, 'apply', "--directory=$engineSource", $patch) }
+    $engineSolution = [IO.Path]::GetFullPath("$root/$engineSource/src/windhawk") + '\'
+    Invoke-Checked $msbuild @("${engineSolution}engine/engine.vcxproj", '-m', '-v:minimal', '/p:Configuration=Release', '/p:Platform=x64', "/p:SolutionDir=$engineSolution")
     if (!$WindhawkRoot -and (!$AuthoringSupport -or !$Compiler)) {
         $WindhawkRoot = @($env:WINDHAWK_SDK, "$env:ProgramFiles/Windhawk", "$env:LOCALAPPDATA/Windhawk", "$env:USERPROFILE/Portable Programs/Windhawk") |
             Where-Object { $_ -and (Test-Path "$_/Compiler/bin/clang++.exe") -and (Test-Path "$_/windhawk-core.dll") } |
@@ -92,18 +103,30 @@ if ($Target -in 'All','Runtime') {
     if ($AuthoringSupport) {
         $supportSource = (Resolve-Path -LiteralPath $AuthoringSupport).Path
         $parser = Join-Path $supportSource 'windhawk-core.dll'
-        $importLibrary = Join-Path $supportSource 'windhawk.lib'
         $headers = Join-Path $supportSource 'include'
+        $symbolFiles = @("$supportSource/symbols", "$supportSource/../engine/1/64")
     } else {
         if (!$WindhawkRoot) { throw 'Pass -AuthoringSupport with the pinned parser, headers, and x64 import library, or pass -WindhawkRoot to seed these files.' }
         $parser = Join-Path $WindhawkRoot 'windhawk-core.dll'
-        $importLibrary = Join-Path $WindhawkRoot 'Engine/2.0.0_1/64/windhawk.lib'
         $headers = Join-Path $WindhawkRoot 'Compiler/include'
+        $symbolFiles = @()
     }
+    if ($WindhawkRoot) { $symbolFiles += Get-ChildItem "$WindhawkRoot/Engine/*/64" -Directory | ForEach-Object FullName }
+    $symbolFiles = $symbolFiles | Where-Object { Test-Path "$_/msdia140_windhawk.dll" } | Select-Object -First 1
+    if (!$symbolFiles) { throw 'The symbol DLLs (msdia140_windhawk.dll and symsrv_windhawk.dll) were not found. Pass -WindhawkRoot, or add a symbols folder to -AuthoringSupport.' }
     New-Item -ItemType Directory -Force "$support/include" | Out-Null
-    $files = @(@{Source=$parser; Destination="$support/windhawk-core.dll"}, @{Source=$importLibrary; Destination="$support/windhawk.lib"})
+    $files = @(@{Source=$parser; Destination="$support/windhawk-core.dll"}, @{Source="${engineSolution}Release/64/windhawk.lib"; Destination="$support/windhawk.lib"})
     foreach ($header in 'windhawk_api.h','windhawk_api_internal.h','windhawk_tool_mod.h','windhawk_utils.h') {
         $files += @{Source=(Join-Path $headers $header); Destination="$support/include/$header"}
+    }
+    $files += @{Source="$root/src/windstrap_api.h"; Destination="$support/include/windstrap_api.h"}
+    $engine = "$app/engine/1"
+    New-Item -ItemType Directory -Force "$engine/64" | Out-Null
+    $files += @{Source="${engineSolution}Release/64/windhawk.dll"; Destination="$engine/64/windhawk.dll"},
+        @{Source="$root/src/engine/mod-imports.manifest"; Destination="$engine/64/mod-imports.manifest"},
+        @{Source="$root/src/engine/engine.ini"; Destination="$engine/engine.ini"}
+    foreach ($file in 'msdia140_windhawk.dll','symsrv_windhawk.dll','symsrv.yes') {
+        $files += @{Source="$symbolFiles/$file"; Destination="$engine/64/$file"}
     }
     foreach ($file in $files) {
         $source = (Resolve-Path -LiteralPath $file.Source).Path
@@ -116,7 +139,7 @@ if ($Target -in 'All','Runtime') {
     Invoke-Checked $clang ($flags + @('-shared','-Wno-dll-attribute-on-redeclaration',"-I$support/include",
         "$root/src/runtime/compat.cpp",'-o',"$app/runtime/windhawk.dll"))
     Invoke-Checked $clang ($flags + @('-municode',"$root/src/runtime/worker.cpp",'-o',"$app/runtime/Worker.exe"))
-    Invoke-Checked $clang ($flags + @('-municode','-mwindows','-s',"$root/src/runtime/start-bundle.cpp",'-lshell32','-o',"$support/StartBundle.exe"))
+    Invoke-Checked $clang ($flags + @('-municode','-mwindows','-s',"$root/src/runtime/start-bundle.cpp",'-lshell32','-lwevtapi','-o',"$support/StartBundle.exe"))
     Copy-Item -LiteralPath "$root/src/ui/kit.ico" -Destination "$support/default.ico" -Force
     Copy-Item -LiteralPath "$root/src/runtime/worker-imports.manifest" -Destination "$app/runtime"
     Invoke-Checked $clang ($flags + @('-municode',"$root/src/cli.cpp","$root/src/authoring.cpp",'-lbcrypt','-lole32','-o',"$app/Bundle.exe"))
@@ -125,9 +148,6 @@ if ($Target -in 'All','Runtime') {
 if ($Target -ne 'Runtime') {
     $x64Runtime = "$windowsAppRuntimePackage/tools/MSIX/win10-x64/Microsoft.WindowsAppRuntime.1.8.msix"
     if (!(Test-Path $x64Runtime) -or !(Test-Path "$deps/libyaml-0.2.5/License")) { throw 'Restore Windows App SDK and LibYAML with -Restore.' }
-    $visualStudio = & "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-    if (!$visualStudio) { throw 'Visual Studio Build Tools with the C++ x64 workload are required.' }
-    $msbuild = Join-Path $visualStudio 'MSBuild/Current/Bin/amd64/MSBuild.exe'
     if ($Target -in 'All','Bundler') {
         Invoke-Checked $msbuild @("$root/src/runtime/IconConverter.vcxproj", '-m', '-v:minimal', '/p:Configuration=Release', '/p:Platform=x64')
         New-Item -ItemType Directory -Force "$app/authoring" | Out-Null

@@ -219,7 +219,7 @@ def verify_variants(kit, artifacts, sample_file, output_name):
         for module in catalog["modules"]:
             mod_id = module["id"]
             assert digest(app / "modules" / f"{mod_id}.dll") == module["dllSha256"]
-            assert digest(export / "x64" / f"{mod_id}.dll") == module["dllSha256"]
+            assert digest(export / "x64" / f"{mod_id}.dll") == module.get("exportDllSha256", module["dllSha256"])
             assert digest(export / f"{mod_id}.wh.cpp") == module["sourceSha256"]
             bundled_sources.add(module["sourceSha256"])
         assert bundled_sources == source_hashes
@@ -228,6 +228,37 @@ def verify_variants(kit, artifacts, sample_file, output_name):
             assert (app / "licenses" / notice).is_file(), notice
     print(f'Both {project["name"]} packages preserve the source and match their Windhawk-channel DLLs')
     return variants[0]
+
+
+def verify_combined(kit, artifacts):
+    example = ROOT / "examples" / "combined-demo.json"
+    project = json.loads(example.read_text(encoding="utf-8"))
+    project.update(appId=str(uuid.uuid4()), output=str(artifacts / "combined"), exportWindhawk=True)
+    for module in project["modules"]:
+        module["source"] = str((example.parent / module["source"]).resolve())
+    bundle = build(kit, artifacts, project)
+    catalog_file = bundle / "app" / "resources" / "app-catalog.json"
+    catalog = json.loads(catalog_file.read_text(encoding="utf-8"))
+    assert catalog["groups"] == project["groups"] and catalog["tray"]["settingsIn"] == "tray-menu"
+    assert not (bundle / "app" / "engine").exists(), "Tool mods don't need the engine"
+    # A mod that uses Windstrap's API is built again without it for Windhawk.
+    modules = {module["id"]: module for module in catalog["modules"]}
+    assert "exportDllSha256" not in modules["header-lifecycle"]
+    exported = digest(bundle.with_name("combined Windhawk") / "x64" / "tray-menu.dll")
+    assert exported == modules["tray-menu"]["exportDllSha256"] != modules["tray-menu"]["dllSha256"]
+
+    published = digest(catalog_file)
+    group = project["groups"][0]
+    for change, expected in (
+        ({"groups": [{**group, "modules": ["tray-menu"]}]}, "Combine at least two modules"),
+        ({"groups": [{**group, "modules": ["tray-menu", "missing"]}]}, "Combined module is not included"),
+        ({"groups": [group, {**group, "id": "group:again"}]}, "A module can only be combined once"),
+        ({"tray": {**project["tray"], "settingsIn": "header-lifecycle"}}, "doesn't open a tray menu"),
+    ):
+        build(kit, artifacts, {**project, **change}, expected)
+        assert digest(catalog_file) == published
+    print("Combined modules, Settings in a module's tray menu, and the Windhawk build of an API user passed")
+
 
 def verify_reference_mods(kit, artifacts):
     standard, catalog = verify_variants(kit, artifacts, ROOT / "examples" / "desktop-tools.json", "desktop-tools")
@@ -301,6 +332,7 @@ def main():
         assert digest(catalog_file) == good_catalog
     print("Malformed settings, incompatible architecture, and unsupported API were rejected; last bundle stayed usable")
     verify_source_encoding(kit, artifacts, example, fixture)
+    verify_combined(kit, artifacts)
     if args.reference_mods:
         verify_reference_mods(kit, artifacts)
 

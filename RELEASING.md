@@ -5,14 +5,15 @@ The Git source tree contains the build scripts, public example, and tests. Depen
 ## Source release
 
 1. Review the staged file list and commit metadata, including the email address that will appear in public history.
-2. Build from the candidate revision using the [source build instructions](README.md#build-windstrap-from-source). Run the fixture tests from that checkout.
+2. Build from the candidate revision using the [source build instructions](README.md#build-windstrap-from-source). Run both test scripts from that checkout.
 3. When ready to publish, choose the version and tag the tested commit. GitHub generates the source ZIP and tarball from that tag. [GitHub releases](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases)
 
 ## Portable binary release
 
 1. Use a fresh distribution directory. The ZIP should contain the top-level `Windstrap.exe` and its companion `app/` folder, including `app/licenses/`. Include the package’s SHA-256 alongside the download. Keep the local `data/` folder, SDK, dependency cache, and local mod bundles out of the release asset.
 2. Review the Windows App SDK and MSVC files in that exact package against the applicable redistribution terms. The current build stages files from the full Windows App SDK runtime package. The package’s included license and notices identify the terms for that payload. [Third-party notices](THIRD-PARTY.md)
-3. Offer the corresponding source for the tagged Windstrap binaries and the exact Windhawk parser build alongside the download. Record the Windhawk version and revision, build scripts, and any patches used. See section 6 of the [GPL-3.0 license](LICENSE).
-4. Run the extracted ZIP on Windows 11 x64 without a separately installed Windows App Runtime, Windhawk, or Visual Studio. Confirm the Bundler opens and previews settings before compiler setup. Select a compatible portable compiler, bundle the included GPL fixture from its source, and verify that its generated app opens Settings from the tray and applies a change.
+3. Confirm the terms for redistributing `msdia140_windhawk.dll` and `symsrv_windhawk.dll`. They come from the Windhawk release, whose source tree doesn't state them. Generated apps with mods that load into other programs include them too.
+4. Offer the corresponding source for the tagged Windstrap binaries and the exact Windhawk parser and engine builds alongside the download. Record the Windhawk version and revision, build scripts, and `src/engine/windhawk-engine.patch`. See section 6 of the [GPL-3.0 license](LICENSE).
+5. Run the extracted ZIP on Windows 11 x64 without a separately installed Windows App Runtime, Windhawk, or Visual Studio. Confirm the Bundler opens and previews settings before compiler setup. Select a compatible portable compiler, bundle `examples/combined-demo.json`, and verify that its generated app opens Settings from the module's tray menu and applies a change. Also try one mod that targets Explorer.
 
-The public demo uses the repository’s own fixture. Any separate release of Desktop Tools or other prebuilt mod bundles needs the applicable mod licenses and notices. The local Virtual Desktop Helper 2.5.0 copy requires confirmation for its exact source.
+The public demos use the repository’s own fixtures. Any separate release of Desktop Tools or other prebuilt mod bundles needs the applicable mod licenses and notices. The local Virtual Desktop Helper 2.5.0 copy requires confirmation for its exact source.

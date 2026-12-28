@@ -1,0 +1,67 @@
+diff --git a/src/windhawk/engine/customization_session.cpp b/src/windhawk/engine/customization_session.cpp
+index b49207a..cdf5cfd 100644
+--- a/src/windhawk/engine/customization_session.cpp
++++ b/src/windhawk/engine/customization_session.cpp
+@@ -120,7 +120,10 @@ void CustomizationSession::Start(
+     wil::unique_process_handle sessionManagerProcess,
+     wil::unique_mutex_nothrow sessionMutex) {
+     std::wstring semaphoreName = L"WindhawkCustomizationSessionSemaphore-pid=" +
+-                                 std::to_wstring(GetCurrentProcessId());
++                                 std::to_wstring(GetCurrentProcessId()) +
++                                 L"-module=" +
++                                 std::to_wstring(reinterpret_cast<ULONG_PTR>(
++                                     g_hDllInst));
+     wil::unique_semaphore semaphore(1, 1, semaphoreName.c_str());
+ 
+     // We don't want to wait in APC context infinitely, since it will prevent
+diff --git a/src/windhawk/engine/mod.cpp b/src/windhawk/engine/mod.cpp
+index cbbe414..1c51e36 100644
+--- a/src/windhawk/engine/mod.cpp
++++ b/src/windhawk/engine/mod.cpp
+@@ -16,6 +16,8 @@
+ #include "tool_mod_process.h"
+ #include "version.h"
+ 
++extern HINSTANCE g_hDllInst;
++
+ namespace {
+ 
+ const PCWSTR emptySettingStringValue = L"";
+@@ -320,6 +322,27 @@ std::filesystem::path GetModLibraryPath(std::wstring_view libraryFileName) {
+     return StorageManager::GetInstance().GetModsPath() / fileName;
+ }
+ 
++// Loads a mod library with its windhawk.dll import bound to this engine, not to
++// another engine's module of the same name which is loaded in the process.
++HMODULE LoadModLibrary(const std::filesystem::path& libraryPath) {
++    auto manifestPath =
++        std::filesystem::path(wil::GetModuleFileName<std::wstring>(g_hDllInst))
++            .replace_filename(L"mod-imports.manifest");
++
++    ACTCTX actCtx{.cbSize = sizeof(actCtx), .lpSource = manifestPath.c_str()};
++    wil::unique_any_handle_invalid<decltype(&::ReleaseActCtx), ::ReleaseActCtx> context(CreateActCtx(&actCtx));
++    THROW_LAST_ERROR_IF(!context);
++
++    ULONG_PTR cookie;
++    THROW_IF_WIN32_BOOL_FALSE(ActivateActCtx(context.get(), &cookie));
++    HMODULE module = LoadLibraryEx(libraryPath.c_str(), nullptr,
++                                   LOAD_WITH_ALTERED_SEARCH_PATH);
++    DWORD lastError = GetLastError();
++    DeactivateActCtx(0, cookie);
++    SetLastError(lastError);
++    return module;
++}
++
+ Mod::ChangeMarker MakeChangeMarker(ModConfigTrees& config) {
+     return {
+         .libraryFileName =
+@@ -1496,8 +1519,7 @@ LoadedMod::LoadedMod(PCWSTR modName,
+ 
+     auto libraryPath = GetModLibraryPath(m_libraryFileName);
+ 
+-    m_modModule.reset(LoadLibraryEx(libraryPath.c_str(), nullptr,
+-                                    LOAD_WITH_ALTERED_SEARCH_PATH));
++    m_modModule.reset(LoadModLibrary(libraryPath));
+     if (!m_modModule) {
+         DWORD lastError = GetLastError();
+         LOG(L"Mod %s: Failed to load mod module (error %lu) from path: %s",

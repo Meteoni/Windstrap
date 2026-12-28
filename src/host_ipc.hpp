@@ -7,7 +7,17 @@ namespace kit {
 inline constexpr PCWSTR host_window_class = L"Windstrap.TrayHost";
 inline constexpr PCWSTR settings_window_property = L"Windstrap.Settings";
 inline constexpr UINT open_settings_message = WM_APP + 9;
-enum class HostAction : ULONG_PTR { enable = 1, disable, apply, quit, settings_closed, logging, restart };
+// Posted by mods and by the settings window's launcher. wParam is the module_key to show, or 0 for Home.
+inline constexpr PCWSTR open_settings_name = L"Windstrap.OpenSettings";
+// Posted by a worker whose module owns the Settings menu item. lParam says whether its icon is in the tray.
+inline constexpr PCWSTR module_icon_name = L"Windstrap.ModuleIcon";
+enum class HostAction : ULONG_PTR { enable = 1, disable, apply, quit, settings_closed, logging, restart, processes, resume_engine };
+
+inline uint32_t module_key(std::wstring_view id) {
+    uint32_t hash = 2166136261u;
+    for (wchar_t character : id) hash = (hash ^ character) * 16777619u;
+    return hash;
+}
 
 // Copies of the same bundle can run independently when their folders differ.
 inline std::wstring portable_host_key(const fs::path& folder) {

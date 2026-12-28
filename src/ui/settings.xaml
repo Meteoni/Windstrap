@@ -3,20 +3,40 @@
                 x:Name="Navigation" IsSettingsVisible="False" IsBackButtonVisible="Collapsed"
                 OpenPaneLength="218" CompactPaneLength="44" PaneDisplayMode="Auto" CompactModeThresholdWidth="580"
                 ExpandedModeThresholdWidth="720" IsPaneToggleButtonVisible="True" IsPaneOpen="True">
+  <NavigationView.FooterMenuItems>
+    <NavigationViewItem x:Name="Quit" SelectsOnInvoked="False">
+      <NavigationViewItem.Icon><FontIcon Glyph="&#xE7E8;"/></NavigationViewItem.Icon>
+    </NavigationViewItem>
+  </NavigationView.FooterMenuItems>
   <Grid x:Name="SettingsPage" Margin="18,12,16,11" RowSpacing="7">
-    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-    <TextBlock x:Name="ModuleTitle" FontSize="26" FontWeight="SemiBold" TextWrapping="Wrap"/>
-    <ScrollViewer x:Name="SettingsScroll" Grid.Row="1" VerticalScrollBarVisibility="Auto">
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
+      <RowDefinition Height="*"/><RowDefinition Height="Auto"/>
+    </Grid.RowDefinitions>
+    <Grid x:Name="Header" ColumnSpacing="10" MinHeight="38">
+      <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+      <TextBlock x:Name="ModuleTitle" FontSize="26" FontWeight="SemiBold" TextWrapping="Wrap"/>
+      <ToggleSwitch x:Name="EntryEnabled" Grid.Column="1" MinWidth="0" OnContent="On" OffContent="Off" VerticalAlignment="Center"/>
+    </Grid>
+    <InfoBar x:Name="Paused" Grid.Row="1" Severity="Warning" IsClosable="False" IsOpen="False"
+             Title="Some modules are paused"
+             Message="Windows Explorer crashed repeatedly. Turn off the module you suspect, then resume.">
+      <InfoBar.ActionButton><Button x:Name="Resume" Content="Resume"/></InfoBar.ActionButton>
+    </InfoBar>
+    <SelectorBar x:Name="Views" Grid.Row="2" Margin="-11,-4,0,0">
+      <SelectorBarItem Text="Settings" IsSelected="True"/>
+      <SelectorBarItem Text="Advanced"/>
+    </SelectorBar>
+    <ScrollViewer x:Name="SettingsScroll" Grid.Row="3" VerticalScrollBarVisibility="Auto">
       <StackPanel x:Name="Fields" Spacing="6" Margin="0,0,4,1"/>
     </ScrollViewer>
-    <Grid Grid.Row="2" ColumnSpacing="7">
+    <Grid x:Name="Footer" Grid.Row="4" ColumnSpacing="7">
       <Grid.ColumnDefinitions>
-        <ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/>
+        <ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/>
       </Grid.ColumnDefinitions>
-      <Button x:Name="More" Content="…" AutomationProperties.Name="Settings menu"/>
-      <TextBlock x:Name="Status" Grid.Column="1" VerticalAlignment="Center" TextWrapping="Wrap" MaxLines="3"/>
-      <Button x:Name="Restore" Grid.Column="2" Content="Restore defaults"/>
-      <Button x:Name="Apply" Grid.Column="3" MinWidth="85" Content="Apply" Style="{StaticResource AccentButtonStyle}"/>
+      <TextBlock x:Name="Status" Margin="1,0,0,0" VerticalAlignment="Center" TextWrapping="Wrap" MaxLines="3"/>
+      <Button x:Name="Restore" Grid.Column="1" Content="Restore defaults"/>
+      <Button x:Name="Apply" Grid.Column="2" MinWidth="85" Content="Apply" Style="{StaticResource AccentButtonStyle}"/>
     </Grid>
   </Grid>
 </NavigationView>
