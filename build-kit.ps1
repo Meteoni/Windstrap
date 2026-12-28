@@ -98,7 +98,7 @@ if ($Target -in 'All','Runtime') {
     $engineSolution = [IO.Path]::GetFullPath("$root/$engineSource/src/windhawk") + '\'
     $architectures = [ordered]@{'64'='x64'; '32'='Win32'; 'arm64'='ARM64'} # Windhawk's folder names and MSBuild's platforms.
     foreach ($platform in $architectures.Values) {
-        Invoke-Checked $msbuild @("${engineSolution}engine/engine.vcxproj", '-m', '-v:minimal', '/p:Configuration=Release', "/p:Platform=$platform", "/p:SolutionDir=$engineSolution")
+        Invoke-Checked $msbuild @("${engineSolution}windhawk.sln", '-t:engine', '-m', '-v:minimal', '/p:Configuration=Release', "/p:Platform=$platform")
     }
     if (!$WindhawkRoot -and (!$AuthoringSupport -or !$Compiler)) {
         $WindhawkRoot = @($env:WINDHAWK_SDK, "$env:ProgramFiles/Windhawk", "$env:LOCALAPPDATA/Windhawk", "$env:USERPROFILE/Portable Programs/Windhawk") |
