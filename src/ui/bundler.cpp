@@ -70,7 +70,7 @@ struct BundlerWindow {
     WindowState window_layout{data / L"window.json"};
     const std::map<wchar_t, FluentIcon> fluent_icons = load_fluent_icons(root / L"authoring/fluent-icons.json");
     fs::path project_path = data / L"project.json";
-    Json project;
+    Json project, saved_project; // As the author sees it, and as this window last read or saved it.
     std::vector<Json> parsed_sources;
     fs::path compiler, failed_source, build_log;
     fs::path chosen_compiler; // A folder the author chose that has no compiler yet.
@@ -270,6 +270,7 @@ struct BundlerWindow {
                 auto items = co_await event.DataView().GetStorageItemsAsync();
                 std::vector<fs::path> paths;
                 for (auto item : items) paths.emplace_back(item.Path().c_str());
+                reload_changed(); // Files can be dropped on a window that isn't active.
                 add_sources(paths);
             } catch (const hresult_error& error) { notice(error.message()); }
             deferral.Complete();
@@ -325,10 +326,12 @@ struct BundlerWindow {
     void open_project(const fs::path& path) {
         auto loaded = load_json(path, new_project());
         for (const auto& module : loaded.at("modules")) module.at("source").get_ref<const std::string&>();
+        auto stored = loaded;
         if (loaded.contains("tray")) migrate_tray(loaded["tray"]);
         try { recover_output(loaded, path.parent_path()); } catch (const std::exception&) {} // Bundling reports what is wrong.
         clear_notice();
         project = std::move(loaded);
+        saved_project = std::move(stored);
         project_path = path;
         parsed_sources.assign(project.at("modules").size(), Json::object());
         for (size_t index = 0; index < parsed_sources.size(); ++index) read_source(index);
@@ -367,9 +370,22 @@ struct BundlerWindow {
         catch (const hresult_error& error) { notice(error.message()); }
     }
 
+    // Another window or a text editor can change the project too. Every change made here is already saved.
+    void reload_changed() {
+        if (busy) return;
+        try { if (load_json(project_path, saved_project) == saved_project) return; }
+        catch (const Json::exception&) {} // Opening it says that it is damaged, and nothing overwrites it.
+        catch (const std::exception&) { return; } // Another program has the file open. Look again next time.
+        const auto shown = page;
+        open_or_explain(project_path);
+        page = shown;
+        render();
+    }
+
     // Files can be fixed, moved, or installed in other programs while the window is open.
     void recheck_files() {
         if (busy) return;
+        reload_changed();
         bool changed = false;
         for (size_t index = 0; index < parsed_sources.size(); ++index) {
             if (file_time(source_path(index)) == parsed_sources[index].value("time", 0LL)) continue;
@@ -519,6 +535,7 @@ struct BundlerWindow {
             project["customOutput"] = output_was_edited;
             project["customName"] = name_was_edited;
             save_json(project_path, project);
+            saved_project = project;
         } catch (const std::exception& error) { notice(L"Could not save your changes. " + wide(error.what())); }
     }
 
@@ -631,10 +648,14 @@ struct BundlerWindow {
     // Point a module to its moved source file, and other missing ones to the same mods beside it.
     fire_and_forget locate(size_t index) {
         if (busy) co_return;
+        // The project can be reloaded whenever the window becomes active again.
+        auto gone = [this, index, owner = project_path, source = source_path(index)] {
+            return busy || owner != project_path || index >= parsed_sources.size() || source_path(index) != source;
+        };
         fs::path path;
         try {
             const auto paths = pick(hwnd(window), false, false, L"*.wh.cpp");
-            if (paths.empty()) co_return;
+            if (paths.empty() || gone()) co_return;
             path = paths.front();
         } catch (const hresult_error& error) { notice(error.message()); co_return; }
         const auto parsed = get_source(path);
@@ -646,9 +667,8 @@ struct BundlerWindow {
         }
         if (!id.empty() && !known.empty() && id != known) {
             const auto name = wide(parsed.at("metadata").value("name", id));
-            const auto owner = project_path;
             if (!co_await confirm(view.XamlRoot(), L"Use a different mod?", hstring(path.filename().wstring() + L" is " + name + L", not " + wide(module_name(index)) + L"."),
-                L"Use it", L"Cancel") || busy || owner != project_path) co_return;
+                L"Use it", L"Cancel") || gone()) co_return;
             if (!parsed.at("traits").value("trayMenu", false) && project.contains("tray")) forget_tray_menu(known);
         }
         use_source(index, path);
@@ -1753,6 +1773,7 @@ struct BundlerWindow {
             dispatcher.TryEnqueue([this, error, failed, log, output, canceled, running] {
                 set_busy(false);
                 if (closing) return window.Close();
+                reload_changed();
                 failed_source = failed;
                 build_error = error;
                 build_log = log;
