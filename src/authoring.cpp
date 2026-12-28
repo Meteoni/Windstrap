@@ -535,9 +535,10 @@ void kit::recover_output(const Json& project, const fs::path& project_directory)
 
 void kit::quit_output(const Json& project, const fs::path& project_directory, HANDLE cancel) {
     const auto output = output_folder(project, project_directory);
+    AllowSetForegroundWindow(ASFW_ANY); // The app's Settings window may have to ask about unsaved changes.
     ask_host(FindWindowW(host_window_class, portable_host_key(output).c_str()), HostAction::quit);
     for (int attempt = 0; output_running(output); ++attempt) {
-        if (attempt == 100) throw std::runtime_error("Could not quit the app. Quit it from its tray icon.");
+        if (attempt == 100) throw std::runtime_error("The app is still running. If its Settings window asks about unsaved changes, answer it, or quit the app from its tray icon. Then bundle again.");
         if (WaitForSingleObject(cancel, 100) == WAIT_OBJECT_0) throw Canceled();
     }
 }

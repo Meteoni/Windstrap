@@ -434,6 +434,19 @@ struct TrayHost {
         return {std::move(process), child.dwProcessId};
     }
 
+    HWND settings_window() const {
+        if (!settings) return nullptr;
+        std::pair<DWORD, HWND> search{settings_pid, nullptr};
+        EnumWindows([](HWND candidate, LPARAM data) -> BOOL {
+            auto& [wanted, found] = *reinterpret_cast<std::pair<DWORD, HWND>*>(data);
+            DWORD pid;
+            GetWindowThreadProcessId(candidate, &pid);
+            if (pid == wanted && GetPropW(candidate, settings_window_property)) found = candidate;
+            return !found;
+        }, reinterpret_cast<LPARAM>(&search));
+        return search.second;
+    }
+
     void open_settings(uint32_t page = 0) {
         if (settings) {
             requested_page = page;
@@ -441,15 +454,10 @@ struct TrayHost {
                 reopen_settings = true;
                 return;
             }
-            EnumWindows([](HWND candidate, LPARAM data) -> BOOL {
-                DWORD pid;
-                GetWindowThreadProcessId(candidate, &pid);
-                auto host = reinterpret_cast<const TrayHost*>(data);
-                if (pid != host->settings_pid || !GetPropW(candidate, settings_window_property)) return TRUE;
-                AllowSetForegroundWindow(pid);
-                PostMessageW(candidate, open_settings_message, host->requested_page, 0);
-                return FALSE;
-            }, reinterpret_cast<LPARAM>(this));
+            if (auto existing = settings_window()) {
+                AllowSetForegroundWindow(settings_pid);
+                PostMessageW(existing, open_settings_message, requested_page, 0);
+            }
             return;
         }
         auto [process, pid] = start_ui(L"--page " + std::to_wstring(page));
@@ -606,6 +614,16 @@ struct TrayHost {
         if (std::ranges::none_of(modules, [](const auto& module) { return bool(module.process); })) DestroyWindow(window);
     }
 
+    // Settings asks first if it has unsaved changes. It can't if it doesn't respond.
+    void ask_to_quit() {
+        DWORD_PTR asking = 0;
+        if (auto existing = settings_window(); existing && !quitting) {
+            AllowSetForegroundWindow(settings_pid);
+            SendMessageTimeoutW(existing, confirm_quit_message, 0, 0, SMTO_ABORTIFHUNG, 2000, &asking);
+        }
+        if (!asking) quit();
+    }
+
     // What the author adds to the menu of a module that has its own.
     const Json& added_items(const Module& module) const {
         static const Json none = Json::array();
@@ -638,7 +656,7 @@ struct TrayHost {
     void choose(const Json& item, bool on) {
         const auto& action = item.at("action");
         if (action == "settings") open_settings();
-        else if (action == "quit") quit();
+        else if (action == "quit") ask_to_quit();
         else for (auto module : targets(item.value("module", ""))) {
             if (action == "restart") stop(*module, true);
             else if (action == "toggle") set_enabled(*module, !on);
@@ -736,7 +754,8 @@ struct TrayHost {
         if (!host) return DefWindowProcW(hwnd, event, w, l);
         try {
             if (event == WM_DESTROY) { PostQuitMessage(0); return 0; }
-            if (event == WM_CLOSE || (event == WM_ENDSESSION && w)) { host->quit(); return 0; }
+            if (event == WM_CLOSE) { host->ask_to_quit(); return 0; }
+            if (event == WM_ENDSESSION && w) { host->quit(); return 0; }
             if (event == process_exited_message && w < host->modules.size()) { host->process_exited(host->modules[w], static_cast<DWORD>(l)); return 0; }
             if (event == settings_exited_message && host->settings_wait) {
                 UnregisterWaitEx(std::exchange(host->settings_wait, nullptr), INVALID_HANDLE_VALUE);

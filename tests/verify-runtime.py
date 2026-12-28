@@ -694,7 +694,9 @@ def main():
         until("Settings when starting with Windows", app.settings_window)
         app.close_settings()
         assert app.process.poll() is None and json.loads(layout.read_text(encoding="utf-8"))["startInTray"] is False
-        assert app.ask(QUIT) == 1 and app.process.wait(15) == 0
+        user32.PostMessageW(app.host, user32.RegisterWindowMessageW("Windstrap.OpenSettings"), 0, 0)
+        until("Settings again", app.settings_window)
+        assert app.ask(QUIT) == 1 and app.process.wait(15) == 0, "Settings without unsaved changes must not hold up quitting"
         passed("starting with Windows opens Settings only if the user wants that")
 
         # Without any icon, starting the app opens Settings, and closing Settings leaves the app running.

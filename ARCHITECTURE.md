@@ -56,7 +56,7 @@ Use the project’s immutable app ID to identify its published files when rebund
 - Turning a tool mod off unloads it, which ends its process, as in Windhawk. A process that doesn't end within 6.5 seconds is terminated. A mod that asks to be reloaded for new settings also ends its process, and the host starts it again. The job ends the remaining processes if the host exits unexpectedly.
 - A process that the engine has entered stays with it until the tray host's own process ends, even if the host ends the engine's session and starts another to reach more programs. Quitting therefore turns the tool mods off and waits for them first.
 - Earlier versions of Windstrap ran tool mods in a `Worker.exe` with their storage in `data/<mod ID>`. The host moves it to the engine's storage when the app first starts.
-- Settings uses local `WM_COPYDATA` requests to start, stop, apply, or quit. Closing Settings releases its process, and repeated opens target the existing one.
+- Settings uses local `WM_COPYDATA` requests to start, stop, apply, or quit. Closing Settings releases its process, and repeated opens target the existing one. Before the app quits, the host asks an open Settings window, which has the user confirm it if there are unsaved changes.
 
 ## The engine
 

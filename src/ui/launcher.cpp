@@ -491,6 +491,14 @@ struct SettingsWindow {
             reinterpret_cast<SettingsWindow*>(data)->open_module(static_cast<uint32_t>(w));
             return 0;
         }
+        if (message == confirm_quit_message) {
+            auto settings = reinterpret_cast<SettingsWindow*>(data);
+            if (!settings->unsaved()) return 0;
+            ShowWindow(hwnd, IsIconic(hwnd) ? SW_RESTORE : SW_SHOW);
+            SetForegroundWindow(hwnd);
+            settings->view.DispatcherQueue().TryEnqueue([settings] { settings->quit(); });
+            return 1;
+        }
         if (message == WM_CLOSE && reinterpret_cast<SettingsWindow*>(data)->unsaved()) {
             reinterpret_cast<SettingsWindow*>(data)->close_unsaved();
             return 0;
@@ -550,11 +558,12 @@ struct SettingsWindow {
         if (!co_await confirm(view.XamlRoot(), label("Quit " + name + "?"), discard ? L"You have unsaved settings changes." : L"",
             L"Quit", L"Cancel", discard ? ContentDialogButton::Close : ContentDialogButton::Primary)) co_return;
         window_layout.on_message(handle, WM_CLOSE, 0);
+        closing = true; // The host asks whether anything is unsaved.
         if (!ask_host(host, HostAction::quit)) {
+            closing = false;
             co_await confirm(view.XamlRoot(), L"The app did not respond", {}, {}, L"Close");
             co_return;
         }
-        closing = true;
         window.Close();
     }
     // Show the module with this key. Returns false when no module has it.
