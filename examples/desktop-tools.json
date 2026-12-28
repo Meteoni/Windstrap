@@ -1,0 +1,64 @@
+{
+  "version": 1,
+  "appId": "d34f3122-8fff-4595-a9a9-d9d7ba046a0d",
+  "name": "Desktop Tools",
+  "output": "../dist/Desktop Tools",
+  "administrator": false,
+  "tray": {
+    "leftClick": "settings",
+    "rightClick": "menu",
+    "items": [
+      { "action": "settings" },
+      { "action": "restart", "module": "virtual-desktop-helper", "label": "Restart Virtual Desktop Helper" },
+      { "action": "separator" },
+      { "action": "quit" }
+    ]
+  },
+  "modules": [
+    {
+      "source": "../reference-mods/multiwm.wh.cpp",
+      "name": "Window Management",
+      "glyph": "",
+      "defaults": {
+        "windowRules": {
+          "Rules": [{ "Process": "Desktop Tools.exe", "Treatment": "exclude" }]
+        }
+      }
+    },
+    {
+      "source": "../reference-mods/virtual-desktop-helper.wh.cpp",
+      "name": "Virtual Desktops",
+      "glyph": "",
+      "presentation": {
+        "fields": {
+          "EnableSwitchDesktop": { "name": "Switch desktops", "description": "Use number keys 1–9 to switch desktops." },
+          "SwitchDesktopModifier": { "name": "Switch modifier", "description": "" },
+          "EnableMoveWindow": { "name": "Move windows", "description": "Move the active window to another desktop." },
+          "MoveWindowModifier": { "name": "Move modifier", "description": "" },
+          "FollowMovedWindow": { "name": "Follow moved window", "description": "" },
+          "MaxDesktops": { "name": "Maximum desktops", "description": "", "min": 1, "max": 9 },
+          "WindowsVersion": { "name": "Windows version", "description": "" },
+          "EnablePrevNextDesktop": { "name": "Cycle desktops" },
+          "UtilityModifier": { "name": "Cycling and pinning modifier" },
+          "PrevDesktopKey": { "name": "Previous desktop key" },
+          "NextDesktopKey": { "name": "Next desktop key" },
+          "LastDesktopKey": { "name": "Last-used desktop key" },
+          "EnablePinWindow": { "name": "Pin windows" },
+          "PinKey": { "name": "Pin key" }
+        },
+        "sections": [
+          {
+            "title": "Shortcuts",
+            "cards": [
+              { "fields": ["EnableSwitchDesktop", "SwitchDesktopModifier"] },
+              { "fields": ["EnableMoveWindow", "MoveWindowModifier", "FollowMovedWindow"] },
+              { "title": "Desktop cycling and pinning", "fields": ["EnablePrevNextDesktop", "UtilityModifier", "PrevDesktopKey", "NextDesktopKey", "LastDesktopKey", "EnablePinWindow", "PinKey"] },
+              { "fields": ["MaxDesktops"] }
+            ]
+          },
+          { "title": "Compatibility", "cards": [{ "fields": ["WindowsVersion"] }] }
+        ]
+      }
+    }
+  ]
+}

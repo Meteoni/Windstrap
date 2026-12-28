@@ -1,0 +1,31 @@
+/build/
+/dist/
+/.vs/
+/.vscode/
+/.codex/
+/.agents/
+/.aws/
+
+# Local handoff, screenshots and third-party test inputs
+/CODEX-PROMPT.md
+/START-HERE.md
+/VERIFICATION.md
+/design/
+/reference-mods/
+/review/
+
+# Generated files and local secrets
+__pycache__/
+*.py[cod]
+*.log
+*.user
+*.exe
+*.dll
+*.pdb
+*.obj
+*.zip
+.env
+.env.*
+*.pfx
+*.p12
+*.key

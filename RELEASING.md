@@ -1,0 +1,18 @@
+# Preparing a Windstrap release
+
+The Git source tree contains the build scripts, public example, and tests. Dependency caches, generated bundles, local handoff files, screenshots, and reference mod copies stay in the development workspace.
+
+## Source release
+
+1. Review the staged file list and commit metadata, including the email address that will appear in public history.
+2. Build from the candidate revision using the [source build instructions](README.md#build-windstrap-from-source). Run the fixture tests from that checkout.
+3. When ready to publish, choose the version and tag the tested commit. GitHub generates the source ZIP and tarball from that tag. [GitHub releases](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases)
+
+## Portable binary release
+
+1. Use a fresh distribution directory. The ZIP should contain the top-level `Windstrap.exe` and its companion `app/` folder, including `app/licenses/`. Include the package’s SHA-256 alongside the download. Keep the local `data/` folder, SDK, dependency cache, and local mod bundles out of the release asset.
+2. Review the Windows App SDK and MSVC files in that exact package against the applicable redistribution terms. The current build stages files from the full Windows App SDK runtime package. The package’s included license and notices identify the terms for that payload. [Third-party notices](THIRD-PARTY.md)
+3. Offer the corresponding source for the tagged Windstrap binaries and the exact Windhawk parser build alongside the download. Record the Windhawk version and revision, build scripts, and any patches used. See section 6 of the [GPL-3.0 license](LICENSE).
+4. Run the extracted ZIP on Windows 11 x64 without a separately installed Windows App Runtime, Windhawk, or Visual Studio. Confirm the Bundler opens and previews settings before compiler setup. Select a compatible portable compiler, bundle the included GPL fixture from its source, and verify that its generated app opens Settings from the tray and applies a change.
+
+The public demo uses the repository’s own fixture. Any separate release of Desktop Tools or other prebuilt mod bundles needs the applicable mod licenses and notices. The local Virtual Desktop Helper 2.5.0 copy requires confirmation for its exact source.

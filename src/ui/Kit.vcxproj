@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Release|x64"><Configuration>Release</Configuration><Platform>x64</Platform></ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{67E425C9-7EB0-4434-AB52-15E408C48320}</ProjectGuid>
+    <WindowsTargetPlatformVersion>10.0.26100.0</WindowsTargetPlatformVersion>
+    <KitRoot>$(MSBuildThisFileDirectory)..\..\</KitRoot>
+    <Deps>$(KitRoot)build\deps\</Deps>
+    <WinUi>$(Deps)nuget\microsoft.windowsappsdk.winui.1.8.260803003\</WinUi>
+    <Foundation>$(Deps)nuget\microsoft.windowsappsdk.foundation.1.8.260803002\</Foundation>
+    <LibYaml>$(Deps)libyaml-0.2.5\</LibYaml>
+    <KitApp Condition="'$(KitApp)' == ''">Bundler</KitApp>
+    <Privilege Condition="'$(Privilege)' == ''">standard</Privilege>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props"/>
+  <PropertyGroup Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <PlatformToolset>v143</PlatformToolset>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props"/>
+  <PropertyGroup>
+    <OutDir>$(KitRoot)build\native\$(KitApp)-$(Privilege)\</OutDir>
+    <IntDir>$(OutDir)obj\</IntDir>
+    <TargetName Condition="'$(KitApp)' == 'Bundler' Or '$(KitApp)' == 'BundlerEntry'">Windstrap</TargetName>
+    <TargetName Condition="'$(KitApp)' == 'Launcher'">Launcher</TargetName>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <LanguageStandard>stdcpp20</LanguageStandard>
+      <ExceptionHandling>Sync</ExceptionHandling>
+      <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
+      <Optimization>MaxSpeed</Optimization>
+      <MultiProcessorCompilation>true</MultiProcessorCompilation>
+      <WarningLevel>Level3</WarningLevel>
+      <AdditionalOptions>/bigobj /utf-8 /Zc:__cplusplus %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalIncludeDirectories>$(Deps)projections;$(Deps)include;$(WinUi)include;$(LibYaml)include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions Condition="'$(KitApp)' == 'Bundler'">WINDSTRAP_BUNDLER;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <Link>
+      <SubSystem>Windows</SubSystem>
+      <EnableUAC>false</EnableUAC>
+      <AdditionalLibraryDirectories Condition="'$(KitApp)' != 'BundlerEntry'">$(Foundation)lib\native\x64;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalDependencies Condition="'$(KitApp)' != 'BundlerEntry'">Microsoft.WindowsAppRuntime.lib;windowsapp.lib;comctl32.lib;ole32.lib;shell32.lib;shlwapi.lib;gdi32.lib;bcrypt.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+    <Manifest>
+      <AdditionalManifestFiles Condition="'$(KitApp)' != 'BundlerEntry'">$(Deps)runtime.manifest;$(Deps)$(Privilege).manifest;%(AdditionalManifestFiles)</AdditionalManifestFiles>
+      <AdditionalManifestFiles Condition="'$(KitApp)' == 'BundlerEntry'">$(Deps)standard.manifest;%(AdditionalManifestFiles)</AdditionalManifestFiles>
+    </Manifest>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ResourceCompile Include="kit.rc"/>
+    <ClCompile Include="start-windstrap.cpp" Condition="'$(KitApp)' == 'BundlerEntry'"/>
+  </ItemGroup>
+  <ItemGroup Condition="'$(KitApp)' != 'BundlerEntry'">
+    <ClCompile Include="main.cpp"/>
+    <ClCompile Include="bundler.cpp" Condition="'$(KitApp)' == 'Bundler'"/>
+    <ClCompile Include="..\authoring.cpp" Condition="'$(KitApp)' == 'Bundler'"/>
+    <ClCompile Include="launcher.cpp"/>
+    <ClCompile Include="text-settings.cpp"/>
+    <ClCompile Include="$(LibYaml)src\*.c">
+      <PreprocessorDefinitions>YAML_DECLARE_STATIC;YAML_VERSION_MAJOR=0;YAML_VERSION_MINOR=2;YAML_VERSION_PATCH=5;YAML_VERSION_STRING="0.2.5";_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <CompileAs>CompileAsC</CompileAs>
+    </ClCompile>
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets"/>
+</Project>

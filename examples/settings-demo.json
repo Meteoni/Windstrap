@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "appId": "177b2e64-81cb-4643-886f-0c6e3fc30dc9",
+  "name": "Settings Fixture",
+  "output": "../dist/Settings Fixture",
+  "modules": [
+    {
+      "source": "../tests/fixtures/header-lifecycle.wh.cpp",
+      "name": "Example settings"
+    }
+  ],
+  "tray": {
+    "leftClick": "settings",
+    "rightClick": "menu",
+    "items": [
+      { "action": "settings" },
+      { "action": "restart", "module": "header-lifecycle" },
+      { "action": "separator" },
+      { "action": "quit" }
+    ]
+  }
+}
