@@ -180,6 +180,7 @@ struct BundlerWindow {
         });
         output.TextChanged([this](auto const& sender, auto&&) {
             auto control = sender.template as<TextBox>();
+            if (control.Text() == output_path().wstring()) return; // The project's own path, which can be relative.
             auto destination = saved_path(fs::path(std::wstring(control.Text())), project_path.parent_path());
             if (project.value("output", "") == destination) return;
             project["output"] = std::move(destination);
@@ -341,7 +342,7 @@ struct BundlerWindow {
         name_was_edited = project.value("customName", !project.value("name", "").empty());
         named<TextBox>(view, L"AppName").Text(label(project.value("name", "")));
         if (!output_was_edited) set_default_output();
-        else named<TextBox>(view, L"Output").Text(fs::absolute(project_path.parent_path() / wide(project.value("output", ""))).lexically_normal().wstring());
+        else named<TextBox>(view, L"Output").Text(output_path().wstring());
         named<ToggleSwitch>(view, L"Administrator").IsOn(project.value("administrator", false));
         named<ToggleSwitch>(view, L"Arm64").IsOn(project.value("arm64", false));
         named<ToggleSwitch>(view, L"ExportWindhawk").IsOn(project.value("exportWindhawk", false));
@@ -485,6 +486,10 @@ struct BundlerWindow {
         auto name = wide(project.value("name", ""));
         for (auto& character : name) if (std::wstring_view(L"\\/:*?\"<>|").find(character) != std::wstring_view::npos) character = L'_';
         return name;
+    }
+    fs::path output_path() const {
+        const auto output = project.value("output", "");
+        return output.empty() ? fs::path() : fs::absolute(project_path.parent_path() / wide(output)).lexically_normal();
     }
     void set_default_output() {
         const auto name = folder_name();
