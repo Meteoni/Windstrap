@@ -22,6 +22,7 @@ static LANGID WINAPI Hooked() { return static_cast<LANGID>(Wh_GetIntSetting(L"An
 
 // The target passes the file to write to in its environment.
 static void Report(PCWSTR event) {
+    Wh_Log(L"%s %d", event, GetSystemDefaultLangID());
     WCHAR path[1024], line[256];
     if (!GetEnvironmentVariableW(L"WINDSTRAP_PROBE_OUTPUT", path, ARRAYSIZE(path))) return;
     auto label = Wh_GetStringSetting(L"Label");

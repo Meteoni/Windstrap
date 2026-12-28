@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
+#include "../engine_status.hpp"
+#include "../entries.hpp"
 #include "../worker_preferences.hpp"
 #include <atomic>
 #include <ctime>
+#include <functional>
 #include <mutex>
 #include <set>
 #include <thread>
@@ -12,11 +15,12 @@ namespace kit {
 // The engine reads its portable INI files from data/engine and watches them for changes.
 class EngineSession {
     using IniSection = std::pair<std::wstring, std::vector<std::pair<std::wstring, std::wstring>>>;
-    fs::path binaries, data, mod_host;
+    fs::path binaries, data, mod_host, host, ui;
     HANDLE (*begin)() = nullptr;
     BOOL (*poll)(HANDLE) = nullptr;
     BOOL (*end)(HANDLE) = nullptr;
-    Handle stopping;
+    std::function<void()> on_task;
+    Handle stopping, task_changed;
     std::thread watcher;
     std::mutex polling;
     HANDLE session = nullptr;
@@ -86,8 +90,10 @@ public:
         bool critical_patterns = false;
     };
 
-    EngineSession(const fs::path& app, const fs::path& state) : binaries(app / engine_folder / L"64"), data(state / L"engine"),
-        mod_host(app / L"runtime" / L"ModHost.exe") {
+    // The callback runs on another thread whenever a mod reports what it is doing, such as loading symbols.
+    EngineSession(const fs::path& app, const fs::path& state, const std::wstring& name, std::function<void()> on_task)
+        : binaries(app / engine_folder / L"64"), data(state / L"engine"), mod_host(app / L"runtime" / L"ModHost.exe"),
+          host(fs::canonical(executable_path())), ui(app / L"ui" / (name + L".exe")), on_task(std::move(on_task)) {
         fs::create_directories(data / L"Mods/64");
         enable_debug_privilege();
         // Load by full path so another copy's engine is never picked up.
@@ -98,6 +104,7 @@ public:
         end = reinterpret_cast<decltype(end)>(GetProcAddress(engine, "GlobalHookSessionEnd"));
         if (!begin || !poll || !end) throw std::runtime_error("The bundled Windhawk engine is incomplete");
         stopping.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+        task_changed.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
     }
     ~EngineSession() { stop(); }
 
@@ -167,6 +174,36 @@ public:
         for (auto architecture : architectures) clean_folder(data / L"Mods" / architecture);
     }
 
+    // The engine doesn't load symbols again for a while after it failed. Let it try when the user turns the module on.
+    void forget_failures(const std::string& id) const {
+        const auto storage = data / L"ModsWritable" / (wide(id) + L".ini");
+        std::vector<wchar_t> cached(65536);
+        GetPrivateProfileSectionW(L"SymbolCache", cached.data(), static_cast<DWORD>(cached.size()), storage.c_str());
+        for (auto line = cached.data(); *line; line += wcslen(line) + 1) {
+            const std::wstring_view text(line);
+            const auto split = text.find(L'=');
+            if (split == text.npos || !text.substr(split + 1).starts_with(L"error:")) continue;
+            WritePrivateProfileStringW(L"SymbolCache", std::wstring(text.substr(0, split)).c_str(), nullptr, storage.c_str());
+        }
+    }
+
+    // A mod that stays out of Windhawk's programs stays out of the ones that take their place here.
+    std::vector<std::wstring> excluded(const Target& target) const {
+        const auto metadata = target.metadata.value("exclude", std::vector<std::string>{});
+        std::set<std::wstring> programs;
+        for (const auto& item : metadata) {
+            programs.insert(wide(item));
+            const bool app = names_program(item, {"windhawk.exe"});
+            if (app) programs.insert(host.wstring());
+            if (names_program(item, {"windhawk-ui.exe"})) programs.insert(ui.wstring());
+            // Older tool mods run in windhawk.exe. An exclusion would keep a tool mod out of its own process too.
+            if (!target.own_process && (app || names_program(item, {"windhawk-mod.exe", "windhawk-mod-uiaccess.exe", "windhawk-mod-elevated.exe"}))) {
+                programs.insert(mod_host.wstring());
+            }
+        }
+        return {programs.begin(), programs.end()};
+    }
+
     // Save a module's settings in the engine's format. Loaded copies pick the change up on their own.
     void configure(const std::string& id, Target& target, const Json& preferences, const Json& values, bool enabled) const {
         auto custom = strings(preferences.value("include", Json::array()));
@@ -186,7 +223,7 @@ public:
         write_ini(data / L"Mods" / (wide(id) + L".ini"), {{L"Mod", {
             {L"LibraryFileName", target.library}, {L"Disabled", enabled ? L"0" : L"1"},
             {L"LoggingEnabled", logging == "mod" ? L"1" : L"0"}, {L"DebugLoggingEnabled", logging == "detailed" ? L"1" : L"0"},
-            {L"Include", joined(include)}, {L"Exclude", joined(strings(target.metadata.value("exclude", Json::array())))},
+            {L"Include", joined(include)}, {L"Exclude", joined(excluded(target))},
             {L"IncludeCustom", joined(custom)}, {L"ExcludeCustom", joined(strings(preferences.value("exclude", Json::array())))},
             {L"IncludeExcludeCustomOnly", custom_only ? L"1" : L"0"},
             {L"PatternsMatchCriticalSystemProcesses", target.critical_patterns ? L"1" : L"0"},
@@ -221,7 +258,22 @@ public:
         scope = wanted;
         critical_scope = critical;
         watcher = std::thread([this] {
-            do if (!idle) enter_new_processes(); while (WaitForSingleObject(stopping.get(), 100) == WAIT_TIMEOUT);
+            // The keys belong to the session, so close them before it ends.
+            auto tasks = open_session(data.parent_path(), GetCurrentProcessId(), L"mod-task", KEY_NOTIFY);
+            auto watch_tasks = [&] {
+                for (const auto& key : tasks) {
+                    RegNotifyChangeKeyValue(key.get(), FALSE, REG_NOTIFY_CHANGE_LAST_SET | REG_NOTIFY_THREAD_AGNOSTIC, task_changed.get(), TRUE);
+                }
+            };
+            watch_tasks();
+            const HANDLE events[]{stopping.get(), task_changed.get()};
+            DWORD event;
+            do {
+                if (!idle) enter_new_processes();
+                event = WaitForMultipleObjects(ARRAYSIZE(events), events, FALSE, 100);
+                if (event == WAIT_OBJECT_0 + 1) { watch_tasks(); on_task(); }
+            } while (event != WAIT_OBJECT_0);
+            tasks.clear();
             end(session);
         });
     }

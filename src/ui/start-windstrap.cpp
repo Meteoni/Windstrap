@@ -9,7 +9,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR arguments, int) {
     if (!length || length == ARRAYSIZE(filename)) return 1;
     std::wstring path(filename, length);
     path.resize(path.find_last_of(L"\\/") + 1);
-    path += L"app\\Windstrap.exe";
+    path += L"app\\ui\\Windstrap.exe";
 
     // Preserve project arguments and the caller's working directory.
     auto command_line = L"\"" + path + L"\" " + arguments;

@@ -29,7 +29,7 @@ inline void redirect_import(HMODULE image, std::string_view name, void* replacem
     }
 }
 
-// Adds a Settings item to the menu a module opens from its own tray icon. Only the module's
+// Adds the app's items to the menu a module opens from its own tray icon. Only the module's
 // imports are redirected, so its code and the rest of the process are unaffected.
 class TrayMenu {
     struct Icon {
@@ -39,11 +39,14 @@ class TrayMenu {
         UINT callback;
         bool hidden;
     };
+    struct Item {
+        std::wstring caption, off; // No caption means a separator. A switch has another caption while it is off.
+        bool top;
+    };
     static inline HWND host;
-    static inline std::wstring label;
-    static inline bool at_top = false;
+    static inline std::vector<Item> items;
     static inline WPARAM module;
-    static inline UINT open_message, icon_message;
+    static inline UINT icon_message;
     static inline std::mutex mutex;
     static inline std::vector<Icon> icons;
     static inline std::set<DWORD> watched_threads;
@@ -102,24 +105,46 @@ class TrayMenu {
     static BOOL show(HMENU menu, UINT flags, HWND owner, auto open) {
         MENUINFO info{sizeof(info), MIM_STYLE};
         // Leave menus alone that weren't opened from the tray icon or that report items by position.
-        if (GetTickCount64() - last_click.exchange(0) > 1500 || !GetMenuInfo(menu, &info) || (info.dwStyle & MNS_NOTIFYBYPOS)) {
+        if (items.empty() || GetTickCount64() - last_click.exchange(0) > 1500 || !GetMenuInfo(menu, &info) || (info.dwStyle & MNS_NOTIFYBYPOS)) {
             return open(flags);
         }
-        UINT id = 0xEFFF;
-        while (GetMenuState(menu, id, MF_BYCOMMAND) != UINT(-1) || GetMenuState(menu, id - 1, MF_BYCOMMAND) != UINT(-1)) id -= 2;
-        MENUITEMINFOW separator{sizeof(separator), MIIM_FTYPE | MIIM_ID, MFT_SEPARATOR};
-        separator.wID = id - 1;
-        InsertMenuItemW(menu, at_top ? 0 : UINT(-1), TRUE, &separator);
-        InsertMenuW(menu, at_top ? 0 : UINT(-1), MF_BYPOSITION | MF_STRING, id, label.c_str());
+        std::vector<UINT> added; // The IDs of the items, and then those of the separators around them.
+        std::vector<WORD> states(items.size());
+        UINT next = 0xEFFF;
+        auto insert = [&](UINT position, const std::wstring& caption, bool usable) {
+            while (GetMenuState(menu, next, MF_BYCOMMAND) != UINT(-1)) --next;
+            MENUITEMINFOW item{sizeof(item), MIIM_FTYPE | MIIM_ID | MIIM_STATE};
+            item.fType = MFT_SEPARATOR;
+            item.fState = usable ? MFS_ENABLED : MFS_DISABLED;
+            item.wID = next;
+            if (!caption.empty()) {
+                item.fMask |= MIIM_STRING;
+                item.fType = MFT_STRING;
+                item.dwTypeData = const_cast<PWSTR>(caption.c_str());
+            }
+            InsertMenuItemW(menu, position, TRUE, &item);
+            added.push_back(next);
+        };
+        const UINT own = (std::max)(0, GetMenuItemCount(menu)), count = items.size();
+        const UINT top = std::ranges::count_if(items, &Item::top);
+        for (UINT index = 0; index < count; ++index) {
+            const auto& item = items[index];
+            DWORD_PTR state = 0;
+            if (!item.caption.empty()) SendMessageTimeoutW(host, menu_state_message, module, index, SMTO_ABORTIFHUNG, 1000, &state);
+            states[index] = static_cast<WORD>(state);
+            insert(index < top ? index : own + index, item.off.empty() || (state & menu_on) ? item.caption : item.off, state & menu_usable);
+        }
+        if (own && top < count && !items[top].caption.empty()) insert(top + own, {}, true);
+        if (own && top && !items[top - 1].caption.empty()) insert(top, {}, true);
         UINT command = open(flags | TPM_RETURNCMD);
         DWORD error = GetLastError();
-        DeleteMenu(menu, id, MF_BYCOMMAND);
-        DeleteMenu(menu, id - 1, MF_BYCOMMAND);
-        if (command == id) {
+        const UINT chosen = std::ranges::find(added, command) - added.begin();
+        for (auto id : added) DeleteMenu(menu, id, MF_BYCOMMAND);
+        if (chosen < count) {
             DWORD pid;
             GetWindowThreadProcessId(host, &pid);
             AllowSetForegroundWindow(pid);
-            PostMessageW(host, open_message, 0, 0); // The app's entry point, so no particular module.
+            PostMessageW(host, menu_choice_message, module, MAKELPARAM(chosen, states[chosen]));
             command = 0;
         }
         SetLastError(error);
@@ -137,12 +162,12 @@ class TrayMenu {
 
 
 public:
-    static void attach(HMODULE image, std::wstring_view module_id, HWND app, std::wstring caption, bool top) {
+    static void attach(HMODULE image, std::wstring_view module_id, HWND app, const Json& added) {
         host = app;
-        label = std::move(caption);
-        at_top = top;
+        for (const auto& item : added) {
+            items.push_back({wide(item.value("caption", "")), wide(item.value("off", "")), item.value("top", false)});
+        }
         module = module_key(module_id);
-        open_message = RegisterWindowMessageW(open_settings_name);
         icon_message = RegisterWindowMessageW(module_icon_name);
         redirect_import(image, "Shell_NotifyIconW", reinterpret_cast<void*>(notify_icon));
         redirect_import(image, "TrackPopupMenu", reinterpret_cast<void*>(track));

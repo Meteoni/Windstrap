@@ -19,7 +19,8 @@
     <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
     <ContentControl x:Name="SideHost" Grid.Column="1" IsTabStop="False" VerticalContentAlignment="Stretch"><Border x:Name="SidePane"/></ContentControl>
     <ScrollViewer x:Name="PageScroll" VerticalScrollBarVisibility="Auto">
-      <Grid MaxWidth="1000" Margin="0,0,4,1">
+      <!-- A ScrollViewer misplaces its own content when that has a maximum width. -->
+      <Grid><Grid MaxWidth="1000" Padding="0,0,4,1">
         <StackPanel x:Name="Page" Spacing="6"/>
         <StackPanel x:Name="AppPage" Spacing="6">
           <StackPanel.Resources>
@@ -45,13 +46,20 @@
           <Grid Style="{StaticResource Card}">
             <Grid.ColumnDefinitions><ColumnDefinition Width="2*"/><ColumnDefinition Width="3*"/></Grid.ColumnDefinitions>
             <TextBlock Style="{StaticResource Label}" Text="Name"/>
-            <TextBox x:Name="AppName" Grid.Column="1" AutomationProperties.Name="App name"/>
+            <StackPanel Grid.Column="1" Spacing="4">
+              <TextBox x:Name="AppName" AutomationProperties.Name="App name"/>
+              <TextBlock x:Name="NameFeedback" FontSize="13" Visibility="Collapsed" TextWrapping="Wrap" Foreground="{ThemeResource SystemFillColorCriticalBrush}"
+                         Text="A name can't contain \ / : * ? &quot; &lt; &gt; | or end with a space or period."/>
+            </StackPanel>
           </Grid>
           <Grid Style="{StaticResource Card}">
             <Grid.ColumnDefinitions>
               <ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/>
             </Grid.ColumnDefinitions>
-            <TextBlock Style="{StaticResource Label}" Text="Icon"/>
+            <StackPanel Spacing="2" VerticalAlignment="Center">
+              <TextBlock Style="{StaticResource Label}" Text="Icon"/>
+              <TextBlock x:Name="IconFeedback" FontSize="13" Visibility="Collapsed" TextWrapping="Wrap" Text="The file was moved or deleted." Foreground="{ThemeResource SystemFillColorCriticalBrush}"/>
+            </StackPanel>
             <ContentPresenter x:Name="AppIconPreview" Grid.Column="1" Width="20" Height="20" VerticalAlignment="Center" AutomationProperties.Name="App icon preview"/>
             <TextBlock x:Name="IconLabel" Grid.Column="2" MaxWidth="180" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
             <Button x:Name="ChooseIcon" Grid.Column="3" Content="Choose…" AutomationProperties.Name="Choose app icon"/>
@@ -61,7 +69,10 @@
             <Grid.ColumnDefinitions>
               <ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/>
             </Grid.ColumnDefinitions>
-            <TextBlock Style="{StaticResource Label}" Text="Home page background"/>
+            <StackPanel Spacing="2" VerticalAlignment="Center">
+              <TextBlock Style="{StaticResource Label}" Text="Home page background"/>
+              <TextBlock x:Name="BackdropFeedback" FontSize="13" Visibility="Collapsed" TextWrapping="Wrap" Text="The file was moved or deleted." Foreground="{ThemeResource SystemFillColorCriticalBrush}"/>
+            </StackPanel>
             <Border Grid.Column="1" CornerRadius="3" VerticalAlignment="Center">
               <Image x:Name="BackdropPreview" Width="40" Height="24" Stretch="UniformToFill" Visibility="Collapsed" AutomationProperties.Name="Home page background preview"/>
             </Border>
@@ -70,7 +81,7 @@
               <DropDownButton.Flyout>
                 <MenuFlyout Placement="BottomEdgeAlignedRight">
                   <MenuFlyoutItem x:Name="BackdropNone" Text="None"/>
-                  <MenuFlyoutItem x:Name="BackdropWallpaper" Text="Desktop wallpaper"/>
+                  <MenuFlyoutItem x:Name="BackdropWallpaper" Text="Live wallpaper"/>
                   <MenuFlyoutItem x:Name="BackdropImage" Text="Image…"/>
                 </MenuFlyout>
               </DropDownButton.Flyout>
@@ -131,7 +142,7 @@
             <ToggleSwitch x:Name="ExportWindhawk" Grid.Column="1" MinWidth="0" OnContent="" OffContent="" Margin="0,-4,-12,-4" AutomationProperties.Name="Export Windhawk files"/>
           </Grid>
         </StackPanel>
-      </Grid>
+      </Grid></Grid>
     </ScrollViewer>
     </Grid>
     <Grid x:Name="EmptyState" Grid.RowSpan="2" Visibility="Collapsed">

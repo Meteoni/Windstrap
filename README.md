@@ -1,3 +1,5 @@
+<img src="src/ui/icons/Windstrap-box-B-turned.svg" width="96" alt="">
+
 # Windstrap
 
 Turn [Windhawk](https://windhawk.net/) mods into a standalone Windows 11 tray app. Give Windstrap the original `.wh.cpp` files and it builds a portable app with a tray icon, a Home page for turning modules on and off, and a Settings page for each one. The people you share it with don't need Windhawk or a compiler.
@@ -13,7 +15,7 @@ After [building Windstrap](#build-windstrap-from-source), open **Windstrap.exe**
 3. Under **Output**, choose a folder. Compiling mods takes [Windhawk](https://windhawk.net/)'s own compiler, which is part of the optional development tools in its installer. Windstrap finds it if Windhawk is running or installed. Otherwise, choose the folder Windhawk is in. **Reset** goes back to finding it automatically.
 4. Choose **Bundle**.
 
-Select a module in the sidebar to rename it, change its icon, or preview its settings. Icons can be built-in Fluent icons or an imported `.svg` or `.png`. The app icon can be an `.ico` or `.svg`. **Home page background** puts an image, or the wallpaper of whoever uses the app, behind the top of the Home page. An app with a single entry has no Home page.
+Select a module in the sidebar to rename it, change its icon, or preview its settings. Icons can be `.svg`, `.png`, or `.ico` files, and modules can also use the built-in Fluent icons. **Home page background** puts an image, or the wallpaper of whoever uses the app, behind the top of the Home page. An app with a single entry has no Home page.
 
 **Require administrator privileges** elevates the app and everything it runs. Leave it off unless a mod needs it, as mods for system processes such as `dwm.exe` do.
 
@@ -31,7 +33,9 @@ Open a module's page and use **Combine with** to show several modules as one. Th
 
 The **Tray icon** page shows the menu as users will see it. Drag items into it, drag them around to reorder them, and drag them out to remove them. Clicking an item in **Add to menu** adds it too. Select an item to change its label or module, or the app's icon to set what a left or right click does. With the keyboard, Ctrl+Up and Ctrl+Down move the selected item and Delete removes it.
 
-If a mod already has a tray icon, the app doesn't need a second one. Drag **Settings** onto that mod's icon and Windstrap adds it to the mod's own menu, at the top or bottom. The mod's code stays the same. The app's own icon comes back whenever the module's icon isn't there, for example while the module is off.
+If a mod already has a tray icon, the app doesn't need a second one. Select the app's icon and set **Show icon** to **If no module has one** or **Never**. The first brings the app's icon back while the module's isn't there, for example when the module is off. Without any icon, starting the app again opens Settings.
+
+The icon of such a mod is on the same page. Select it, and add items to its menu in the same way, above or below the mod's own. You can also drag items from one icon to another. The mod's code stays the same, and its own items can't be moved.
 
 This works for mods that run in their own process and show a standard Windows popup menu.
 
@@ -51,16 +55,18 @@ It opens that mod's settings page and works from both kinds of mods. See [windst
 
 Run the `.exe` in the output folder and keep the `app` folder beside it. The app creates `data` there for settings and logs. Keep `data` when you move or update the app.
 
-- **Home** turns modules on and off and opens their settings. An app with a single module opens straight to its settings.
+- **Home** turns modules on and off, shows how each one is doing, and opens their settings. An app with a single module opens straight to its settings.
+- Modules with many groups of settings show each group on its own page, with a search box for all of them.
 - **Advanced**, on each module's page, follows the Advanced tab in Windhawk: debug logging, mod settings as JSON, and, for mods that load into other programs, custom process inclusion and exclusion lists. It can also edit settings as YAML and restart the module.
 - **Startup**, at the bottom of the sidebar, starts the app in the tray when you sign in. **Administrator** lets modules reach programs that run as administrator, without a prompt each time. It's a task in Task Scheduler, so turn it off before you delete the app, and turn it on again if you move or rename the app.
+- **Start in tray**, above it, is on by default. Turn it off to open the app's window as well when it starts with Windows. In an app without an icon of its own, it's called **Start hidden**.
 - Closing the window leaves the modules running. **Quit** is at the bottom of the sidebar and in the tray menu.
-- In a single-module app, both are under **Advanced**, as **Run at startup** and **Quit**.
+- In a single-module app, these are under **Advanced**, as **Start in tray**, **Run at startup**, and **Quit**.
 - If Explorer crashes repeatedly, the app pauses the modules that load into other programs until you choose **Resume**.
 
-Logs of modules with their own process open from **Show log output**. Inside other programs, modules write to the debug output, which you can view with a tool such as [DebugView](https://learn.microsoft.com/sysinternals/downloads/debugview).
+While **Debug logging** is on for any module, **Show log output** is also at the bottom of the sidebar. All modules write to `data/log.txt`. Once it reaches 2 MB, it becomes `log-previous.txt`, which replaces the one before. Messages from inside other programs go through the debug output, which only one program can read at a time: while they are logged, Windhawk's log window and [DebugView](https://learn.microsoft.com/sysinternals/downloads/debugview) stay empty, and the app waits if one of those was open first.
 
-Mods that use symbols download them from Microsoft the first time they load, which can take a minute or more. They are kept in `data`.
+Mods that use symbols download them from Microsoft the first time they load, which can take a minute or more. They are kept in `data`. A download that takes longer than two seconds shows its progress in the corner of the screen. If a module can't load afterwards, the app says so on **Home** and in the same window, where **Restart** tries again.
 
 ## Limits
 
@@ -82,7 +88,8 @@ A profile is a JSON project file, and the command-line bundler builds the same f
 - Paths are relative to the project file unless absolute.
 - `compiler` in the project or the `WINDSTRAP_COMPILER` environment variable selects the compiler, as a Windhawk folder or a path to `clang++.exe`.
 - `administrator`, `arm64`, and `exportWindhawk` match the options on the **App** page. `backdrop` is `wallpaper` or the path to a `.jpg` or `.png`. **Export Windhawk files** writes the matching source and DLLs to a separate folder for use in Windhawk, with a subfolder for each architecture.
-- `groups` combines modules, and `tray.settingsIn` adds Settings to a module's tray menu, at the bottom unless `tray.settingsAt` is `top`. See [combined-demo.json](examples/combined-demo.json).
+- `settingsLayout`, on a module or a combined module, is `single` for one page of settings or `pages` for a page per group. Without it, an entry with at least three groups and more than 20 settings gets separate pages.
+- `groups` combines modules, `tray.menus` lists items to add to the tray menu of a module by its ID, at the bottom unless an item's `at` is `top`, and `tray.icon` is `always`, `fallback`, or `never`. See [combined-demo.json](examples/combined-demo.json).
 - `presentation.sections` and `presentation.fields` arrange and label settings by their original key, and `defaults` changes their defaults. See [desktop-tools.json](examples/desktop-tools.json).
 
 Windstrap keeps its profiles, compiler choice, and build logs in `data` beside `Windstrap.exe`. Bundles go to `Documents\Windstrap Bundles` by default. Bundling again keeps `data` and any files you added, and stops if a file it needs to write would replace one of yours. A failed or canceled build leaves the previous app usable. If Windstrap is closed abruptly while it replaces the app, it puts the previous one back the next time you open the profile or bundle it.

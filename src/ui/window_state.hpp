@@ -22,13 +22,14 @@ struct WindowState {
         return setting != values.end() && setting->is_boolean() ? setting->get<bool>() : fallback;
     }
 
-    void save() {
-        if (path.empty() || values == saved) return;
+    bool save() {
+        if (path.empty() || values == saved) return true;
         try {
             fs::create_directories(path.parent_path());
             save_json(path, values);
             saved = values;
-        } catch (const std::exception&) {}
+            return true;
+        } catch (const std::exception&) { return false; }
     }
 
     // Restore the normal dimensions in DIPs on the window's current monitor.

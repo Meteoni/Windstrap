@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "ui.hpp"
 #include "window_state.hpp"
-#include "engine_status.hpp"
+#include "progress_window.hpp"
 #include "startup_task.hpp"
-#include "../entries.hpp"
 #include "../settings_model.hpp"
-#include "../host_ipc.hpp"
 #include "../worker_preferences.hpp"
 #include <winrt/Microsoft.UI.Composition.h>
 #include <winrt/Microsoft.UI.Input.h>
@@ -16,6 +14,7 @@
 #include <cmath>
 #include <cstring>
 #include <format>
+#include <functional>
 #include <limits>
 #include <map>
 #include <numbers>
@@ -33,22 +32,44 @@ struct FieldVisibility {
     StackPanel group;
     Json show, hide, default_value;
     bool has_description;
+    std::wstring text; // What a search looks at.
 };
 
-struct ModulePage {
-    Json definition, schema, defaults, draft, committed, collapsed;
+// A titled part of a module's settings: a group of the mod, or a section that the author of the app arranged.
+struct SettingsSection {
+    std::string path;
+    std::wstring title, summary;
+    StackPanel contents;
+    std::vector<std::string> keys; // The top-level settings in it.
+    FrameworkElement shown{nullptr}; // The heading or link that stands for it.
+    UIElement unsaved{nullptr};
+};
+
+// What just happened, which the status line shows instead of how the module is doing.
+struct Notice {
+    std::wstring text;
+    bool failed = false;
+
+    Notice() = default;
+    template <std::convertible_to<std::wstring_view> Text>
+    Notice(const Text& text, bool failed = false) : text(std::wstring_view(text)), failed(failed) {}
+    void clear() { *this = Notice(); }
+    Status status() const { return {failed ? Status::Kind::error : Status::Kind::none, text}; }
+};
+
+struct ModulePage : ModuleState {
+    Json schema, defaults, draft, committed, collapsed;
     std::string yaml_text, committed_yaml;
-    fs::path directory;
-    std::string controller_state;
-    std::wstring controller_detail, unreachable;
-    bool enabled = true, own_process = false, injected = false;
-    std::wstring notice;
+    Notice notice;
     ULONGLONG saved_at = 0; // When the notice said that settings were saved.
     std::map<std::string, FieldVisibility> visibility;
+    std::vector<std::pair<FrameworkElement, StackPanel>> containers; // Hidden while nothing in them is visible.
+    std::vector<SettingsSection> sections;
+    std::map<std::string, std::wstring> typed; // Unsaved text on the Advanced page.
+    bool damaged = false; // The saved settings can't be read.
 
-    std::string id() const { return definition.at("id").get<std::string>(); }
-    std::wstring name() const { return wide(definition.at("name").get<std::string>()); }
     bool changed() const { return settings_snapshot(draft) != committed || yaml_text != committed_yaml; }
+    bool can_apply() const { return damaged || changed(); }
 
     void commit() {
         Json flat = Json::object();
@@ -59,44 +80,70 @@ struct ModulePage {
             {"values", flat}, {"draft", snapshot}, {"yaml", yaml_text}});
         committed = std::move(snapshot);
         committed_yaml = yaml_text;
+        damaged = false;
     }
 };
 
-// The app's own icon, drawn at the size it is shown in.
-static Media::ImageSource app_icon(int size) {
-    auto icon = static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(101), IMAGE_ICON, size, size, 0));
-    if (!icon) return nullptr;
-    BITMAPINFO info{{sizeof(BITMAPINFOHEADER), size, -size, 1, 32, BI_RGB}};
-    void* pixels = nullptr;
-    auto dc = CreateCompatibleDC(nullptr);
-    auto bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &pixels, nullptr, 0);
-    Media::Imaging::WriteableBitmap image{nullptr};
-    if (bitmap) {
-        auto previous = SelectObject(dc, bitmap);
-        if (DrawIconEx(dc, 0, 0, icon, size, size, 0, nullptr, DI_NORMAL)) {
-            GdiFlush();
-            image = Media::Imaging::WriteableBitmap(size, size);
-            memcpy(image.PixelBuffer().data(), pixels, size_t(size) * size * 4);
-        }
-        SelectObject(dc, previous);
-        DeleteObject(bitmap);
-    }
-    DeleteDC(dc);
-    DestroyIcon(icon);
-    return image;
+static bool any_visible(StackPanel const& panel, uint32_t from = 0) {
+    const auto children = panel.Children();
+    for (auto index = from; index < children.Size(); ++index) if (children.GetAt(index).Visibility() == Visibility::Visible) return true;
+    return false;
 }
 
+static size_t count_settings(const Json& defaults) {
+    if (!defaults.is_object()) return 1;
+    size_t count = 0;
+    for (const auto& value : defaults) count += count_settings(value);
+    return count;
+}
 
+// An Expander that looks like a heading above its contents instead of a box around them.
+static Style heading_style() {
+    static const auto style = Markup::XamlReader::Load(LR"(
+<Style xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" TargetType="Expander">
+  <Setter Property="IsTabStop" Value="False"/>
+  <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Expander">
+    <Grid RowSpacing="4">
+      <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+      <VisualStateManager.VisualStateGroups><VisualStateGroup x:Name="ExpandStates">
+        <VisualState x:Name="ExpandDown"><VisualState.Setters><Setter Target="ExpanderContent.Visibility" Value="Visible"/></VisualState.Setters></VisualState>
+        <VisualState x:Name="ExpandUp"><VisualState.Setters><Setter Target="ExpanderContent.Visibility" Value="Visible"/></VisualState.Setters></VisualState>
+        <VisualState x:Name="CollapseUp"/>
+        <VisualState x:Name="CollapseDown"/>
+      </VisualStateGroup></VisualStateManager.VisualStateGroups>
+      <ToggleButton x:Name="ExpanderHeader" AutomationProperties.AutomationId="ExpanderToggleButton" HorizontalAlignment="Left" Margin="-6,0,0,0" Content="{TemplateBinding Header}" FontSize="16" FontWeight="SemiBold"
+                    AutomationProperties.HeadingLevel="Level2" IsChecked="{Binding IsExpanded, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}">
+        <ToggleButton.Template><ControlTemplate TargetType="ToggleButton">
+          <Grid x:Name="Root" Background="Transparent" CornerRadius="4" Padding="7,3,10,4" ColumnSpacing="9">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+            <VisualStateManager.VisualStateGroups><VisualStateGroup x:Name="CommonStates">
+              <VisualState x:Name="Normal"/>
+              <VisualState x:Name="PointerOver"><VisualState.Setters><Setter Target="Root.Background" Value="{ThemeResource SubtleFillColorSecondaryBrush}"/></VisualState.Setters></VisualState>
+              <VisualState x:Name="Pressed"><VisualState.Setters><Setter Target="Root.Background" Value="{ThemeResource SubtleFillColorTertiaryBrush}"/></VisualState.Setters></VisualState>
+              <VisualState x:Name="Checked"><VisualState.Setters><Setter Target="Chevron.Glyph" Value="&#xE70D;"/></VisualState.Setters></VisualState>
+              <VisualState x:Name="CheckedPointerOver"><VisualState.Setters><Setter Target="Chevron.Glyph" Value="&#xE70D;"/><Setter Target="Root.Background" Value="{ThemeResource SubtleFillColorSecondaryBrush}"/></VisualState.Setters></VisualState>
+              <VisualState x:Name="CheckedPressed"><VisualState.Setters><Setter Target="Chevron.Glyph" Value="&#xE70D;"/><Setter Target="Root.Background" Value="{ThemeResource SubtleFillColorTertiaryBrush}"/></VisualState.Setters></VisualState>
+            </VisualStateGroup></VisualStateManager.VisualStateGroups>
+            <FontIcon x:Name="Chevron" Glyph="&#xE76C;" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+            <ContentPresenter Grid.Column="1" Content="{TemplateBinding Content}" FontSize="{TemplateBinding FontSize}" FontWeight="{TemplateBinding FontWeight}" TextWrapping="Wrap"/>
+          </Grid>
+        </ControlTemplate></ToggleButton.Template>
+      </ToggleButton>
+      <Border x:Name="ExpanderContentClip" Grid.Row="1">
+        <Border x:Name="ExpanderContent" Visibility="Collapsed">
+          <ContentPresenter Content="{TemplateBinding Content}" HorizontalContentAlignment="Stretch"/>
+        </Border>
+      </Border>
+    </Grid>
+  </ControlTemplate></Setter.Value></Setter>
+</Style>)").as<Style>();
+    return style;
+}
 
 // Show a picture that fades away downwards, like the Home pages of Rebound's Control Panel and the WinUI Gallery.
-static fire_and_forget show_backdrop(Border host, fs::path path, std::function<void()> failed) {
+static fire_and_forget show_backdrop(Border host, std::vector<fs::path> pictures, std::function<void()> failed) {
     try {
-        auto file = co_await Windows::Storage::StorageFile::GetFileFromPathAsync(path.make_preferred().wstring());
-        auto stream = co_await file.OpenReadAsync();
-        // The surface below stays silent about a file it can't read.
-        Media::Imaging::BitmapImage probe;
-        probe.DecodePixelHeight(1);
-        co_await probe.SetSourceAsync(stream.CloneStream());
+        auto stream = co_await open_picture(std::move(pictures));
         auto compositor = Hosting::ElementCompositionPreview::GetElementVisual(host).Compositor();
         auto surface = Media::LoadedImageSurface::StartLoadFromStream(stream, {1920, 1920});
         auto picture = compositor.CreateSurfaceBrush(surface);
@@ -145,7 +192,7 @@ static fire_and_forget show_backdrop(Border host, fs::path path, std::function<v
 struct SettingsWindow {
     Window window{nullptr};
     FrameworkElement view{nullptr};
-    fs::path root = executable_directory();
+    fs::path root = executable_directory().parent_path();
     Json catalog;
     fs::path state;
     WindowState window_layout;
@@ -156,9 +203,17 @@ struct SettingsWindow {
     std::vector<Entry> entries;
     std::optional<size_t> current; // The entry on screen, or nothing for Home.
     bool advanced = false;
-    std::wstring notice; // About the entry as a whole. Modules keep their own.
-    struct HomeCard { ToggleSwitch enabled; TextBlock status; };
+    std::optional<std::pair<size_t, std::string>> section; // The module and path of the section that has the page to itself.
+    double overview_offset = 0; // Where the page that links to it was scrolled to.
+    std::wstring query; // What the search box says.
+    std::vector<std::pair<size_t, StackPanel>> results; // The modules on the page while searching.
+    TextBlock no_results{nullptr};
+    Notice notice; // About the entry as a whole. Modules keep their own.
+    ULONGLONG told_at = 0; // When the notice said that something worked.
+    std::optional<StatusLine> footer;
+    struct HomeCard { ToggleSwitch enabled; StatusLine status; };
     std::vector<HomeCard> home_cards;
+    std::vector<std::pair<ModulePage*, ToggleSwitch>> member_switches; // Of a combined entry, on its Advanced page.
     std::map<std::wstring, EngineStatus> engine_status;
     bool engine_paused = false;
     bool rendering = false;
@@ -225,7 +280,8 @@ struct SettingsWindow {
                 page.committed = settings_snapshot(page.draft);
                 page.yaml_text = page.committed_yaml = stored.value("yaml", "");
             } catch (const std::exception& error) {
-                page.notice = L"Could not load saved settings. " + wide(error.what());
+                page.damaged = true;
+                page.notice = {L"Could not load saved settings. " + wide(error.what()), true};
             }
             page.collapsed = Json::object();
             try {
@@ -236,17 +292,14 @@ struct SettingsWindow {
             } catch (const std::exception&) {} // Section memory is independent of the settings snapshot.
         }
 
-        view = Markup::XamlReader::Load(label(read_file(root / L"settings.xaml"))).as<FrameworkElement>();
+        view = Markup::XamlReader::Load(label(read_file(root / L"ui/settings.xaml"))).as<FrameworkElement>();
         window.Title(label(catalog.at("name").get<std::string>()));
         set_mica_content(window, view);
+        footer.emplace(named<ContentPresenter>(view, L"StatusMark"), named<TextBlock>(view, L"Status"));
         handle = hwnd(window);
         SetPropW(handle, instance_property.c_str(), reinterpret_cast<HANDLE>(1));
         SetPropW(handle, settings_window_property, reinterpret_cast<HANDLE>(1));
         const auto maximize = window_layout.flag("maximized", false);
-        auto icon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(101));
-        if (!icon) icon = LoadIconW(nullptr, IDI_APPLICATION);
-        SendMessageW(handle, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(icon));
-        SendMessageW(handle, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(icon));
         SetWindowSubclass(handle, message_handler, 1, reinterpret_cast<DWORD_PTR>(this));
         auto navigation = view.as<NavigationView>();
         const bool has_module_navigation = entries.size() > 1;
@@ -254,7 +307,7 @@ struct SettingsWindow {
         navigation.IsPaneToggleButtonVisible(has_module_navigation);
         if (has_module_navigation) {
             // Keep controls near their labels on wide windows. A single module gets the full width.
-            for (auto part : {L"Header", L"Paused", L"Views", L"Fields", L"Footer"}) named<FrameworkElement>(view, part).MaxWidth(1000);
+            for (auto part : {L"Header", L"Paused", L"ViewsRow", L"FieldsArea", L"Footer"}) named<FrameworkElement>(view, part).MaxWidth(1000);
             auto page_host = named<Grid>(view, L"SettingsPage");
             auto page_margin = page_host.Margin();
             auto place_page = [page_host, page_margin](NavigationView const& nav, NavigationViewDisplayMode mode) {
@@ -287,6 +340,7 @@ struct SettingsWindow {
                 place_page(nav, nav.DisplayMode());
             });
             show_startup();
+            refresh_log_item();
             navigation.RegisterPropertyChangedCallback(NavigationView::IsPaneOpenProperty(), [this](auto const& sender, auto&&) {
                 auto nav = sender.template as<NavigationView>();
                 if (remember_pane && nav.IsPaneVisible() && nav.DisplayMode() == NavigationViewDisplayMode::Expanded &&
@@ -326,12 +380,13 @@ struct SettingsWindow {
         if (has_module_navigation) {
             named<Image>(view, L"AppIcon").Source(app_icon(MulDiv(44, GetDpiForWindow(handle), 96)));
             const auto backdrop = catalog.value("backdrop", "");
-            const auto picture = backdrop.empty() ? fs::path() : backdrop == "wallpaper" ? desktop_wallpaper() : root / wide(backdrop);
+            std::vector<fs::path> pictures;
+            if (backdrop == "wallpaper") pictures = desktop_wallpaper();
+            else if (!backdrop.empty()) pictures.push_back(root / wide(backdrop));
             HIGHCONTRASTW contrast{sizeof(contrast)};
             const bool plain = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0) && (contrast.dwFlags & HCF_HIGHCONTRASTON);
-            std::error_code ignored;
-            has_backdrop = !plain && fs::is_regular_file(picture, ignored); // The desktop can be a plain color.
-            if (has_backdrop) show_backdrop(named<Border>(view, L"Backdrop"), picture, [this] {
+            has_backdrop = !plain && !pictures.empty();
+            if (has_backdrop) show_backdrop(named<Border>(view, L"Backdrop"), std::move(pictures), [this] {
                 has_backdrop = false;
                 if (!current) render();
             });
@@ -339,25 +394,49 @@ struct SettingsWindow {
         named<ToggleSwitch>(view, L"EntryEnabled").Toggled([this](auto const& sender, auto&&) {
             if (current) set_enabled(entries[*current], sender.template as<ToggleSwitch>().IsOn());
         });
-        named<Button>(view, L"Resume").Click([this](auto&&, auto&&) { ask_host(host, HostAction::resume_engine); poll(); });
+        named<Button>(view, L"Resume").Click([this](auto&&, auto&&) {
+            if (!ask_host(host, HostAction::resume_engine)) confirm(view.XamlRoot(), L"Could not resume the modules", {}, {}, L"Close");
+            poll();
+        });
         named<SelectorBar>(view, L"Views").SelectionChanged([this](SelectorBar const& bar, auto&&) {
-            const bool wanted = bar.Items().GetAt(1).IsSelected();
+            // The item that was selected before still says that it is.
+            const bool wanted = bar.SelectedItem() == bar.Items().GetAt(1);
             if (advanced == wanted) return;
             notice.clear();
+            clear_search();
             advanced = wanted;
             render();
         });
+        named<AutoSuggestBox>(view, L"Search").TextChanged([this](AutoSuggestBox const& box, auto&&) {
+            const std::wstring next(box.Text());
+            if (next == query) return;
+            const bool same_view = !next.empty() && !query.empty();
+            query = next;
+            if (same_view) show_results();
+            else render();
+        });
+        named<BreadcrumbBar>(view, L"Crumbs").ItemClicked([this](auto&&, BreadcrumbBarItemClickedEventArgs const& event) { if (!event.Index()) go_back(); });
+        Input::KeyboardAccelerator back;
+        back.Key(Windows::System::VirtualKey::Left);
+        back.Modifiers(Windows::System::VirtualKeyModifiers::Menu);
+        back.Invoked([this](auto&&, Input::KeyboardAcceleratorInvokedEventArgs const& event) { event.Handled(go_back()); });
+        view.KeyboardAcceleratorPlacementMode(Input::KeyboardAcceleratorPlacementMode::Hidden);
+        view.KeyboardAccelerators().Append(back);
+        view.AddHandler(UIElement::PointerPressedEvent(), box_value(Input::PointerEventHandler([this](auto&&, Input::PointerRoutedEventArgs const& event) {
+            if (event.GetCurrentPoint(view).Properties().IsXButton1Pressed()) event.Handled(go_back());
+        })), true);
         named<Button>(view, L"Restore").Click([this](auto&&, auto&&) {
             for (auto index : entries[*current].modules) {
                 pages[index].draft = pages[index].defaults;
                 pages[index].yaml_text.clear();
-                pages[index].notice = L"Defaults loaded. Apply to save.";
+                if (pages[index].can_apply()) pages[index].notice = L"Defaults loaded. Apply to save.";
+                else pages[index].notice.clear();
             }
             render();
         });
         named<Button>(view, L"Apply").Click([this](auto&&, auto&&) {
             notice.clear();
-            for (auto index : entries[*current].modules) if (pages[index].changed()) apply(pages[index]);
+            for (auto index : entries[*current].modules) if (pages[index].can_apply()) apply(pages[index]);
         });
         auto quit_item = named<NavigationViewItem>(view, L"Quit");
         const auto quit_caption = L"Quit " + wide(catalog.at("name").get<std::string>());
@@ -365,7 +444,11 @@ struct SettingsWindow {
         ToolTipService::SetToolTip(quit_item, box_value(quit_caption));
         navigation.ItemInvoked([this, quit_item](auto&&, NavigationViewItemInvokedEventArgs const& event) {
             if (event.InvokedItemContainer() == quit_item) quit();
+            else if (event.InvokedItemContainer() == named<NavigationViewItem>(view, L"ShowLog")) show_log();
             else if (event.InvokedItemContainer() == named<NavigationViewItem>(view, L"Startup")) open_startup_menu();
+            else if (event.InvokedItemContainer() == named<NavigationViewItem>(view, L"StartInTray")) {
+                open_choices(L"StartInTray", {L"Off", L"On"}, start_in_tray(), [this](int32_t on) { set_start_in_tray(on); });
+            }
         });
         // The host names the module whose page was asked for.
         auto page = wcsstr(GetCommandLineW(), L"--page ");
@@ -417,25 +500,23 @@ struct SettingsWindow {
     }
 
     void poll() {
+        // Go back to the live status after a moment.
+        if (told_at && GetTickCount64() - told_at > 4000) {
+            told_at = 0;
+            notice.clear();
+        }
         for (auto& page : pages) {
-            // Go back to the live status after a moment.
             if (page.saved_at && GetTickCount64() - page.saved_at > 4000) {
                 page.saved_at = 0;
-                if (page.notice.starts_with(L"Settings saved.")) page.notice.clear();
+                if (page.notice.text.starts_with(L"Settings saved.")) page.notice.clear();
             }
-            try {
-                auto controller = load_json(page.directory / L"controller.json");
-                auto state = controller.value("state", "");
-                const bool enabled = controller.value("enabled", true);
-                page.controller_detail = wide(controller.value("detail", ""));
-                if ((state != page.controller_state || enabled != page.enabled) && state == "stopped") {
-                    page.notice = !page.controller_detail.empty() ? page.controller_detail : enabled ? L"Module stopped." : L"";
-                } else if (state != page.controller_state && (state == "stopping" || state == "running")) {
-                    page.notice.clear();
-                }
-                page.enabled = enabled;
-                page.controller_state = std::move(state);
-            } catch (const std::exception&) {}
+            const auto before = std::pair(page.controller_state, page.enabled);
+            page.read_controller();
+            // The status says what happened.
+            if (!before.first.empty() && before != std::pair(page.controller_state, page.enabled)) {
+                page.notice.clear();
+                if (current && std::ranges::any_of(entries[*current].modules, [&](size_t index) { return &pages[index] == &page; })) notice.clear();
+            }
         }
         DWORD pid = 0;
         GetWindowThreadProcessId(host, &pid);
@@ -455,7 +536,7 @@ struct SettingsWindow {
         refresh_status();
     }
 
-    bool unsaved() const { return !closing && std::ranges::any_of(pages, [](const ModulePage& page) { return page.changed(); }); }
+    bool unsaved() const { return !closing && std::ranges::any_of(pages, [](const ModulePage& page) { return page.changed() || !page.typed.empty(); }); }
     fire_and_forget close_unsaved() {
         if (IsIconic(handle)) ShowWindow(handle, SW_RESTORE);
         if (!co_await confirm(view.XamlRoot(), L"Unsaved settings", L"You have unsaved settings changes. Are you sure you want to discard them?",
@@ -470,7 +551,7 @@ struct SettingsWindow {
             L"Quit", L"Cancel", discard ? ContentDialogButton::Close : ContentDialogButton::Primary)) co_return;
         window_layout.on_message(handle, WM_CLOSE, 0);
         if (!ask_host(host, HostAction::quit)) {
-            MessageBoxW(handle, L"The app did not respond.", label(name).c_str(), MB_ICONERROR);
+            co_await confirm(view.XamlRoot(), L"The app did not respond", {}, {}, L"Close");
             co_return;
         }
         closing = true;
@@ -487,6 +568,8 @@ struct SettingsWindow {
         if (current == entry && !force) return;
         current = entry;
         advanced = false;
+        section.reset();
+        clear_search();
         notice.clear();
         named<SelectorBar>(view, L"Views").Items().GetAt(0).IsSelected(true);
         auto navigation = view.as<NavigationView>();
@@ -494,13 +577,49 @@ struct SettingsWindow {
         render();
         named<ScrollViewer>(view, L"SettingsScroll").ChangeView(nullptr, 0.0, nullptr, true);
     }
+    void clear_search() {
+        query.clear();
+        named<AutoSuggestBox>(view, L"Search").Text(L"");
+    }
+    void open_section(size_t module, const std::string& path) {
+        const auto scroll = named<ScrollViewer>(view, L"SettingsScroll");
+        overview_offset = scroll.VerticalOffset();
+        section = {module, path};
+        render();
+        scroll.UpdateLayout();
+        scroll.ChangeView(nullptr, 0.0, nullptr, true);
+        if (auto link = Input::FocusManager::FindFirstFocusableElement(named<BreadcrumbBar>(view, L"Crumbs")).try_as<Control>()) link.Focus(FocusState::Programmatic);
+    }
+    // Return to the page that links to this section, where the user left it.
+    bool go_back() {
+        if (!section) return false;
+        const auto [module, path] = *std::exchange(section, std::nullopt);
+        render();
+        const auto scroll = named<ScrollViewer>(view, L"SettingsScroll");
+        scroll.UpdateLayout();
+        scroll.ChangeView(nullptr, overview_offset, nullptr, true);
+        for (const auto& item : pages[module].sections) if (item.path == path && item.shown) item.shown.Focus(FocusState::Programmatic);
+        return true;
+    }
+    // Whether each section of the entry's settings gets a page of its own.
+    bool paged(const Entry& entry) const {
+        if (!entry.layout.empty()) return entry.layout == "pages";
+        size_t sections = 0, settings = 0;
+        for (auto index : entry.modules) {
+            const auto& page = pages[index];
+            const auto arranged = page.definition.at("presentation").value("sections", Json::array());
+            sections += arranged.empty() ? std::ranges::count_if(page.defaults, [](const Json& value) { return value.is_object(); }) : arranged.size();
+            settings += count_settings(page.defaults);
+        }
+        return sections >= 3 && settings > 20;
+    }
     bool enabled(const Entry& entry) const {
         return std::ranges::any_of(entry.modules, [&](size_t index) { return pages[index].enabled; });
     }
     void set_enabled(ModulePage& page, bool on) {
         if (page.enabled == on) return;
         if (!ask_host(host, on ? HostAction::enable : HostAction::disable, page.id())) {
-            page.notice = L"Could not change whether the module is enabled.";
+            page.notice = {L"Could not change whether the module is enabled.", true};
         }
     }
     void set_enabled(const Entry& entry, bool on) {
@@ -508,8 +627,7 @@ struct SettingsWindow {
         for (auto index : entry.modules) set_enabled(pages[index], on);
         poll();
     }
-    std::pair<std::wstring, bool> module_status(const ModulePage& page) const;
-    std::pair<std::wstring, bool> entry_status(const Entry& entry) const;
+    Status entry_status(const Entry& entry) const;
 
     void refresh_status();
     void refresh_header();
@@ -524,27 +642,64 @@ struct SettingsWindow {
     void set_startup(Startup mode);
     void show_startup();
     void open_startup_menu();
+    // The log can be opened from every page while something is written to it.
+    bool logging() const {
+        return std::ranges::any_of(pages, [](const auto& page) { return logging_mode(read_worker_preferences(page.directory)) != "off"; });
+    }
+    void refresh_log_item() { named<UIElement>(view, L"ShowLog").Visibility(logging() ? Visibility::Visible : Visibility::Collapsed); }
+    void show_log() {
+        const auto log = log_file(state);
+        if (fs::is_regular_file(log)) ShellExecuteW(handle, L"open", log.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        else confirm(view.XamlRoot(), L"There is no log yet", logging() ? L"Nothing has been logged so far." : L"Turn on debug logging first.", {}, L"Close");
+    }
+    // Whether Settings stays closed when the app starts with Windows. The host reads this.
+    bool start_in_tray() const { return window_layout.flag("startInTray", true); }
+    void set_start_in_tray(bool on) {
+        window_layout.values["startInTray"] = on;
+        if (window_layout.save()) return;
+        window_layout.values["startInTray"] = !on;
+        not_saved({});
+        view.DispatcherQueue().TryEnqueue([this] { render(); });
+    }
+    void not_saved(const hstring& reason) { confirm(view.XamlRoot(), L"Could not save this option", reason, {}, L"Close"); }
+    std::wstring start_in_tray_title() const {
+        return catalog.value("tray", Json::object()).value("icon", "") == "never" ? L"Start hidden" : L"Start in tray";
+    }
+    void open_choices(PCWSTR item, const std::vector<std::wstring>& titles, int32_t current, std::function<void(int32_t)> choose);
     void render_advanced(const Entry& entry, StackPanel panel);
-    void render_fields(ModulePage& page, StackPanel panel);
+    enum class Layout { headings, links };
+    void render_fields(ModulePage& page, StackPanel panel, Layout layout = Layout::headings, const std::string& only = {});
     void refresh_visibility(ModulePage& page);
+    void show_results();
+    enum class Level { page, section, nested };
     UIElement field(ModulePage& page, const Json& schema, Json& value, const Json& defaults, const std::string& path,
-        const std::string& declaration, bool repeat_item = false);
-    FrameworkElement grouping(ModulePage& page, std::string path, std::wstring_view title, StackPanel contents, bool initially_collapsed);
+        const std::string& declaration, Level level, bool repeat_item = false);
+    Expander grouping(ModulePage& page, std::string path, std::wstring_view title, StackPanel contents, bool initially_collapsed, bool search_opens = true);
+    Button section_link(ModulePage& page, SettingsSection& item);
 };
 
-FrameworkElement SettingsWindow::grouping(ModulePage& module, std::string path, std::wstring_view title, StackPanel contents, bool initially_collapsed) {
+static std::wstring setting_title(const ModulePage& page, const Json& schema, const std::string& declaration) {
+    const auto overrides = page.definition.at("presentation").value("fields", Json::object()).value(declaration, Json::object());
+    return wide(overrides.value("name", schema.value("name", schema.at("key").get<std::string>())));
+}
+
+Expander SettingsWindow::grouping(ModulePage& module, std::string path, std::wstring_view title, StackPanel contents, bool initially_collapsed, bool search_opens) {
     Expander section;
     section.Header(box_value(hstring(title)));
     section.Content(contents);
     section.HorizontalAlignment(HorizontalAlignment::Stretch);
     section.HorizontalContentAlignment(HorizontalAlignment::Stretch);
     auto page = &module;
+    if (!query.empty() && search_opens) {
+        section.IsExpanded(true);
+        return section;
+    }
     section.IsExpanded(!page->collapsed.value(path, initially_collapsed));
     auto remember = [page, path, persist = !preview](bool collapsed) {
         try {
             page->collapsed[path] = collapsed;
             if (persist) save_json(page->directory / L"sections.json", page->collapsed);
-        } catch (const std::exception& error) { page->notice = wide(error.what()); }
+        } catch (const std::exception& error) { page->notice = {wide(error.what()), true}; }
     };
     section.Expanding([remember](auto&&, auto&&) { remember(false); });
     section.Collapsed([remember](auto&&, auto&&) { remember(true); });
@@ -597,34 +752,45 @@ void SettingsWindow::refresh_visibility(ModulePage& page) {
         };
         return cached->second = conditions_hold(field.show, true) && conditions_hold(field.hide, false);
     };
+    // Search in a setting and the groups around it. A list is found by what it holds, and shown whole.
+    auto found = [&](const std::string& path) {
+        if (query.empty() || path.find('[') != path.npos) return true;
+        auto contains = [&](const FieldVisibility& field) {
+            return FindStringOrdinal(FIND_FROMSTART, field.text.c_str(), -1, query.c_str(), -1, TRUE) >= 0;
+        };
+        for (auto part = path;; part.resize(part.rfind('.'))) {
+            if (auto field = visibility.find(part); field != visibility.end() && contains(field->second)) return true;
+            if (part.find('.') == part.npos) break;
+        }
+        for (auto field = visibility.lower_bound(path + '['); field != visibility.end() && field->first.starts_with(path + '['); ++field) {
+            if (contains(field->second)) return true;
+        }
+        return false;
+    };
     // A group's descendants sort after its own path, so their visibility is ready first.
     for (auto it = visibility.rbegin(); it != visibility.rend(); ++it) {
         const auto& [path, field] = *it;
         bool visible = shown(shown, path);
-        if (field.group && visible) {
-            visible = false;
-            auto children = field.group.Children();
-            for (uint32_t index = field.has_description ? 1 : 0; index < children.Size(); ++index) {
-                visible = visible || children.GetAt(index).Visibility() == Visibility::Visible;
-            }
-        }
+        if (visible) visible = field.group ? any_visible(field.group, field.has_description) : found(path);
         field.element.Visibility(visible ? Visibility::Visible : Visibility::Collapsed);
     }
+    for (const auto& [element, contents] : page.containers) element.Visibility(any_visible(contents) ? Visibility::Visible : Visibility::Collapsed);
+    for (const auto& item : page.sections) if (item.shown) item.shown.Visibility(item.contents.Visibility());
     refresh_status();
 }
 
 UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& value, const Json& defaults, const std::string& path,
-    const std::string& declaration, bool repeat_item) {
+    const std::string& declaration, Level level, bool repeat_item) {
     const auto& presentation = page.definition.at("presentation");
     auto overrides = presentation.value("fields", Json::object()).value(declaration, Json::object());
     auto title = repeat_item ? L"Item " + std::to_wstring(std::stoull(path.substr(path.rfind('[') + 1)) + 1)
-        : wide(overrides.value("name", schema.value("name", schema.at("key").get<std::string>())));
+        : setting_title(page, schema, declaration);
     auto description = repeat_item ? L"" : wide(overrides.value("description", schema.value("description", "")));
     auto caption = [&] {
         StackPanel panel;
         panel.Spacing(3);
         auto name = heading(title, 15);
-        if (description.empty()) name.FontWeight(Windows::UI::Text::FontWeights::Normal());
+        if (description.empty() || level != Level::nested) name.FontWeight(Windows::UI::Text::FontWeights::Normal());
         panel.Children().Append(name);
         if (!description.empty()) {
             auto detail = paragraph(description);
@@ -641,12 +807,14 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
         if (!value.is_object()) value = merge_defaults(defaults, Json(), true);
         group = StackPanel();
         group.Spacing(6);
-        if (!description.empty()) group.Children().Append(paragraph(description));
+        if (!description.empty()) group.Children().Append(level == Level::page ? secondary(description) : paragraph(description));
         for (const auto& child : schema.at("value")) {
             auto key = child.at("key").get<std::string>();
-            group.Children().Append(field(page, child, value.at(key), defaults.at(key), path + '.' + key, declaration + '.' + key));
+            group.Children().Append(field(page, child, value.at(key), defaults.at(key), path + '.' + key, declaration + '.' + key,
+                level == Level::page ? Level::section : Level::nested));
         }
-        element = grouping(page, path, title, group, false);
+        if (level == Level::page) element = group; // Its heading or link is added later.
+        else element = grouping(page, path, title, group, !repeat_item);
     } else if (defaults.is_array()) {
         StackPanel list;
         list.Spacing(8);
@@ -669,7 +837,7 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
                 auto match = settings_row_index(defaults, value[index], index);
                 fallback = merge_defaults(fallback, defaults[match]);
             }
-            row.Children().Append(field(page, item, value[index], fallback, path + '[' + std::to_string(index) + ']', declaration, true));
+            row.Children().Append(field(page, item, value[index], fallback, path + '[' + std::to_string(index) + ']', declaration, Level::nested, true));
             Button options;
             options.Content(glyph("\xEE\x9C\x92"));
             set_accessible_name(options, L"Item " + std::to_wstring(index + 1) + L" actions");
@@ -704,7 +872,7 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
             value = Json::array(); page.yaml_text.clear(); render();
         }));
         if (!preview) list.Children().Append(list_actions);
-        element = grouping(page, path, title, list, true);
+        element = grouping(page, path, title, list, true, false);
     } else {
         FrameworkElement editor{nullptr};
         auto commit = [this, &page, &value](Json next) {
@@ -724,6 +892,7 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
             control.OffContent(nullptr);
             control.MinWidth(0);
             control.HorizontalAlignment(HorizontalAlignment::Right);
+            control.Margin({0, -4, -12, -4}); // Line the switch up with other controls, which have no space around them.
             control.IsOn(value.is_null() ? false : value.get<bool>());
             control.Toggled([commit](auto const& sender, auto&&) { commit(sender.template as<ToggleSwitch>().IsOn()); });
             editor = control;
@@ -898,9 +1067,9 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
                     return 1;
                 }, reinterpret_cast<LPARAM>(&fonts), 0);
                 ReleaseDC(nullptr, dc);
-                auto items = single_threaded_vector<hstring>();
+                auto items = single_threaded_vector<Windows::Foundation::IInspectable>(); // ItemsSource fails with a list of strings.
                 for (const auto& font : fonts) {
-                    if (input.empty() || FindStringOrdinal(FIND_FROMSTART, font.c_str(), -1, input.c_str(), -1, TRUE) >= 0) items.Append(hstring(font));
+                    if (input.empty() || FindStringOrdinal(FIND_FROMSTART, font.c_str(), -1, input.c_str(), -1, TRUE) >= 0) items.Append(box_value(hstring(font)));
                 }
                 sender.ItemsSource(items);
             });
@@ -992,18 +1161,19 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
                 keys.TextChanged([valid_key, key_name](AutoSuggestBox const& sender, AutoSuggestBoxTextChangedEventArgs const& args) {
                     if (args.Reason() != AutoSuggestionBoxTextChangeReason::UserInput) return;
                     auto query = std::wstring(sender.Text());
-                    auto items = single_threaded_vector<hstring>();
+                    auto items = single_threaded_vector<Windows::Foundation::IInspectable>(); // ItemsSource fails with a list of strings.
                     for (unsigned key = 7; key < 255; ++key) {
                         if (!valid_key(key)) continue;
                         auto name = key_name(key);
                         auto code = std::to_wstring(key);
                         if (query.empty() || code.starts_with(query) || FindStringOrdinal(FIND_FROMSTART, name.c_str(), -1, query.c_str(), -1, TRUE) >= 0) {
-                            items.Append(hstring(name + L" (" + code + L")"));
+                            items.Append(box_value(hstring(name + L" (" + code + L")")));
                         }
                     }
                     sender.ItemsSource(items);
                 });
                 auto error = paragraph(L"");
+                error.Foreground(theme_brush(L"SystemFillColorCriticalBrush"));
                 contents.Children().Append(keys);
                 contents.Children().Append(error);
                 dialog.Content(contents);
@@ -1030,7 +1200,7 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
                     }
                 });
                 try { co_await dialog.ShowAsync(); }
-                catch (const hresult_error& error) { page.notice = error.message(); refresh_status(); }
+                catch (const hresult_error& error) { page.notice = {error.message(), true}; refresh_status(); }
             });
             menu.Items().Append(manual);
             MenuFlyoutItem clear;
@@ -1064,7 +1234,7 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
                     try {
                         auto paths = pick(handle, format == "folderPath", false);
                         if (!paths.empty()) control.Text(paths.front().wstring());
-                    } catch (const hresult_error& error) { page.notice = error.message(); refresh_status(); }
+                    } catch (const hresult_error& error) { page.notice = {error.message(), true}; refresh_status(); }
                 });
                 controls.Children().Append(control);
                 Grid::SetColumn(choose, 1);
@@ -1080,10 +1250,14 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
         right.Width({2.5, GridUnitType::Star});
         row.ColumnDefinitions().Append(left);
         row.ColumnDefinitions().Append(right);
-        row.RowDefinitions().Append(RowDefinition());
-        row.RowDefinitions().Append(RowDefinition());
+        for (int index = 0; index < 2; ++index) {
+            RowDefinition line;
+            line.Height({0, GridUnitType::Auto});
+            row.RowDefinitions().Append(line);
+        }
         row.ColumnSpacing(10);
         row.Padding({11, 4, 11, 4});
+        if (level != Level::nested) row.Padding({14, 7, 14, 7});
         auto labels = caption();
         labels.VerticalAlignment(VerticalAlignment::Center);
         row.Children().Append(labels);
@@ -1092,6 +1266,7 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
         if (preview) {
             ContentControl read_only;
             read_only.HorizontalContentAlignment(HorizontalAlignment::Stretch);
+            read_only.VerticalAlignment(VerticalAlignment::Center);
             read_only.Content(editor);
             read_only.IsEnabled(false);
             editor = read_only;
@@ -1103,66 +1278,54 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
             Grid::SetColumn(editor, narrow ? 0 : 1);
             Grid::SetColumnSpan(editor, narrow ? 2 : 1);
             Grid::SetColumnSpan(labels, narrow ? 2 : 1);
+            labels.Margin({0, 0, 0, narrow ? 6.0 : 0.0});
         };
-        if (preview) {
-            // Keep the auto-sized dialog from changing its own width during layout.
-            arrange_row(true);
-        } else {
-            row.SizeChanged([arrange_row](auto&&, SizeChangedEventArgs const& event) {
-                arrange_row(event.NewSize().Width < 420);
-            });
-        }
+        row.SizeChanged([arrange_row](auto&&, SizeChangedEventArgs const& event) {
+            arrange_row(event.NewSize().Width < 420);
+        });
         MenuFlyout reset_menu;
         MenuFlyoutItem reset;
         reset.Text(L"Restore default");
         reset.Click([this, &page, &value, defaults](auto&&, auto&&) { value = defaults; page.yaml_text.clear(); render(); });
         reset_menu.Items().Append(reset);
         if (!preview) row.ContextFlyout(reset_menu);
-        element = row;
+        if (level == Level::nested) element = row;
+        else {
+            row.VerticalAlignment(VerticalAlignment::Center);
+            element = card(row);
+            element.MinHeight(48); // As tall as an Expander.
+        }
     }
 
     page.visibility.emplace(path, FieldVisibility{element, group, schema.value("showIf", Json::object()),
-        schema.value("hideIf", Json::object()), defaults.is_structured() ? Json() : defaults, !description.empty()});
+        schema.value("hideIf", Json::object()), defaults.is_structured() ? Json() : defaults, !description.empty(), title + L'\n' + description});
     return element;
 }
 
-std::pair<std::wstring, bool> SettingsWindow::module_status(const ModulePage& page) const {
-    if (page.controller_state == "stopping") return {L"Stopping…", false};
-    if (!page.enabled) return {L"Off", false};
-    if (page.injected && engine_paused) return {L"Paused", true};
-    if (page.controller_state == "stopped") return {page.controller_detail.empty() ? L"Stopped" : page.controller_detail, true};
-    auto found = engine_status.find(wide(page.id()));
-    if (found != engine_status.end() && !found->second.task.empty()) return {found->second.task, false};
-    if (page.own_process) return {page.controller_state == "running" ? L"Running" : L"Starting…", false};
-    if (found != engine_status.end()) {
-        const auto& status = found->second;
-        const auto where = status.images.size() == 1 ? *status.images.begin() : std::to_wstring(status.images.size()) + L" programs";
-        if (status.processes == 1) return {L"Running in " + where, false};
-        if (status.processes) return {L"Running in " + where + L" (" + std::to_wstring(status.processes) + L" processes)", false};
-    }
-    if (!page.unreachable.empty()) return {page.unreachable, true};
-    auto targets = page.definition.at("targets").get<std::vector<std::string>>();
-    return {L"Waiting for " + (targets.size() == 1 && targets[0].find('*') == std::string::npos ? wide(targets[0]) : L"its programs"), false};
-}
-
 // Report the first problem, or how the members are doing as a whole.
-std::pair<std::wstring, bool> SettingsWindow::entry_status(const Entry& entry) const {
-    if (entry.modules.size() == 1) return module_status(pages[entry.modules.front()]);
+Status SettingsWindow::entry_status(const Entry& entry) const {
+    using enum Status::Kind;
+    if (entry.modules.size() == 1) return pages[entry.modules.front()].status(engine_status, engine_paused);
     size_t on = 0;
-    std::wstring busy;
+    Status pending;
     for (auto index : entry.modules) {
         const auto& page = pages[index];
-        auto [text, problem] = module_status(page);
-        if (problem) return {page.name() + L": " + text, true};
+        auto status = page.status(engine_status, engine_paused);
+        status.text = page.name() + L": " + status.text;
+        if (status.kind >= warning) return status;
         on += page.enabled;
-        if (page.enabled && !text.starts_with(L"Running")) busy = page.name() + L": " + text;
+        if (page.enabled && status.kind != running && status.kind > pending.kind) pending = std::move(status);
     }
-    if (!on) return {L"Off", false};
-    if (!busy.empty()) return {busy, false};
-    if (on < entry.modules.size()) return {std::to_wstring(on) + L" of " + std::to_wstring(entry.modules.size()) + L" modules on", false};
-    return {L"Running", false};
+    if (!on) return {off, L"Off"};
+    if (pending.kind != none) return pending;
+    if (on < entry.modules.size()) return {running, std::to_wstring(on) + L" of " + std::to_wstring(entry.modules.size()) + L" modules on"};
+    return {running, L"Running"};
 }
-
+static Status notice_of(const Entry& entry, const ModulePage& page) {
+    auto status = page.notice.status();
+    if (entry.modules.size() > 1) status.text = page.name() + L": " + status.text;
+    return status;
+}
 void SettingsWindow::refresh_status() {
     if (preview) return;
     named<InfoBar>(view, L"Paused").IsOpen(engine_paused);
@@ -1173,37 +1336,58 @@ void SettingsWindow::refresh_status() {
         control.IsOn(enabled(entry));
         control.IsEnabled(!stopping(entry));
     };
-    auto message = named<TextBlock>(view, L"Status");
     if (!current) {
         for (size_t index = 0; index < home_cards.size(); ++index) {
             show(entries[index], home_cards[index].enabled);
-            auto [text, problem] = entry_status(entries[index]);
-            auto status = home_cards[index].status;
-            if (status.Text() == text) continue;
-            status.Text(text);
-            status.Foreground(theme_brush(problem ? L"SystemFillColorCriticalBrush" : L"TextFillColorSecondaryBrush"));
-            ToolTipService::SetToolTip(status, box_value(text));
+            auto status = entry_status(entries[index]);
+            for (auto member : entries[index].modules) if (pages[member].notice.failed) status = notice_of(entries[index], pages[member]);
+            home_cards[index].status.show(status);
         }
         return;
     }
     const auto& entry = entries[*current];
     show(entry, named<ToggleSwitch>(view, L"EntryEnabled"));
-    const bool changed = std::ranges::any_of(entry.modules, [&](size_t index) { return pages[index].changed(); });
+    for (const auto& [page, control] : member_switches) {
+        control.IsOn(page->enabled);
+        control.IsEnabled(page->controller_state != "stopping");
+    }
+    const bool changed = std::ranges::any_of(entry.modules, [&](size_t index) { return pages[index].can_apply(); });
     auto apply_button = named<Button>(view, L"Apply");
     apply_button.IsEnabled(changed);
     apply_button.Visibility(changed || !advanced ? Visibility::Visible : Visibility::Collapsed);
-    if (!notice.empty()) { message.Text(notice); return; }
-    for (auto index : entry.modules) if (const auto& page = pages[index]; !page.notice.empty()) {
-        message.Text(entry.modules.size() > 1 ? page.name() + L": " + page.notice : page.notice);
-        return;
+    for (auto index : entry.modules) {
+        auto& page = pages[index];
+        if (std::ranges::none_of(page.sections, [](const auto& item) { return bool(item.unsaved); })) continue;
+        const auto draft = settings_snapshot(page.draft);
+        for (const auto& item : page.sections) if (item.unsaved) {
+            const bool edited = std::ranges::any_of(item.keys, [&](const auto& key) { return draft.value(key, Json()) != page.committed.value(key, Json()); });
+            item.unsaved.Visibility(edited ? Visibility::Visible : Visibility::Collapsed);
+            set_accessible_name(item.shown, item.title + (edited ? L", unsaved changes" : L""));
+        }
     }
-    message.Text(changed ? L"Unsaved changes" : entry_status(entry).first);
+    if (!notice.text.empty()) return footer->show(notice.status());
+    for (auto index : entry.modules) if (!pages[index].notice.text.empty()) return footer->show(notice_of(entry, pages[index]));
+    footer->show(changed ? Status{{}, L"Unsaved changes"} : entry_status(entry));
 }
-
 void SettingsWindow::refresh_header() {
     const auto shown = [](bool visible) { return visible ? Visibility::Visible : Visibility::Collapsed; };
     named<TextBlock>(view, L"ModuleTitle").Text(label(current ? entries[*current].name : catalog.at("name").get<std::string>()));
-    for (auto name : {L"EntryEnabled", L"Views", L"Footer"}) named<UIElement>(view, name).Visibility(shown(current.has_value()));
+    named<UIElement>(view, L"Footer").Visibility(shown(current.has_value()));
+    // A section's page has the way back in place of the title.
+    for (auto name : {L"EntryEnabled", L"ViewsRow"}) named<UIElement>(view, name).Visibility(shown(current && !section));
+    named<UIElement>(view, L"ModuleTitle").Visibility(shown(!section));
+    named<UIElement>(view, L"Search").Visibility(shown(current && !section && !advanced && paged(entries[*current])));
+    auto crumbs = named<BreadcrumbBar>(view, L"Crumbs");
+    auto owner = named<TextBlock>(view, L"SectionOwner");
+    crumbs.Visibility(shown(section.has_value()));
+    owner.Visibility(shown(section && entries[*current].modules.size() > 1));
+    if (section) {
+        const auto& page = pages[section->first];
+        const auto item = std::ranges::find(page.sections, section->second, &SettingsSection::path);
+        crumbs.ItemsSource(single_threaded_vector<Windows::Foundation::IInspectable>(
+            {box_value(label(entries[*current].name)), box_value(hstring(item == page.sections.end() ? L"" : item->title))}));
+        owner.Text(page.name());
+    }
     named<Button>(view, L"Restore").Visibility(shown(!advanced));
     // Home introduces the app, so its name is larger and sits on the picture.
     for (auto name : {L"AppIcon", L"Backdrop"}) named<UIElement>(view, name).Visibility(shown(!current && (has_backdrop || name[0] == L'A')));
@@ -1218,12 +1402,18 @@ void SettingsWindow::render() {
     auto panel = named<StackPanel>(view, L"Fields");
     panel.Children().Clear();
     home_cards.clear();
+    member_switches.clear();
+    results.clear();
     if (!current) render_home(panel);
     else if (advanced) render_advanced(entries[*current], panel);
+    else if (section) render_fields(pages[section->first], panel, Layout::links, section->second);
     else {
         const auto& modules = entries[*current].modules;
+        const bool links = query.empty() && paged(entries[*current]);
         for (auto index : modules) {
             auto& page = pages[index];
+            StackPanel part;
+            part.Spacing(6);
             if (modules.size() > 1) {
                 StackPanel title;
                 title.Orientation(Orientation::Horizontal);
@@ -1235,17 +1425,35 @@ void SettingsWindow::render() {
                 if (auto image = page.definition.value("icon", ""); !image.empty()) show_image(icon, root / wide(image));
                 title.Children().Append(icon);
                 title.Children().Append(heading(page.name(), 20));
-                panel.Children().Append(title);
+                part.Children().Append(title);
             }
-            StackPanel section;
-            section.Spacing(6);
-            render_fields(page, section);
-            panel.Children().Append(section);
+            StackPanel settings;
+            settings.Spacing(6);
+            render_fields(page, settings, links ? Layout::links : Layout::headings);
+            part.Children().Append(settings);
+            panel.Children().Append(part);
+            if (!query.empty()) results.emplace_back(index, part);
+        }
+        if (!query.empty()) {
+            no_results = paragraph(L"No settings found.");
+            panel.Children().Append(no_results);
+            show_results();
         }
     }
     refresh_status();
 }
 
+// Keep the settings that match the search.
+void SettingsWindow::show_results() {
+    bool any = false;
+    for (const auto& [index, part] : results) {
+        refresh_visibility(pages[index]);
+        const bool found = any_visible(part.Children().GetAt(part.Children().Size() - 1).as<StackPanel>());
+        part.Visibility(found ? Visibility::Visible : Visibility::Collapsed);
+        any |= found;
+    }
+    no_results.Visibility(any ? Visibility::Collapsed : Visibility::Visible);
+}
 void SettingsWindow::render_home(StackPanel panel) {
     Grid cards;
     cards.ColumnSpacing(8);
@@ -1290,14 +1498,11 @@ void SettingsWindow::render_home(StackPanel panel) {
         Grid::SetColumn(name, 1);
         title.Children().Append(icon);
         title.Children().Append(name);
-        auto status = paragraph(L"");
-        status.FontSize(12);
-        status.MaxLines(2);
-        status.TextTrimming(TextTrimming::CharacterEllipsis);
+        auto [status_row, status] = status_line(9);
         StackPanel top;
         top.Spacing(3);
         top.Children().Append(title);
-        top.Children().Append(status);
+        top.Children().Append(status_row);
         contents.Children().Append(top);
 
         auto about = wide(entry.description);
@@ -1371,32 +1576,48 @@ void SettingsWindow::set_startup(Startup mode) {
     try { startup_task().set(mode, handle); }
     catch (const hresult_error& error) {
         if (error.code() == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return;
-        MessageBoxW(handle, (L"Could not save this option. " + error.message()).c_str(), window.Title().c_str(), MB_ICONERROR);
+        not_saved(error.message());
     }
 }
 
 void SettingsWindow::show_startup() {
-    const auto title = startup_modes()[startup_mode()].title;
+    const auto mode = startup_mode();
+    const auto title = startup_modes()[mode].title;
     named<TextBlock>(view, L"StartupMode").Text(title);
     set_accessible_name(named<NavigationViewItem>(view, L"Startup"), L"Run at startup: " + title);
+
+    const std::wstring tray = start_in_tray() ? L"On" : L"Off";
+    auto item = named<NavigationViewItem>(view, L"StartInTray");
+    item.IsEnabled(mode); // It only matters when the app starts with Windows.
+    named<TextBlock>(view, L"StartInTrayTitle").Text(start_in_tray_title());
+    named<TextBlock>(view, L"StartInTrayMode").Text(tray);
+    ToolTipService::SetToolTip(item, box_value(start_in_tray_title()));
+    set_accessible_name(item, start_in_tray_title() + L": " + tray);
 }
 
 void SettingsWindow::open_startup_menu() {
+    std::vector<std::wstring> titles;
+    for (const auto& choice : startup_modes()) titles.push_back(choice.title);
+    open_choices(L"Startup", titles, startup_mode(), [this](int32_t index) {
+        if (const auto mode = startup_modes()[index].mode; mode != startup_task().current()) set_startup(mode);
+    });
+}
+
+// The menu of an option at the bottom of the sidebar.
+void SettingsWindow::open_choices(PCWSTR item, const std::vector<std::wstring>& titles, int32_t current, std::function<void(int32_t)> choose) {
     MenuFlyout menu;
-    const auto modes = startup_modes();
-    const auto current = startup_mode();
-    for (int32_t index = 0; index < static_cast<int32_t>(modes.size()); ++index) {
+    for (int32_t index = 0; index < static_cast<int32_t>(titles.size()); ++index) {
         RadioMenuFlyoutItem choice;
-        choice.Text(modes[index].title);
+        choice.Text(titles[index]);
         choice.IsChecked(index == current);
-        choice.Click([this, mode = modes[index].mode](auto&&, auto&&) {
-            if (mode != startup_task().current()) set_startup(mode);
+        choice.Click([this, choose, index](auto&&, auto&&) {
+            choose(index);
             show_startup();
         });
         menu.Items().Append(choice);
     }
     menu.Placement(Primitives::FlyoutPlacementMode::TopEdgeAlignedRight);
-    menu.ShowAt(named<NavigationViewItem>(view, L"Startup"));
+    menu.ShowAt(named<NavigationViewItem>(view, item));
 }
 
 // Windhawk's Advanced tab for a mod. Combined modules share one set of options.
@@ -1438,7 +1659,7 @@ void SettingsWindow::render_advanced(const Entry& entry, StackPanel panel) {
         set_accessible_name(control, name);
         return control;
     };
-    auto tell = [this](std::wstring text) { notice = std::move(text); refresh_status(); };
+    auto tell = [this](Notice said) { told_at = said.failed ? 0 : GetTickCount64(); notice = std::move(said); refresh_status(); };
     auto about = [](const ModulePage& page) {
         const auto metadata = page.definition.value("metadata", Json::object());
         auto text = wide(page.id()) + L" · version " + wide(metadata.value("version", "1.0"));
@@ -1447,43 +1668,45 @@ void SettingsWindow::render_advanced(const Entry& entry, StackPanel panel) {
     };
     auto restart = [&](ModulePage& page) {
         auto control = button(L"Restart", [this, &page, tell] {
-            if (!ask_host(host, HostAction::restart, page.id())) tell(page.enabled ? L"Could not restart the module." : L"Turn the module on before restarting it.");
+            if (!ask_host(host, HostAction::restart, page.id())) tell(page.enabled ? Notice(L"Could not restart the module.", true) : L"Turn the module on before restarting it.");
             else poll();
         });
         set_accessible_name(control, L"Restart " + page.name());
         return control;
     };
-    auto show_log = [&](ModulePage& page) -> FrameworkElement {
-        if (!page.own_process) return nullptr;
-        auto control = button(L"Show log output", [this, &page, tell] {
-            auto log = page.directory / L"worker.log";
-            if (!fs::is_regular_file(log)) tell(L"There is no log yet. Turn on debug logging first.");
-            else ShellExecuteW(handle, L"open", log.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-        });
-        set_accessible_name(control, L"Show log output of " + page.name());
-        return control;
-    };
+
 
     auto settings_text = [&] {
         for (auto page : members) {
             auto box = text_area(L"Settings of " + page->name() + L" as JSON");
             box.FontFamily(Media::FontFamily(L"Consolas"));
-            auto save = button(L"Save", [this, page, box, tell] {
+            auto kept = std::make_shared<hstring>(); // What was loaded or saved last.
+            auto save = button(L"Save", [this, page, box, kept, tell] {
                 try {
                     const auto values = unflatten_values(Json::parse(text(box.Text())));
                     page->draft = merge_defaults(page->defaults, settings_from_yaml(values.dump(), page->schema), true);
                     page->yaml_text.clear();
-                } catch (const Json::exception&) { return tell(L"Invalid JSON data"); }
-                catch (const std::exception& error) { return tell(wide(error.what())); }
+                } catch (const Json::exception&) { return tell({L"Invalid JSON data", true}); }
+                catch (const std::exception& error) { return tell({wide(error.what()), true}); }
                 notice.clear();
+                *kept = box.Text();
+                page->typed.erase("json");
                 apply(*page);
             });
-            save.IsEnabled(false);
-            box.TextChanged([save](auto const& sender, auto&&) { save.IsEnabled(!sender.template as<TextBox>().Text().empty()); });
-            auto load = button(L"Load", [page, box] {
+            auto edited = [page, save, kept](const hstring& value) {
+                save.IsEnabled(!value.empty());
+                if (value.empty() || value == *kept) page->typed.erase("json");
+                else page->typed["json"] = value;
+            };
+            if (const auto typed = page->typed.find("json"); typed != page->typed.end()) box.Text(typed->second);
+            edited(box.Text());
+            box.TextChanged([edited](auto const& sender, auto&&) { edited(sender.template as<TextBox>().Text()); });
+            auto load = button(L"Load", [page, box, kept] {
                 Json flat = Json::object();
                 flatten_values(settings_snapshot(page->draft), flat);
                 box.Text(label(flat.dump(2)));
+                *kept = box.Text();
+                page->typed.erase("json");
             });
             StackPanel editor;
             editor.Spacing(8);
@@ -1495,8 +1718,13 @@ void SettingsWindow::render_advanced(const Entry& entry, StackPanel panel) {
 
     if (combined) {
         for (auto page : members) {
-            auto enabled = toggle(L"Turn on " + page->name(), page->enabled, [this, page](bool on) { set_enabled(*page, on); poll(); });
-            row(page->name(), about(*page), buttons({show_log(*page), restart(*page), enabled}));
+            auto enabled = toggle(L"Turn on " + page->name(), page->enabled, [this, page](bool on) {
+                if (page->enabled == on) return; // The switch only caught up with the app's state.
+                set_enabled(*page, on);
+                poll();
+            });
+            member_switches.emplace_back(page, enabled);
+            row(page->name(), about(*page), buttons({restart(*page), enabled}));
         }
         settings_text();
         auto shared = heading(L"All modules", 18);
@@ -1505,29 +1733,34 @@ void SettingsWindow::render_advanced(const Entry& entry, StackPanel panel) {
     }
 
     // Combined modules can still hold different values from before they were combined.
-    const auto& sources = injected.empty() ? members : injected;
-    std::vector<Json> preferences;
-    for (auto page : sources) preferences.push_back(read_worker_preferences(page->directory));
+    std::vector<Json> logged, preferences;
+    for (auto page : members) logged.push_back(read_worker_preferences(page->directory));
+    for (auto page : injected) preferences.push_back(read_worker_preferences(page->directory));
 
     using Modes = std::vector<std::pair<std::string, std::wstring>>;
     const Modes modes{{"off", L"None"}, {"mod", L"Mod logs"}, {"detailed", L"Detailed debug logs"}};
     ComboBox logging;
+    logging.MinWidth(180); // Every choice fits, so the button beside it stays in place.
+    logging.VerticalAlignment(VerticalAlignment::Center);
     set_accessible_name(logging, L"Debug logging");
     for (const auto& [key, title] : modes) {
         logging.Items().Append(box_value(title));
-        if (std::ranges::all_of(preferences, [&](const Json& saved) { return logging_mode(saved) == key; })) {
+        if (std::ranges::all_of(logged, [&](const Json& saved) { return logging_mode(saved) == key; })) {
             logging.SelectedIndex(static_cast<int32_t>(logging.Items().Size() - 1));
         }
     }
-    logging.SelectionChanged([this, members, modes, tell, injected = !injected.empty()](auto const& sender, auto&&) {
+    // After a failed save, the controls go back to what is saved.
+    auto show_saved = [this] { view.DispatcherQueue().TryEnqueue([this] { render(); }); };
+    logging.SelectionChanged([this, members, modes, tell, show_saved](auto const& sender, auto&&) {
         const auto index = sender.template as<ComboBox>().SelectedIndex();
         if (index < 0) return;
         bool saved = true;
         for (auto page : members) saved &= ask_host(host, HostAction::logging, page->id() + ' ' + modes[index].first) != 0;
-        tell(!saved ? L"Could not save this option."
-            : injected && modes[index].first != "off" ? L"Saved. View the logs with a tool such as DebugView." : L"Saved.");
+        refresh_log_item();
+        tell(saved ? L"Saved." : Notice(L"Could not save this option.", true));
+        if (!saved) show_saved();
     });
-    row(L"Debug logging", L"Can be useful for troubleshooting issues with the mod.", buttons({combined ? nullptr : show_log(*members.front()), logging}));
+    row(L"Debug logging", L"Can be useful for troubleshooting issues with the mod.", buttons({button(L"Show log output", [this] { show_log(); }), logging}));
 
     if (!combined) settings_text();
 
@@ -1535,7 +1768,7 @@ void SettingsWindow::render_advanced(const Entry& entry, StackPanel panel) {
         auto save_option = [this, injected, tell](const char* key, Json value) {
             bool saved = true;
             for (auto page : injected) saved &= ask_host(host, HostAction::processes, page->id() + ' ' + Json{{key, value}}.dump()) != 0;
-            tell(saved ? L"Saved." : L"Could not save this option.");
+            tell(saved ? L"Saved." : Notice(L"Could not save this option.", true));
             return saved;
         };
         auto process_list = [&](std::wstring_view title, std::wstring_view detail, const char* key) {
@@ -1554,7 +1787,7 @@ void SettingsWindow::render_advanced(const Entry& entry, StackPanel panel) {
             Button save;
             save.Content(box_value(L"Save"));
             save.IsEnabled(false);
-            auto commit = [box, save, last_saved, save_option, key] {
+            auto commit = [box, save, last_saved, save_option, key, injected] {
                 if (!save.IsEnabled()) return;
                 Json list = Json::array();
                 std::wstring line;
@@ -1574,6 +1807,7 @@ void SettingsWindow::render_advanced(const Entry& entry, StackPanel panel) {
                 *last_saved = kept;
                 box.Text(kept);
                 save.IsEnabled(false);
+                injected.front()->typed.erase(key);
             };
             save.Click([commit](auto&&, auto&&) { commit(); });
             Input::KeyboardAccelerator shortcut;
@@ -1583,14 +1817,18 @@ void SettingsWindow::render_advanced(const Entry& entry, StackPanel panel) {
             shortcut.Invoked([commit](auto&&, Input::KeyboardAcceleratorInvokedEventArgs const& event) { commit(); event.Handled(true); });
             save.KeyboardAccelerators().Append(shortcut);
             set_accessible_name(save, L"Save " + std::wstring(title));
-            box.TextChanged([save, warning, last_saved](auto const& sender, auto&&) {
-                const std::wstring value(sender.template as<TextBox>().Text());
+            auto edited = [save, warning, last_saved, key, owner = injected.front()](const std::wstring& value) {
                 save.IsEnabled(value != *last_saved);
+                if (value == *last_saved) owner->typed.erase(key);
+                else owner->typed[key] = value;
                 std::wstring invalid;
                 for (wchar_t character : std::wstring_view(L"\"/<>|")) if (value.find(character) != value.npos) invalid += (invalid.empty() ? L"" : L" ") + std::wstring(1, character);
                 warning.Text(L"The process list contains invalid characters which will be stripped: " + invalid);
                 warning.Visibility(invalid.empty() ? Visibility::Collapsed : Visibility::Visible);
-            });
+            };
+            if (const auto typed = injected.front()->typed.find(key); typed != injected.front()->typed.end()) box.Text(typed->second);
+            edited(std::wstring(box.Text()));
+            box.TextChanged([edited](auto const& sender, auto&&) { edited(std::wstring(sender.template as<TextBox>().Text())); });
             StackPanel editor;
             editor.Spacing(8);
             editor.Children().Append(box);
@@ -1600,7 +1838,7 @@ void SettingsWindow::render_advanced(const Entry& entry, StackPanel panel) {
         };
         auto option = [&](std::wstring_view title, std::wstring_view detail, const char* key) {
             const bool on = std::ranges::any_of(preferences, [&](const Json& saved) { return saved.value(key, false); });
-            row(title, detail, toggle(title, on, [save_option, key](bool value) { save_option(key, value); }));
+            row(title, detail, toggle(title, on, [save_option, show_saved, key](bool value) { if (!save_option(key, value)) show_saved(); }));
         };
         process_list(L"Custom process inclusion list", L"A custom list of additional executable file names/paths that the mod will target. "
             L"The list is added to the inclusion list that the mod author defined to determine which processes to target. "
@@ -1614,16 +1852,20 @@ void SettingsWindow::render_advanced(const Entry& entry, StackPanel panel) {
     }
     if (!combined) row(L"Restart module", {}, restart(*members.front()));
     if (entries.size() == 1) {
+        auto tray = toggle(start_in_tray_title(), start_in_tray(), [this](bool on) { set_start_in_tray(on); });
+        tray.IsEnabled(startup_mode()); // It only matters when the app starts with Windows.
+        row(start_in_tray_title(), {}, tray);
         ComboBox startup;
         set_accessible_name(startup, L"Run at startup");
         for (const auto& choice : startup_modes()) startup.Items().Append(box_value(choice.title));
         startup.SelectedIndex(startup_mode());
-        startup.SelectionChanged([this](auto const& sender, auto&&) {
+        startup.SelectionChanged([this, tray](auto const& sender, auto&&) {
             auto control = sender.template as<ComboBox>();
             const auto index = control.SelectedIndex();
             if (index < 0 || index == startup_mode()) return;
             set_startup(startup_modes()[index].mode);
             control.SelectedIndex(startup_mode());
+            tray.IsEnabled(startup_mode());
         });
         row(L"Run at startup", {}, startup);
         row(L"Quit " + wide(catalog.at("name").get<std::string>()), {}, button(L"Quit", [this] { quit(); }));
@@ -1636,53 +1878,136 @@ void SettingsWindow::render_advanced(const Entry& entry, StackPanel panel) {
         panel.Children().Append(identity);
     }
 }
-void SettingsWindow::render_fields(ModulePage& page, StackPanel panel) {
+// A card that opens a section on a page of its own.
+Button SettingsWindow::section_link(ModulePage& page, SettingsSection& item) {
+    Grid row;
+    for (auto unit : {GridUnitType::Star, GridUnitType::Auto, GridUnitType::Auto}) {
+        ColumnDefinition column;
+        column.Width({1, unit});
+        row.ColumnDefinitions().Append(column);
+    }
+    row.ColumnSpacing(12);
+    StackPanel texts;
+    texts.Spacing(2);
+    auto title = paragraph(item.title);
+    title.FontSize(15);
+    auto summary = secondary(item.summary);
+    summary.TextWrapping(TextWrapping::NoWrap);
+    summary.TextTrimming(TextTrimming::CharacterEllipsis);
+    texts.Children().Append(title);
+    texts.Children().Append(summary);
+    Shapes::Ellipse unsaved;
+    unsaved.Width(8);
+    unsaved.Height(8);
+    unsaved.Fill(theme_brush(L"AccentFillColorDefaultBrush"));
+    unsaved.Visibility(Visibility::Collapsed);
+    ToolTipService::SetToolTip(unsaved, box_value(L"Unsaved changes"));
+    auto chevron = glyph("\xEE\x9D\xAC");
+    chevron.FontSize(12);
+    Grid::SetColumn(unsaved, 1);
+    Grid::SetColumn(chevron, 2);
+    for (UIElement part : {UIElement(texts), UIElement(unsaved), UIElement(chevron)}) row.Children().Append(part);
+    auto link = button(L"", [this, module = static_cast<size_t>(&page - pages.data()), path = item.path] { open_section(module, path); });
+    link.Content(row);
+    link.Background(theme_brush(L"CardBackgroundFillColorDefaultBrush"));
+    link.BorderBrush(theme_brush(L"CardStrokeColorDefaultBrush"));
+    link.CornerRadius({7, 7, 7, 7});
+    link.Padding({14, 10, 14, 10});
+    link.HorizontalAlignment(HorizontalAlignment::Stretch);
+    link.HorizontalContentAlignment(HorizontalAlignment::Stretch);
+    set_accessible_name(link, item.title);
+    item.unsaved = unsaved;
+    return link;
+}
+
+// Show the settings outside sections first, then each section under a heading or behind a link. Or show only one section.
+void SettingsWindow::render_fields(ModulePage& page, StackPanel panel, Layout layout, const std::string& only) {
     rendering = true;
     page.visibility.clear();
+    page.containers.clear();
+    page.sections.clear();
     panel.Children().Clear();
-    auto build_field = [&](const Json& schema) {
+    auto build_field = [&](const Json& schema, Level level) {
         auto key = schema.at("key").get<std::string>();
-        return field(page, schema, page.draft.at(key), page.defaults.at(key), key, key);
+        return field(page, schema, page.draft.at(key), page.defaults.at(key), key, key, level);
+    };
+    auto add_name = [&](SettingsSection& item, const Json& schema, const std::string& declaration) {
+        item.summary += (item.summary.empty() ? L"" : L", ") + setting_title(page, schema, declaration);
     };
     std::set<std::string> placed;
-    for (const auto& section : page.definition.at("presentation").value("sections", Json::array())) {
-        auto title = section.at("title").get<std::string>();
-        panel.Children().Append(heading(wide(title), 18));
-        for (const auto& definition : section.at("cards")) {
+    for (const auto& arranged : page.definition.at("presentation").value("sections", Json::array())) {
+        const auto title = arranged.at("title").get<std::string>();
+        SettingsSection item{"section:" + title, wide(title)};
+        item.contents.Spacing(6);
+        for (const auto& definition : arranged.at("cards")) {
             StackPanel fields;
+            const auto card_title = definition.value("title", "");
             for (const auto& key : definition.at("fields")) {
                 auto setting = std::ranges::find_if(page.schema, [&](auto const& schema) { return schema.at("key") == key; });
                 if (setting == page.schema.end()) continue;
-                fields.Children().Append(build_field(*setting));
-                placed.insert(key.get<std::string>());
+                fields.Children().Append(build_field(*setting, Level::nested));
+                item.keys.push_back(key.get<std::string>());
+                page.visibility.at(item.keys.back()).text += L'\n' + wide(title) + L'\n' + wide(card_title);
+                add_name(item, *setting, item.keys.back());
+                placed.insert(item.keys.back());
             }
-            if (definition.contains("title")) {
-                auto card_title = definition.at("title").get<std::string>();
-                panel.Children().Append(grouping(page, "section:" + title + '/' + card_title, wide(card_title), fields, definition.value("collapsed", true)));
-            } else panel.Children().Append(card(fields));
+            FrameworkElement shown = card_title.empty() ? FrameworkElement(card(fields))
+                : grouping(page, item.path + '/' + card_title, wide(card_title), fields, definition.value("collapsed", true));
+            item.contents.Children().Append(shown);
+            page.containers.emplace_back(shown, fields);
         }
+        page.containers.emplace_back(item.contents, item.contents);
+        page.sections.push_back(std::move(item));
     }
+    StackPanel loose;
+    loose.Spacing(6);
+    SettingsSection all{"*", L"All settings", {}, loose};
     for (const auto& schema : page.schema) {
         const auto key = schema.at("key").get<std::string>();
         if (placed.contains(key)) continue;
-        auto control = build_field(schema);
-        if (control.try_as<Expander>()) panel.Children().Append(control);
-        else { StackPanel fields; fields.Children().Append(control); panel.Children().Append(card(fields)); }
+        auto control = build_field(schema, Level::page);
+        if (page.defaults.at(key).is_object()) {
+            SettingsSection item{key, setting_title(page, schema, key), {}, control.as<StackPanel>(), {key}};
+            for (const auto& child : schema.at("value")) add_name(item, child, key + '.' + child.at("key").get<std::string>());
+            page.sections.push_back(std::move(item));
+        } else {
+            loose.Children().Append(control);
+            all.keys.push_back(key);
+            add_name(all, schema, key);
+        }
     }
-    if (page.schema.empty()) panel.Children().Append(paragraph(L"This module has no settings."));
+    page.containers.emplace_back(loose, loose);
+    // Keep a mod without groups from pushing the next one's links down the page.
+    if (layout == Layout::links && page.sections.empty() && all.keys.size() > 3 && entries[*current].modules.size() > 1) page.sections.push_back(std::move(all));
+    else if (only.empty() && !all.keys.empty()) panel.Children().Append(loose);
+    for (auto& item : page.sections) {
+        if (!only.empty()) {
+            if (item.path == only) panel.Children().Append(item.contents);
+            continue;
+        }
+        if (layout == Layout::links) item.shown = section_link(page, item);
+        else {
+            auto expander = grouping(page, item.path, item.title, item.contents, false);
+            expander.Style(heading_style());
+            if (panel.Children().Size()) expander.Margin({0, 8, 0, 0});
+            item.shown = expander;
+        }
+        panel.Children().Append(item.shown);
+    }
+    if (page.schema.empty() && query.empty()) panel.Children().Append(paragraph(L"This module has no settings."));
     rendering = false;
     refresh_visibility(page);
 }
-
 void SettingsWindow::apply(ModulePage& page) {
     try {
         page.commit();
         auto result = ask_host(host, HostAction::apply, page.id());
-        page.notice = result == 5 ? L"Settings saved." : result == 2 ? L"Settings saved. The module is off."
+        const bool done = result == 5 || result == 2;
+        page.notice = {result == 5 ? L"Settings saved." : result == 2 ? L"Settings saved. The module is off."
             : result == 4 ? L"Settings saved, but the module could not use them. " + wide(load_json(page.directory / L"controller.json").value("detail", ""))
-            : L"Settings saved, but the app did not respond.";
-        page.saved_at = result == 5 || result == 2 ? GetTickCount64() : 0;
-    } catch (const std::exception& error) { page.notice = L"Could not save settings. " + wide(error.what()); }
+            : L"Settings saved, but the app did not respond.", !done};
+        page.saved_at = done ? GetTickCount64() : 0;
+    } catch (const std::exception& error) { page.notice = {L"Could not save settings. " + wide(error.what()), true}; }
     refresh_status();
 }
 
@@ -1696,15 +2021,16 @@ fire_and_forget SettingsWindow::edit_yaml(ModulePage& page) {
     StackPanel contents;
     contents.Spacing(8);
     TextBox editor;
+    editor.AcceptsReturn(true); // Before the text, which is cut off after its first line otherwise.
     editor.Text(label(source));
     editor.MinHeight(310);
     editor.MaxHeight(450);
-    editor.AcceptsReturn(true);
     editor.Padding({8, 6, 8, 6});
     editor.FontFamily(Media::FontFamily(L"Consolas"));
     ScrollViewer::SetVerticalScrollBarVisibility(editor, ScrollBarVisibility::Auto);
     set_accessible_name(editor, L"YAML settings");
     TextBlock error = paragraph(L"");
+    error.Foreground(theme_brush(L"SystemFillColorCriticalBrush"));
     contents.Children().Append(editor);
     contents.Children().Append(error);
     dialog.Content(contents);
@@ -1721,7 +2047,7 @@ fire_and_forget SettingsWindow::edit_yaml(ModulePage& page) {
         }
     });
     try { co_await dialog.ShowAsync(); }
-    catch (const hresult_error& error) { page.notice = error.message(); refresh_status(); }
+    catch (const hresult_error& error) { page.notice = {error.message(), true}; refresh_status(); }
 }
 
 #ifdef WINDSTRAP_BUNDLER
@@ -1732,7 +2058,8 @@ std::shared_ptr<void> preview_settings(StackPanel target, Json module) {
 }
 #else
 void show_application() {
-    static SettingsWindow application;
+    if (wcsstr(GetCommandLineW(), L" --progress")) static ProgressWindow progress;
+    else static SettingsWindow application;
 }
 #endif
 }  // namespace kit::ui

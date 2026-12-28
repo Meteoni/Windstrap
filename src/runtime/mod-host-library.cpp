@@ -9,20 +9,20 @@
 using namespace kit;
 
 static fs::path state, engine;
-static std::wstring library, label;
+static std::wstring library;
 static HWND host;
-static bool at_top = false;
+static Json menu;
 
 __declspec(dllexport) int mod_not_loaded() { return mod_not_loaded_code; }
 
 // The engine only writes to the debug output while logging is on, so quiet mods never create a log.
-static void WINAPI write_log(PCWSTR text) {
-    OutputDebugStringW(text);
+static void WINAPI log_message(PCWSTR text) {
     try {
-        static const Handle file = open_worker_log(state);
-        std::wstring_view line(text);
-        while (line.ends_with(L'\n')) line.remove_suffix(1);
-        append_worker_log(file.get(), utf8(line));
+        auto line = utf8(text);
+        // Messages of the engine itself don't say which mod they are about.
+        const auto name = "[" + utf8(state.filename().native()) + "] ";
+        if (!line.starts_with("[WH] " + name)) line.insert(0, name);
+        write_log(state.parent_path(), line);
     } catch (const std::exception&) {}
 }
 
@@ -43,12 +43,12 @@ static void CALLBACK library_loaded(ULONG reason, const LoadedLibrary* loaded, v
     if (reason != is_loaded) return;
     auto text = [](const UNICODE_STRING& value) { return std::wstring_view(value.Buffer, value.Length / sizeof(wchar_t)); };
     try {
-        if (same_path(text(*loaded->path), engine.native())) redirect_import(loaded->image, "OutputDebugStringW", reinterpret_cast<void*>(write_log));
-        else if (host && same_path(text(*loaded->name), library)) TrayMenu::attach(loaded->image, state.filename().native(), host, label, at_top);
+        if (same_path(text(*loaded->path), engine.native())) redirect_import(loaded->image, "OutputDebugStringW", reinterpret_cast<void*>(log_message));
+        else if (host && same_path(text(*loaded->name), library)) TrayMenu::attach(loaded->image, state.filename().native(), host, menu);
     } catch (const std::exception& error) { OutputDebugStringA(error.what()); }
 }
 
-// ModHost.exe -windhawk-tool-mod <id> -tool-mod <id> <state directory> <mod library> [<host window> <Settings label> <top|bottom>]
+// ModHost.exe -windhawk-tool-mod <id> -tool-mod <id> <state directory> <mod library> [<host window> <items to add to its tray menu>]
 BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, void*) {
     if (reason != DLL_PROCESS_ATTACH) return TRUE;
     int count = 0;
@@ -56,10 +56,9 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, void*) {
     if (!arguments || count < 7) return TRUE;
     state = arguments[5];
     library = arguments[6];
-    if (count == 10) {
+    if (count == 9) {
         host = reinterpret_cast<HWND>(std::stoull(arguments[7]));
-        label = arguments[8];
-        at_top = arguments[9] == std::wstring_view(L"top");
+        menu = Json::parse(utf8(arguments[8]));
     }
     LocalFree(arguments);
     wchar_t path[32768];

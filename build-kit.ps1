@@ -25,7 +25,7 @@ if ($legacyLayout -and $Target -in 'All','Bundler' -and (Test-Path -LiteralPath 
 }
 $app = if ($legacyLayout) { $dist } else { Join-Path $dist 'app' }
 $bundlerEntry = "$build/native/BundlerEntry-standard/Windstrap.exe"
-$kitItems = @('Windstrap.exe','Windstrap.pri','bundler.xaml','Bundle.exe','authoring','runtime','engine','templates','licenses')
+$kitItems = @('Windstrap.exe','Windstrap.pri','bundler.xaml','Bundle.exe','ui','authoring','runtime','engine','templates','licenses')
 $upstream = '1b0004cf9099d13b8020672d6130d4809e914a84'
 New-Item -ItemType Directory -Force $deps, $nuget, "$deps/include", $app | Out-Null
 
@@ -207,12 +207,17 @@ if ($Target -ne 'Runtime') {
         Invoke-Checked "$nuget/microsoft.windows.cppwinrt.2.0.250303.1/bin/cppwinrt.exe" (@('-input','local') + $winmd + @('-output',"$deps/projections"))
     }
 
+    # The parts of the Windows App SDK that nothing here uses: AI, which is a third of its size, widgets, push notifications,
+    # installing the SDK itself, and the metadata that only compilers read.
+    $unused = '^(onnxruntime|DirectML|workloads|NPUDetect|Microsoft\.Windows\.(AI|Workloads|Private\.Workloads|SemanticSearch|Widgets))\b|^onnxruntime_|' +
+        '^PushNotificationsLongRunningTask\b|DeploymentExtensions\.|\.winmd$'
+
     # Convert WinAppSDK's app-local activation declarations from the pinned framework MSIX.
     [xml]$packageManifest = Get-Content -Raw -LiteralPath "$payload/AppxManifest.xml"
     $activation = [ordered]@{}
     foreach ($extension in $packageManifest.Package.Extensions.Extension) {
         foreach ($server in $extension.InProcessServer) {
-            if (!$server) { continue }
+            if (!$server -or $server.Path -match $unused) { continue }
             $path = [string]$server.Path
             if (!$activation.Contains($path)) { $activation[$path] = [System.Collections.Generic.List[string]]::new() }
             foreach ($class in $server.ActivatableClass) {
@@ -220,7 +225,7 @@ if ($Target -ne 'Runtime') {
             }
         }
         foreach ($proxy in $extension.ProxyStub) {
-            if (!$proxy -or $proxy.Path -in 'PushNotificationsLongRunningTask.ProxyStub.dll','Microsoft.Windows.Widgets.dll') { continue }
+            if (!$proxy -or $proxy.Path -match $unused) { continue }
             $path = [string]$proxy.Path
             if (!$activation.Contains($path)) { $activation[$path] = [System.Collections.Generic.List[string]]::new() }
             $activation[$path].Add("<asmv3:comClass clsid=`"{$($proxy.ClassId.Trim('{}'))}`"/>")
@@ -256,7 +261,7 @@ $($files -join "`n")
     if ($Target -in 'All','Bundler') {
         Invoke-Checked $msbuild @("$root/src/ui/Kit.vcxproj", '-m', '-v:minimal', '/p:Configuration=Release', '/p:Platform=x64',
             '/p:KitApp=BundlerEntry', '/p:Privilege=standard')
-        $variants += @{App='Bundler'; Privilege='standard'; Destination=$app; Binary='Windstrap.exe'; Xaml='bundler.xaml'}
+        $variants += @{App='Bundler'; Privilege='standard'; Destination="$app/ui"; Binary='Windstrap.exe'; Xaml='bundler.xaml'}
     }
     if ($Target -in 'All','Launcher') {
         foreach ($mode in 'standard','administrator') {
@@ -269,9 +274,12 @@ $($files -join "`n")
             "/p:KitApp=$($variant.App)", "/p:Privilege=$($variant.Privilege)")
         $destination = $variant.Destination
         New-Item -ItemType Directory -Force $destination | Out-Null
+        # Left by builds from before these files were excluded.
+        Get-ChildItem -LiteralPath $destination -File | Where-Object Name -Match $unused | Remove-Item
+        Remove-Item -LiteralPath "$destination/NpuDetect" -Recurse -ErrorAction Ignore
         foreach ($file in Get-ChildItem $payload -File -Recurse) {
-            if ($file.FullName -eq "$payload\resources.pri" -or
-                ($file.Extension -notin '.dll','.mui','.png','.winmd','.xaml','.xbf','.pri' -and $file.Name -notlike 'workloads*.json' -and $file.Name -notin 'RestartAgent.exe','Map.html')) { continue }
+            if ($file.FullName -eq "$payload\resources.pri" -or $file.Name -match $unused -or
+                ($file.Extension -notin '.dll','.mui','.png','.xaml','.xbf','.pri' -and $file.Name -notin 'RestartAgent.exe','Map.html')) { continue }
             $relative = $file.FullName.Substring($payload.Length + 1)
             if ($legacyLayout -and $variant.App -eq 'Bundler') { [void]$runtimeItems.Add(($relative -split '\\', 2)[0]) }
             $copy = Join-Path $destination $relative
@@ -348,5 +356,12 @@ if ($Target -in 'All','Bundler') {
             if ([IO.Directory]::Exists($stagingApp)) { [IO.Directory]::Delete($stagingApp) }
             throw
         }
+    }
+    # Left by builds from before the Bundler and its libraries had their own folder.
+    $old = @(Get-ChildItem $payload -File -Recurse | ForEach-Object { $_.FullName.Substring($payload.Length + 1) }) +
+        @($crt | Get-ChildItem -File -Filter '*.dll' | ForEach-Object Name) + 'Windstrap.exe','Windstrap.pri','bundler.xaml'
+    foreach ($file in $old) { Remove-Item -LiteralPath "$dist/app/$file" -ErrorAction Ignore }
+    foreach ($folder in $old | Where-Object { $_ -match '\\' } | ForEach-Object { "$dist/app/$(($_ -split '\\')[0])" } | Sort-Object -Unique) {
+        if ((Test-Path -LiteralPath $folder) -and !(Get-ChildItem -LiteralPath $folder -File -Recurse -Force)) { Remove-Item -LiteralPath $folder -Recurse }
     }
 }

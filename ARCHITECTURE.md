@@ -24,9 +24,10 @@ The generated portable bundle places the Win32 tray host beside its self-contain
 ```text
 Desktop Tools.exe
 app/
-  Desktop Tools.exe
-  Desktop Tools.pri
-  [app-local Windows App Runtime and language resources]
+  ui/
+    Desktop Tools.exe
+    Desktop Tools.pri
+    [app-local Windows App Runtime and language resources]
   runtime/
     ModHost.exe
     ModHost.dll
@@ -51,7 +52,7 @@ Use the project’s immutable app ID to identify its published files when rebund
 
 - The tray host owns the icon, menu, and process job. It starts one `ModHost.exe` for each active tool mod, suspended and with the arguments that Windhawk gives its own tool mod hosts. It lets the engine enter the process before resuming it, so the mod loads first and takes over the entry point. If that didn't happen, the process ends with a code that the host reports.
 - `ModHost.exe` isn't named like Windhawk's hosts, so an installed Windhawk doesn't load its own mods there. The host adds its full path to the inclusion list of each tool mod, and leaves out the names of Windhawk's hosts so that the engine never enters them.
-- `ModHost.dll` starts before the engine enters. It redirects the engine's debug output to the module's log file, and connects the mod's tray menu to Settings. Neither the engine nor the mod is changed.
+- `ModHost.dll` starts before the engine enters. It redirects the engine's debug output to the app's log, and connects the mod's tray menu to Settings. Neither the engine nor the mod is changed.
 - Turning a tool mod off unloads it, which ends its process, as in Windhawk. A process that doesn't end within 6.5 seconds is terminated. A mod that asks to be reloaded for new settings also ends its process, and the host starts it again. The job ends the remaining processes if the host exits unexpectedly.
 - A process that the engine has entered stays with it until the tray host's own process ends, even if the host ends the engine's session and starts another to reach more programs. Quitting therefore turns the tool mods off and waits for them first.
 - Earlier versions of Windstrap ran tool mods in a `Worker.exe` with their storage in `data/<mod ID>`. The host moves it to the engine's storage when the app first starts.
@@ -63,9 +64,11 @@ The tray host loads the engine and drives its global hook session, as Windhawk's
 
 - **Sharing a process with Windhawk or another bundled app.** The patch makes two changes. The per-process session semaphore also includes the engine's module address, so two engines don't block each other. Mods load under an activation context (`mod-imports.manifest`) that binds their `windhawk.dll` import to the engine beside it rather than another one with the same name.
 - **Scope.** The engine only enters the processes that modules name. While a module is on, that includes the programs of modules that are off, because reaching more programs takes a new engine session, and modules that are already loaded can't report their status to it. A program added to an inclusion list while the app runs still takes one. Its app-wide include list overrides its built-in protection of critical processes and games, so a pattern such as `*` never goes in that list. When a module uses a pattern, the app-wide exclude list is emptied instead, which is Windhawk's default behavior with its protections in place.
+- **Windhawk's own programs.** A mod that excludes `windhawk.exe`, `windhawk-ui.exe`, or `windhawk-mod*.exe` also excludes the app's host, Settings, or `ModHost.exe`. A tool mod never excludes `ModHost.exe`, because an exclusion would keep it out of its own process.
 - **App-wide settings.** Windhawk's app-wide inclusion and exclusion lists have no page here, because each module has its own. `InjectIntoCriticalProcesses` follows the modules: it is on while one of them has **Consider inclusion list patterns for critical system processes** turned on. A mod that names a critical process, such as `dwm.exe`, reaches it without that option. Processes of other accounts also need `SeDebugPrivilege`, which the host turns on when it runs as administrator.
 - **Updating a module.** Windows locks a loaded DLL, so each build is installed under a file name that includes its hash. Old ones are removed when the app next starts.
 - **Crashes.** The host watches for the same Explorer crash event as Windhawk's crash monitor. Two crashes within a minute unload all injected mods until the user resumes them.
+- **Symbols.** The engine reports what each mod is doing in its session's registry keys, which Settings reads too. The host is notified when a task changes and only polls while a mod loads symbols. After two seconds it opens the progress window, which is the Settings program started with `--progress`, once Settings is closed and, if the app started with Windows, nothing fills the screen. The engine doesn't say why a mod failed to load, so the host reports a failure when a mod that was loading symbols ends up loaded nowhere. The engine also refuses to try again for a while after a failure, so the host removes those entries from its symbol cache when a module is turned on or restarted.
 - **Architectures.** A mod that loads into other programs is compiled for each architecture its metadata allows, x64 and x86 by default as in Windhawk, plus ARM64 when the project sets `arm64`. The catalog's `libraries` lists the hash of each build. Only the engine folders that a bundle needs are copied into it. `ModHost.exe` is x64, so mods that only run there are built for x64 only. The ARM64 output has been checked by its file headers but not run.
 - **Loading time.** A program can stall for a second or two right after the engine first enters it. Windhawk's own signed engine does the same, and the likely cause is antivirus scanning. It happens again only when the engine restarts, for example because the user adds a program to a module's inclusion list.
 - **Unloading.** Turning a module off unloads its DLL, while the engine stays in the target until the app quits.
@@ -76,16 +79,18 @@ To move to another Windhawk version, run `update-windhawk.ps1` with its tag. It 
 ## Combined modules and settings entry points
 
 - `groups` in a project lists the member mod IDs of each combined module. The members stay separate in every other way. [entries.hpp](src/entries.hpp) turns modules and groups into the items that Home, the sidebar, and the tray menu show. Shared advanced options are written to every member's own preferences.
+- [launcher.cpp](src/ui/launcher.cpp) builds every setting of a module at once and then shows them under headings, behind links, or for one section only. Conditions between settings, unsaved changes, and search therefore work the same in each layout. All members of a combined module share one layout.
 - `WINDSTRAP` is defined and [windstrap_api.h](src/windstrap_api.h) is included only for sources that mention it. Such a mod gets a second DLL without them for the Windhawk export, and the catalog records both hashes.
 - `Windstrap_OpenSettings` finds the tray host by the folder its own DLL was loaded from, then posts it a registered message.
-- `tray.settingsIn` puts Settings in a tool mod's own tray menu. `ModHost.dll` redirects that DLL's imports of `Shell_NotifyIconW` and `TrackPopupMenu(Ex)`, and adds the item only to a menu opened by a click on the mod's icon. Menus that report items by position are left alone. The host hides its own icon while the module's is showing.
+- `tray.menus` adds items to a tool mod's own tray menu. `ModHost.dll` redirects that DLL's imports of `Shell_NotifyIconW` and `TrackPopupMenu(Ex)`, and adds the items only to a menu opened by a click on the mod's icon. Menus that report items by position are left alone. As the menu opens, it asks the host for the state of each item, and the host carries out the chosen one. The mod builds its own items while it runs, so they can't be rearranged.
+- `tray.icon` says when the host shows its own icon. `ModHost.dll` reports whether the module's icon is in the tray, so a `fallback` icon can step aside for it.
 - The host's tray menu follows the dark theme through the same undocumented `uxtheme` function as Windhawk's. Modules draw their own menus as they would in Windhawk. The Bundler's preview ([tray_editor.hpp](src/ui/tray_editor.hpp)) uses the sizes and colors measured from native Windows 11 menus.
 
 ## Privileges
 
 **Standard** uses an `asInvoker` launcher and starts tool mods directly. From normal Explorer it runs without elevation. **Require administrator privileges** uses a `requireAdministrator` launcher, and tool mods inherit its elevation. The option applies to the output, not the bundler, and elevates every bundled module.
 
-**Run at startup** follows PowerToys: one logon task per app and user in Task Scheduler's `Windstrap` folder, with normal or highest privileges. The user chooses, except that an app with this option always gets highest privileges. Windhawk's portable version uses a shortcut in the Startup folder instead, but Windows doesn't start programs that require elevation from there. The task passes `-tray-only`, as Windhawk's shortcut does, so the app doesn't open Settings. Only an elevated process can create or change a task with highest privileges, so an ordinary app runs `schtasks.exe` elevated for that.
+**Run at startup** follows PowerToys: one logon task per app and user in Task Scheduler's `Windstrap` folder, with normal or highest privileges. The user chooses, except that an app with this option always gets highest privileges. Windhawk's portable version uses a shortcut in the Startup folder instead, but Windows doesn't start programs that require elevation from there. The task passes `-tray-only`, as Windhawk's shortcut does, which tells the host that Windows started the app. It then opens Settings only if the user turned **Start in tray** off. That choice is in `data/window.json` rather than in the task, so changing it never needs elevation, and it is kept while the task is off. Only an elevated process can create or change a task with highest privileges, so an ordinary app runs `schtasks.exe` elevated for that.
 
 Explain the choice near any source whose metadata requests a higher-privilege Windhawk host. Honor normal fallbacks when available and preserve explicit author control. Elevated access is expected to cover common elevated-window interactions on the same desktop. Actual UIAccess semantics and behavior that needs them are different. Test behavior and report unsupported cases. Leave separate UIAccess packaging outside the initial two-mode contract.
 

@@ -9,8 +9,12 @@ inline constexpr PCWSTR settings_window_property = L"Windstrap.Settings";
 inline constexpr UINT open_settings_message = WM_APP + 9;
 // Posted by mods and by the settings window's launcher. wParam is the module_key to show, or 0 for Home.
 inline constexpr PCWSTR open_settings_name = L"Windstrap.OpenSettings";
-// Posted from the process of a module that owns the Settings menu item. lParam says whether its icon is in the tray.
+// Posted from the process of a module with its own tray menu. lParam says whether its icon is in the tray.
 inline constexpr PCWSTR module_icon_name = L"Windstrap.ModuleIcon";
+// About an item that the app added to the menu of the module in wParam. LOWORD(lParam) is its index.
+inline constexpr UINT menu_state_message = WM_APP + 14;  // Sent. Returns the flags below.
+inline constexpr UINT menu_choice_message = WM_APP + 15; // Posted, with the flags it was shown with in HIWORD(lParam).
+inline constexpr WORD menu_usable = 1, menu_on = 2;
 enum class HostAction : ULONG_PTR { enable = 1, disable, apply, quit, settings_closed, logging, restart, processes, resume_engine };
 
 inline uint32_t module_key(std::wstring_view id) {

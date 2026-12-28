@@ -29,7 +29,7 @@ inline std::string selection(ComboBox const& control) {
 // Windows 11 menu, so the author arranges what users will see.
 class TrayEditor : public std::enable_shared_from_this<TrayEditor> {
 public:
-    // The app's icon has no ID. The others are modules whose own menu can hold the Settings item.
+    // The app's icon has no ID. The others are modules that have a tray menu, which the app can add items to.
     struct Icon {
         std::string id;
         std::wstring name;
@@ -48,8 +48,6 @@ public:
         stage = Markup::XamlReader::Load(stage_xaml).as<Grid>();
         menu = named<ListView>(stage, L"Menu");
         tray = named<ListView>(stage, L"Icons");
-        owner = draft.value("settingsIn", "");
-        if (!find_icon(owner)) owner.clear();
 
         error.TextWrapping(TextWrapping::Wrap);
         error.Foreground(theme_brush(L"SystemFillColorCriticalBrush"));
@@ -63,7 +61,8 @@ public:
 
         menu.SelectionChanged(on([](TrayEditor& self, auto&&, auto&&) {
             if (self.rendering) return;
-            self.selected = self.menu.SelectedIndex();
+            const int row = self.menu.SelectedIndex();
+            self.selected = row < 0 ? -1 : self.rows[row];
             self.outline_selection();
             self.render_details();
         }));
@@ -71,11 +70,10 @@ public:
         menu.DragItemsStarting(on([](TrayEditor& self, auto&&, DragItemsStartingEventArgs const& event) {
             // The list reports the content of an item instead of the item.
             const auto content = event.Items().GetAt(0);
-            for (uint32_t index = 0; index < self.menu.Items().Size(); ++index) {
-                if (self.menu.Items().GetAt(index).as<ListViewItem>().Content() != content) continue;
-                const auto item = self.owner.empty() ? self.items()[index] : Json{{"action", "settings"}};
-                const auto name = !self.owner.empty() ? self.settings_caption() : item["action"] == "separator" ? L"Separator" : self.caption(item);
-                return self.start_drag(event, {item["action"], static_cast<int>(index), true, name});
+            for (uint32_t row = 0; row < self.menu.Items().Size(); ++row) {
+                if (self.menu.Items().GetAt(row).as<ListViewItem>().Content() != content || self.rows[row] < 0) continue;
+                const auto& item = self.items()[self.rows[row]];
+                return self.start_drag(event, {item.at("action"), self.rows[row], true, item.at("action") == "separator" ? L"Separator" : self.caption(item)});
             }
             event.Cancel(true);
         }));
@@ -84,7 +82,7 @@ public:
         frame.DragOver(on([](TrayEditor& self, auto&&, DragEventArgs const& event) {
             if (!self.dragged) return;
             accept(event, (self.dragged->from_menu ? L"Move " : L"Add ") + self.dragged->name, false);
-            self.show_insertion(self.position(event));
+            self.show_insertion(self.position(event).row);
         }));
         frame.DragLeave(on([](TrayEditor& self, auto&&, auto&&) { self.show_insertion(-1); }));
         frame.Drop(on([](TrayEditor& self, auto&&, DragEventArgs const& event) {
@@ -127,6 +125,12 @@ public:
 
 private:
     using Operation = Windows::ApplicationModel::DataTransfer::DataPackageOperation;
+    // Where an item goes: its index, whether that is above a module's own items, and the row of the picture.
+    struct Place {
+        int index;
+        bool top = false;
+        int row = -1;
+    };
     struct Drag {
         std::string action;
         int index = -1;
@@ -139,7 +143,8 @@ private:
     std::vector<Icon> icons;
     Save save;
     std::string owner; // The icon whose menu is open.
-    int selected = -1;
+    int selected = -1;      // An index into the items of that menu.
+    std::vector<int> rows;  // The item that each row of the picture shows, or -1 for the module's own.
     bool rendering = false;
     std::optional<bool> beside;
     std::optional<Drag> dragged;
@@ -261,12 +266,19 @@ private:
         stage.DispatcherQueue().TryEnqueue([weak = weak_from_this(), change] { if (auto self = weak.lock()) change(*self); });
     }
 
-    Json& items() { return draft.at("items"); }
+    Json& items() {
+        if (owner.empty()) return draft.at("items");
+        auto& added = draft["menus"][owner];
+        if (added.is_null()) added = Json::array();
+        return added;
+    }
+    static bool above(const Json& item) { return item.value("at", "") == "top"; }
+    int count_above() { return static_cast<int>(std::ranges::count_if(items(), above)); }
+    static bool opens_settings(const Json& item) { return item.value("action", "") == "settings"; }
     const Icon* find_icon(const std::string& id) const {
         auto found = std::ranges::find(icons, id, &Icon::id);
         return found == icons.end() ? nullptr : &*found;
     }
-    bool settings_here() const { return !owner.empty() && draft.value("settingsIn", "") == owner; }
     static bool targeted(const std::string& action) { return action == "toggle" || action == "restart"; }
     static std::string tag(Windows::Foundation::IInspectable const& item) {
         auto element = item.try_as<FrameworkElement>();
@@ -276,11 +288,12 @@ private:
         return action == "settings" ? L"Open Settings" : action == "toggle" ? L"Enable / Disable module" : action == "restart" ? L"Restart module"
             : action == "separator" ? L"Separator" : L"Quit app";
     }
-    // Must match TrayHost::menu.
+    // Must match TrayHost::caption.
     std::wstring default_label(const Json& item) const {
         const auto action = item.value("action", ""), id = item.value("module", "");
-        if (action == "settings") return L"Settings";
-        if (action == "quit") return L"Quit";
+        const auto& app = icons.front().name;
+        if (action == "settings") return owner.empty() ? L"Settings" : app + L" settings";
+        if (action == "quit") return owner.empty() ? L"Quit" : L"Quit " + app;
         auto target = std::ranges::find(targets, id, &Choices::value_type::first);
         auto name = target == targets.end() ? wide(id) : target->second;
         return action == "restart" ? L"Restart " + name : name;
@@ -288,10 +301,6 @@ private:
     std::wstring caption(const Json& item) const {
         const auto custom = wide(item.value("label", ""));
         return (item.value("action", "") == "toggle" ? L"Disable " : L"") + (custom.empty() ? default_label(item) : custom);
-    }
-    std::wstring settings_caption() const {
-        const auto custom = wide(draft.value("settingsLabel", ""));
-        return custom.empty() ? icons.front().name + L" settings" : custom;
     }
 
     Media::Brush brush(std::wstring_view name) const {
@@ -346,7 +355,9 @@ private:
         }
         palette.ItemClick(on([](TrayEditor& self, auto&&, ItemClickEventArgs const& event) {
             const auto action = tag(event.ClickedItem());
-            if (!action.empty()) self.drop({action}, self.selected < 0 ? self.menu.Items().Size() : self.selected + 1);
+            if (action.empty()) return;
+            if (self.selected < 0) self.drop({action}, {static_cast<int>(self.items().size())});
+            else self.drop({action}, {self.selected + 1, above(self.items()[self.selected])});
         }));
         palette.DragItemsStarting(on([](TrayEditor& self, auto&&, DragItemsStartingEventArgs const& event) {
             const auto action = tag(event.Items().GetAt(0));
@@ -371,12 +382,11 @@ private:
             ToolTipService::SetToolTip(item, box_value(icon.name));
             item.AllowDrop(true);
             item.DragOver(on([id = icon.id, name = icon.name](TrayEditor& self, auto&&, DragEventArgs const& event) {
-                // Only Settings can live in a module's own menu.
-                if (!self.dragged || (!id.empty() && self.dragged->action != "settings")) return;
+                if (!self.dragged) return;
                 accept(event, (self.dragged->from_menu ? L"Move to " : L"Add to ") + name);
             }));
             item.Drop(on([id = icon.id](TrayEditor& self, auto&&, DragEventArgs const& event) {
-                if (!self.dragged || (!id.empty() && self.dragged->action != "settings")) return;
+                if (!self.dragged) return;
                 event.Handled(true);
                 self.later([id, drag = *self.dragged](TrayEditor& self) { self.drop_on_icon(id, drag); });
             }));
@@ -391,12 +401,14 @@ private:
     void render_menu() {
         rendering = true;
         menu.Items().Clear();
+        rows.clear();
         NONCLIENTMETRICSW metrics{sizeof(metrics)};
         SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0, 96);
         const Media::FontFamily font(metrics.lfMenuFont.lfFaceName);
         const double size = std::abs(metrics.lfMenuFont.lfHeight);
-        // An empty caption is a separator.
-        auto line = [&](const std::wstring& value, std::wstring_view name, bool enabled) {
+        // An empty caption is a separator. Only items of the app can be selected and moved.
+        auto line = [&](const std::wstring& value, int index = -1) {
+            const bool enabled = index >= 0;
             Border row;
             row.BorderThickness({1, 1, 1, 1});
             row.CornerRadius({4, 4, 4, 4});
@@ -421,69 +433,63 @@ private:
             item.Style(stage.Resources().Lookup(box_value(L"MenuItem")).as<Style>());
             item.Content(row);
             item.IsEnabled(enabled);
-            set_accessible_name(item, name);
+            set_accessible_name(item, value.empty() ? L"Separator" : value);
             menu.Items().Append(item);
+            rows.push_back(index);
         };
-        const auto& icon = *find_icon(owner);
-        if (owner.empty()) {
-            for (const auto& item : items()) {
-                const bool separator = item.value("action", "") == "separator";
-                line(separator ? L"" : caption(item), separator ? L"Separator" : caption(item), true);
-            }
-            selected = (std::min)(selected, static_cast<int>(items().size()) - 1);
-        } else {
-            const bool here = settings_here(), top = draft.value("settingsAt", "") == "top";
-            auto known = icon.items;
+        const int count = static_cast<int>(items().size()), top = owner.empty() ? 0 : count_above();
+        auto separates = [&](int index) { return items()[index].value("action", "") == "separator"; };
+        auto show = [&](int from, int to) {
+            for (int index = from; index < to; ++index) line(separates(index) ? L"" : caption(items()[index]), index);
+        };
+        show(0, top);
+        if (!owner.empty()) {
+            auto known = find_icon(owner)->items;
             auto repeated = std::ranges::unique(known, [](const auto& left, const auto& right) { return left.empty() && right.empty(); });
             known.erase(repeated.begin(), repeated.end());
             while (!known.empty() && known.back().empty()) known.pop_back();
             if (known.empty()) known.push_back("…");
-            if (here && top) {
-                line(settings_caption(), settings_caption(), true);
-                line({}, L"Separator", false);
-            }
-            for (const auto& item : known) line(wide(item), item.empty() ? L"Separator" : wide(item), false);
-            if (here && !top) {
-                line({}, L"Separator", false);
-                line(settings_caption(), settings_caption(), true);
-            }
-            selected = !here ? -1 : top ? 0 : static_cast<int>(menu.Items().Size()) - 1;
+            // Must match TrayMenu::show.
+            if (top && !separates(top - 1)) line({});
+            for (const auto& item : known) line(wide(item));
+            if (top < count && !separates(top)) line({});
         }
-        menu.SelectedIndex(selected);
+        show(top, count);
+        selected = (std::min)(selected, count - 1);
+        menu.SelectedIndex(selected_row());
         outline_selection();
         for (auto entry : tray.Items()) {
             auto item = entry.as<ListViewItem>();
             const auto id = tag(item);
             if (id == owner) tray.SelectedItem(item);
-            // Windstrap's icon steps aside for the module that holds Settings.
-            item.Content().as<UIElement>().Opacity(id.empty() && draft.contains("settingsIn") ? 0.4 : 1);
+            item.Content().as<UIElement>().Opacity(id.empty() && shown() != "always" ? 0.4 : 1);
         }
+        const bool never = owner.empty() && shown() == "never";
+        named(stage, L"MenuFrame").Opacity(never ? 0.4 : 1);
         named(stage, L"Empty").Visibility(menu.Items().Size() ? Visibility::Collapsed : Visibility::Visible);
         const bool unreachable = draft.value("leftClick", "") != "menu" && draft.value("rightClick", "") != "menu";
-        const auto holder = find_icon(draft.value("settingsIn", ""));
-        auto note = named<TextBlock>(stage, L"Note");
-        note.Text(!owner.empty() ? L"Read from the mod's source. The actual menu can differ."
-            : holder && !holder->id.empty() ? L"Only shown while " + holder->name + L" has no tray icon."
-            : unreachable ? L"Neither click shows this menu." : L"");
+        named<TextBlock>(stage, L"Note").Text(!owner.empty() ? L"Read from the mod's source. The actual menu can differ."
+            : never ? L"" : unreachable ? L"Neither click shows this menu." : L"");
         rendering = false;
     }
+    std::string shown() const { return draft.value("icon", "always"); }
+    int selected_row() const {
+        return selected < 0 ? -1 : static_cast<int>(std::ranges::find(rows, selected) - rows.begin());
+    }
     void outline_selection() {
+        const int chosen = selected_row();
         for (uint32_t index = 0; index < menu.Items().Size(); ++index) {
             auto row = menu.Items().GetAt(index).as<ListViewItem>().Content().as<Border>();
-            row.BorderBrush(static_cast<int>(index) == selected ? theme_brush(L"AccentFillColorDefaultBrush") : nullptr);
+            row.BorderBrush(static_cast<int>(index) == chosen ? theme_brush(L"AccentFillColorDefaultBrush") : nullptr);
         }
     }
 
     // Options of the selected menu item, or of the icon when no item is selected.
     void render_details() {
         details.Children().Clear();
-        const bool here = settings_here();
-        palette_title.Visibility(here ? Visibility::Collapsed : Visibility::Visible);
+        const bool never = owner.empty() && shown() == "never";
+        palette_title.Visibility(never ? Visibility::Collapsed : Visibility::Visible);
         palette_card.Visibility(palette_title.Visibility());
-        for (auto entry : palette.Items()) {
-            auto item = entry.as<ListViewItem>();
-            item.Visibility(owner.empty() || tag(item) == "settings" ? Visibility::Visible : Visibility::Collapsed);
-        }
         auto text_option = [&](std::wstring_view title, const std::string& value, const std::wstring& placeholder, auto change) {
             TextBox box;
             box.Width(190);
@@ -497,7 +503,7 @@ private:
             }));
             details.Children().Append(setting_card(title, {}, box));
         };
-        auto choice = [&](std::wstring_view title, const Choices& choices, const std::string& value, auto change) {
+        auto choice = [&](std::wstring_view title, const Choices& choices, const std::string& value, auto change, std::wstring_view detail = {}) {
             auto control = combo(title, choices, value);
             control.Width(190);
             control.SelectionChanged(on([change](TrayEditor& self, auto const& sender, auto&&) {
@@ -505,7 +511,7 @@ private:
                 self.render_menu();
                 self.commit();
             }));
-            details.Children().Append(setting_card(title, {}, control));
+            details.Children().Append(setting_card(title, detail, control));
         };
         auto item_title = [&](const std::string& action, int index) {
             StackPanel control;
@@ -521,15 +527,7 @@ private:
             details.Children().Append(setting_card(action_name(action), {}, control));
         };
 
-        if (here) {
-            item_title("settings", selected);
-            text_option(L"Label", draft.value("settingsLabel", ""), icons.front().name + L" settings", [](TrayEditor& self, std::string value) {
-                if (value.empty()) self.draft.erase("settingsLabel");
-                else self.draft["settingsLabel"] = std::move(value);
-            });
-            choice(L"Position", {{"top", L"Top"}, {"bottom", L"Bottom"}}, draft.value("settingsAt", "bottom"),
-                [](TrayEditor& self, const std::string& value) { self.set_place(value == "top"); });
-        } else if (owner.empty() && selected >= 0) {
+        if (selected >= 0) {
             const auto& item = items()[selected];
             const auto action = item.value("action", "");
             item_title(action, selected);
@@ -545,6 +543,15 @@ private:
                 });
             }
         } else if (owner.empty()) {
+            Choices when{{"always", L"Always"}, {"never", L"Never"}};
+            if (icons.size() > 1 || shown() == "fallback") when.insert(when.begin() + 1, {"fallback", L"If no module has one"});
+            const bool elsewhere = draft.contains("menus") && std::ranges::any_of(draft["menus"], [](const Json& added) { return std::ranges::any_of(added, opens_settings); });
+            choice(L"Show icon", when, shown(), [](TrayEditor& self, const std::string& value) {
+                if (value == "always") self.draft.erase("icon");
+                else self.draft["icon"] = value;
+                self.later([](TrayEditor& self) { self.render_details(); });
+            }, shown() == "always" || elsewhere ? L"" : L"Starting the app again opens Settings.");
+            if (never) return;
             const Choices clicks{{"settings", L"Open Settings"}, {"menu", L"Show tray menu"}, {"none", L"Do nothing"}};
             choice(L"Left click", clicks, draft.value("leftClick", "settings"), [](TrayEditor& self, std::string value) { self.draft["leftClick"] = std::move(value); });
             choice(L"Right click", clicks, draft.value("rightClick", "menu"), [](TrayEditor& self, std::string value) { self.draft["rightClick"] = std::move(value); });
@@ -561,50 +568,36 @@ private:
         selected = -1;
         render();
     }
-    void set_place(bool top) {
-        if (top) draft["settingsAt"] = "top";
-        else draft.erase("settingsAt");
-    }
-    // Take Settings out of a module's menu. The app's icon is the only way in again.
-    void take_settings_back() {
-        for (auto key : {"settingsIn", "settingsLabel", "settingsAt"}) draft.erase(key);
-        const bool reachable = draft.value("leftClick", "") == "settings" || draft.value("rightClick", "") == "settings"
-            || std::ranges::any_of(items(), [](const Json& item) { return item.value("action", "") == "settings"; });
-        if (!reachable) items().insert(items().begin(), {{"action", "settings"}});
-    }
 
-    // Put an item into the open menu, before the item that is at this position now.
-    void drop(const Drag& item, int position) {
-        if (!owner.empty()) {
-            draft["settingsIn"] = owner;
-            set_place(position == 0);
-        } else {
-            Json moved{{"action", item.action}};
-            if (item.from_menu) {
-                moved = items()[item.index];
-                items().erase(items().begin() + item.index);
-                if (position > item.index) --position;
-            } else if (targeted(item.action)) moved["module"] = targets.front().first;
-            items().insert(items().begin() + position, std::move(moved));
-            selected = position;
-        }
+    // Take the item out of the open menu, or make a new one.
+    Json take(const Drag& item) {
+        Json taken{{"action", item.action}};
+        if (item.from_menu) {
+            taken = items()[item.index];
+            items().erase(items().begin() + item.index);
+            taken.erase("at");
+        } else if (targeted(item.action)) taken["module"] = targets.front().first;
+        return taken;
+    }
+    // Put an item into the open menu, before the item that is at this place now.
+    void drop(const Drag& item, Place place) {
+        auto moved = take(item);
+        if (item.from_menu && place.index > item.index) --place.index;
+        if (place.top) moved["at"] = "top";
+        items().insert(items().begin() + place.index, std::move(moved));
+        selected = place.index;
         changed();
     }
     void drop_on_icon(const std::string& id, const Drag& item) {
         if (item.from_menu && id == owner) return;
-        if (id.empty() && item.from_menu) take_settings_back();
+        auto moved = take(item);
         owner = id;
-        selected = -1;
-        if (id.empty() && !item.from_menu) return drop(item, static_cast<int>(items().size()));
-        if (!id.empty()) {
-            draft["settingsIn"] = id;
-            set_place(false);
-        }
+        items().push_back(std::move(moved));
+        selected = static_cast<int>(items().size()) - 1;
         changed();
     }
     void remove(int index, bool select_next = false) {
-        if (owner.empty()) items().erase(items().begin() + index);
-        else take_settings_back();
+        items().erase(items().begin() + index);
         selected = select_next ? index : -1;
         changed();
     }
@@ -614,14 +607,17 @@ private:
         const bool up = event.Key() == VirtualKey::Up;
         if (selected < 0) return;
         if (event.Key() == VirtualKey::Delete) remove(selected, true);
-        else if (event.Key() == VirtualKey::Escape && owner.empty()) choose(owner);
+        else if (event.Key() == VirtualKey::Escape) choose(owner);
         else if ((up || event.Key() == VirtualKey::Down) && GetKeyState(VK_CONTROL) < 0) {
-            if (!owner.empty()) drop({"settings"}, up ? 0 : 1);
-            else if (up ? selected > 0 : selected + 1 < static_cast<int>(items().size())) drop({"", selected, true}, up ? selected - 1 : selected + 2);
+            // An item at the edge of a module's own items first moves to the other side of them.
+            const int top = count_above();
+            const bool here = above(items()[selected]);
+            if (!owner.empty() && selected == (up ? top : top - 1)) drop({"", selected, true}, {selected, !here});
+            else if (up ? selected > 0 : selected + 1 < static_cast<int>(items().size())) drop({"", selected, true}, {up ? selected - 1 : selected + 2, here});
         } else return;
         event.Handled(true);
         menu.UpdateLayout();
-        if (selected >= 0) menu.Items().GetAt(selected).as<ListViewItem>().Focus(FocusState::Keyboard);
+        if (selected >= 0) menu.Items().GetAt(selected_row()).as<ListViewItem>().Focus(FocusState::Keyboard);
         else menu.Focus(FocusState::Keyboard);
     }
 
@@ -642,16 +638,22 @@ private:
         dragged.reset();
         show_insertion(-1);
     }
-    // Where an item dropped at the pointer goes. A module's menu only offers its top and bottom.
-    int position(DragEventArgs const& event) const {
+    // Where an item dropped at the pointer goes. A module's own items stay together, because only the mod knows them.
+    Place position(DragEventArgs const& event) {
         const int count = menu.Items().Size();
         const double pointer = event.GetPosition(menu).Y;
-        if (!owner.empty()) return pointer < menu.ActualHeight() / 2 ? 0 : count;
-        for (int index = 0; index < count; ++index) {
-            auto item = menu.Items().GetAt(index).as<ListViewItem>();
-            if (item.IsLoaded() && pointer < item.TransformToVisual(menu).TransformPoint({}).Y + item.ActualHeight() / 2) return index;
-        }
-        return count;
+        auto middle = [&](int row) {
+            auto item = menu.Items().GetAt(row).as<ListViewItem>();
+            return item.IsLoaded() ? item.TransformToVisual(menu).TransformPoint({}).Y + item.ActualHeight() / 2 : 0;
+        };
+        int row = 0;
+        while (row < count && pointer >= middle(row)) ++row;
+        if (owner.empty()) return {row, false, row};
+        const int top = count_above(), below = static_cast<int>(items().size()) - top, first_below = count - below;
+        if (row <= top) return {row, true, row};
+        if (row >= first_below) return {top + row - first_below, false, row};
+        if (pointer < (middle(top) + middle(first_below - 1)) / 2) return {top, true, top};
+        return {top, false, first_below};
     }
     void show_insertion(int position) {
         auto mark = named(stage, L"Insertion");

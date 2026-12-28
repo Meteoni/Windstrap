@@ -7,6 +7,7 @@ import argparse
 import concurrent.futures
 import ctypes as C
 import ctypes.wintypes as W
+import http.server
 import importlib.util
 import json
 import os
@@ -14,6 +15,7 @@ import pathlib
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
 import winreg
@@ -92,9 +94,9 @@ def loaded(pid, folder):
 
 
 class App:
-    def __init__(self, bundle, name):
+    def __init__(self, bundle, name, *arguments):
         self.data = bundle / "data"
-        self.process = subprocess.Popen([bundle / f"{name}.exe"])
+        self.process = subprocess.Popen([bundle / f"{name}.exe", *arguments])
         self.host = until("tray host window", lambda: windows(self.process.pid, "Windstrap.TrayHost"))[0]
 
     def read(self, module, file):
@@ -117,7 +119,8 @@ class App:
 
     def log(self, module):
         try:
-            return (self.data / module / "worker.log").read_text(encoding="utf-8")
+            lines = (self.data / "log.txt").read_text(encoding="utf-8").splitlines()
+            return "\n".join(line for line in lines if f" [{module}]" in line)
         except FileNotFoundError:
             return ""
 
@@ -161,6 +164,16 @@ class App:
             return True
         user32.EnumWindows(C.WINFUNCTYPE(W.BOOL, C.c_void_p, C.c_ssize_t)(visit), 0)
         return windows_with_property
+
+    def progress_window(self):
+        """The window about modules that load symbols. It belongs to the same program as Settings."""
+        found, window = [], None
+        while window := user32.FindWindowExW(None, window, "WinUIDesktopWin32WindowClass", None):
+            owner = W.DWORD()
+            user32.GetWindowThreadProcessId(window, C.byref(owner))
+            if user32.IsWindowVisible(C.c_void_p(window)) and self.owns(owner.value) and not user32.GetPropW(window, "Windstrap.Settings"):
+                found.append(window)
+        return found
 
     def owns(self, pid):
         process = kernel32.OpenProcess(0x1000, False, pid)
@@ -281,6 +294,7 @@ def verify_hybrid(app, output):
     until("both halves changed", lambda: lines()[-1] == "changed 6" and "own process changed 6" in app.log("hybrid-probe"))
     pid = app.pid("hybrid-probe")
     assert app.ask(RESTART, "hybrid-probe") == 1
+    assert app.ask(RESTART, "hybrid-probe") == 1, "A second click must not look like a failure"
     until("both halves restarted", lambda: lines()[-2:] == ["unloaded 6", "loaded 6"] and app.pid("hybrid-probe") not in (0, pid))
     app.ask(DISABLE, "hybrid-probe")
     until("both halves stopped", lambda: lines()[-1] == "unloaded 6" and app.state("hybrid-probe") == "stopped")
@@ -375,6 +389,41 @@ def verify_engine(app, target, output, bundle):
     passed("two reported Explorer crashes paused injected mods until they were resumed")
 
 
+def verify_log(app):
+    """All modules write to one log, wherever they run, and it doesn't grow forever."""
+    module = "injected-probe"
+    log, previous = app.data / "log.txt", app.data / "log-previous.txt"
+    assert not (app.data / "header-lifecycle" / "worker.log").exists(), "Logs of earlier versions must go"
+    app.apply(module, Answer=61)
+    until("message from another program", lambda: app.log(module).count("changed 61") == 1)
+    assert all(app.ask(LOGGING, f"{name} off") == 1 for name in (module, "hybrid-probe"))
+    app.apply(module, Answer=62)
+    time.sleep(1)
+    assert "changed 62" not in app.log(module), "Off must not write to the log"
+
+    # Only one program can read the debug output.
+    kernel32.CreateEventW.restype = C.c_void_p
+    other = kernel32.CreateEventW(None, False, False, "DBWIN_DATA_READY")
+    assert other and all(app.ask(LOGGING, f"{name} mod") == 1 for name in (module, "hybrid-probe"))
+    until("another reader", lambda: "Another program" in log.read_text(encoding="utf-8"))
+    kernel32.CloseHandle(C.c_void_p(other))
+    time.sleep(2.5)
+    app.apply(module, Answer=63)
+    until("reading again", lambda: app.log(module).count("changed 63") == 1)
+
+    with log.open("ab") as file:
+        file.write(b"x" * 2 * 1024 * 1024)
+        file.flush()
+        app.apply(module, Answer=66)
+        until("message while another program has the log open", lambda: "changed 66" in app.log(module))
+        assert not previous.exists()
+    app.apply(module, Answer=64)
+    until("a new log", lambda: previous.stat().st_size > 2 * 1024 * 1024 and "changed 64" in previous.read_text(encoding="utf-8"))
+    app.apply(module, Answer=65)
+    until("message in the new log", lambda: "changed 65" in app.log(module) and log.stat().st_size < 65536)
+    passed("one log for every module, which waits for other readers and starts over when it is full")
+
+
 def verify_32_bit(artifacts, bundle):
     """The same module also enters a 32-bit program, with its own engine and build."""
     folder = artifacts / "32"
@@ -450,6 +499,89 @@ def verify_two_apps(kit, artifacts):
         target.kill()
 
 
+class SymbolServer(http.server.BaseHTTPRequestHandler):
+    """Sends part of a file slowly and then gives up, or says right away that it has none."""
+    slow, requests = True, 0
+
+    def do_GET(self):
+        if not self.path.endswith(".pdb"):
+            return self.send_error(404)
+        SymbolServer.requests += 1
+        if not SymbolServer.slow:
+            return self.send_error(404)
+        self.send_response(200)
+        self.send_header("Content-Length", "1000000")
+        self.end_headers()
+        try:
+            for _ in range(80):
+                self.wfile.write(bytes(10000))
+                time.sleep(0.1)
+        except OSError:
+            pass  # The mod was turned off.
+
+    def log_message(self, *_):
+        pass
+
+
+def verify_symbols(kit, artifacts):
+    """A module downloads symbols slowly and fails, is tried again, and then loads without them."""
+    folder = artifacts / "symbols"
+    folder.mkdir()
+    executable = folder / "windstrap-symbol-target.exe"
+    shutil.copy(pathlib.Path(os.environ["SystemRoot"]) / "System32/cmd.exe", executable)
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SymbolServer)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    source = folder / "symbol-probe.wh.cpp"
+    source.write_text((ROOT / "tests/fixtures/symbol-probe.wh.cpp").read_text(encoding="utf-8").replace(
+        'Server: ""', f"Server: http://127.0.0.1:{server.server_port}"), encoding="utf-8")
+    bundle = pipeline.build(kit, folder, {"version": 1, "appId": str(uuid.uuid4()), "name": "Symbol Test", "output": str(folder / "app"),
+                                          "modules": [{"source": str(source)}]})
+    target = subprocess.Popen([executable, "/k"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
+    app = App(bundle, "Symbol Test")
+    module = "symbol-probe"
+    try:
+        until("download", lambda: SymbolServer.requests)
+        activity = C.c_int()
+        shell32.SHQueryUserNotificationState(C.byref(activity))
+        interruptible = activity.value not in (1, 2, 3)  # Nobody is here, or something fills the screen.
+        if interruptible:
+            window = until("progress window", app.progress_window)[0]
+            assert app.state(module) == "running" and user32.GetForegroundWindow() != window, "It must not take the focus"
+            open_page = user32.RegisterWindowMessageW("Windstrap.OpenSettings")
+            user32.PostMessageW(app.host, open_page, 0, 0)
+            until("Settings during the download", lambda: app.settings_window() and not app.progress_window())
+            app.close_settings()
+            until("the progress window again", app.progress_window)
+            assert app.state(module) == "running", "The download ended too early for this check"
+        until("failure", lambda: app.state(module) == "failed", 20)
+        assert app.read(module, "controller.json")["detail"] == "Couldn't load into windstrap-symbol-target.exe"
+        assert app.apply(module, Required=1) and app.state(module) == "failed", "Saving settings must not hide the failure"
+
+        SymbolServer.slow = False
+        count = SymbolServer.requests
+        assert app.ask(RESTART, module) == 1
+        until("another try", lambda: SymbolServer.requests > count and app.state(module) == "failed")
+        if interruptible:
+            assert app.progress_window(), "The window must stay open after a failure"
+        user32.PostMessageW(app.host, user32.RegisterWindowMessageW("Windstrap.OpenSettings"), 0, 0)
+        until("Settings in its place", lambda: app.settings_window() and not app.progress_window())
+        app.close_settings()
+
+        app.apply(module, Required=0)
+        count = SymbolServer.requests
+        app.ask(RESTART, module)
+        until("loaded without symbols", lambda: SymbolServer.requests > count and app.reported() == {module} and app.state(module) == "running")
+        time.sleep(2.5)
+        assert not app.progress_window(), "A short download must not open the window"
+        assert app.ask(QUIT) == 1 and app.process.wait(15) == 0
+        passed("a slow symbol download, its failure, and another try" + ("" if interruptible else " (without the window, because Windows reports that nobody is watching)"))
+    finally:
+        if app.process.poll() is None:
+            app.process.kill()
+        target.kill()
+        server.shutdown()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kit", nargs="?", type=pathlib.Path, default=ROOT / "dist" / "Windstrap")
@@ -466,6 +598,7 @@ def main():
                  "items": [{"action": "settings"}, {"action": "toggle", "module": "group:probes"}, {"action": "quit"}]},
     }
     two_apps = concurrent.futures.ThreadPoolExecutor().submit(verify_two_apps, kit, artifacts)
+    symbols = concurrent.futures.ThreadPoolExecutor().submit(verify_symbols, kit, artifacts)
     bundle = pipeline.build(kit, artifacts, project)
     catalog = json.loads((bundle / "app/resources/app-catalog.json").read_text(encoding="utf-8"))
     kinds = {module["id"]: (module["ownProcess"], bool(module["targets"])) for module in catalog["modules"]}
@@ -478,6 +611,7 @@ def main():
     earlier = bundle / "data" / "legacy-tool"
     pipeline.write_json(earlier / "storage.json", {"count": 7, "text": " kept ", "bytes": [1, 171, 255]})
     (earlier / "files").mkdir()
+    (bundle / "data/header-lifecycle/worker.log").write_text("old")
     (earlier / "files" / "note.txt").write_text("kept")
 
     output = artifacts / "probe.txt"
@@ -497,6 +631,7 @@ def main():
         verify_engine(app, target, output, bundle)
         verify_tray(app)
         verify_new_program(app)
+        verify_log(app)
         assert app.ask(QUIT) == 1
         assert app.process.wait(15) == 0
         until("unloaded after quitting", lambda: not loaded(target.pid, bundle))
@@ -505,7 +640,12 @@ def main():
         assert not any("did not stop" in app.log(module) for module in kinds)
         passed("quitting unloaded everything from the target and ended the tool mods")
 
-        catalog["tray"]["settingsAt"] = "top"
+        catalog["tray"] |= {"icon": "never", "menus": {"tray-menu": [
+            {"action": "toggle", "module": "header-lifecycle", "at": "top"}, {"action": "settings"}, {"action": "separator"},
+            {"action": "restart", "module": "tray-menu", "label": "Start R&D again"}, {"action": "quit"}]}}
+        for module in catalog["modules"]:
+            if module["id"] in ("injected-probe", "hybrid-probe"):
+                module["metadata"]["exclude"] = ["windhawk.exe", "Windhawk-Mod.exe", "windhawk-ui.exe", "other.exe"]
         pipeline.write_json(bundle / "app/resources/app-catalog.json", catalog)
         # Off at launch, and the only module that names this program.
         pipeline.write_json(bundle / "data" / "header-lifecycle" / "preferences.json",
@@ -515,17 +655,24 @@ def main():
         app = App(bundle, "Runtime Test")
         until("second start", lambda: output.read_text(encoding="utf-8").splitlines()[-1].startswith("loaded"))
         until("module icon", lambda: "icon 1: 1" in app.log("tray-menu") and not app.has_icon())
-        labels = click(app, [DOWN, ENTER])
-        assert labels == ["App settings", "", "Say &hello", "", "Mod settings\tF2"], labels
-        until("Settings from the first item", app.settings_window)
-        app.close_settings()
-        passed("Settings item at the top of the module's menu")
-
         running = {"tray-menu", "injected-probe", "legacy-tool", "hybrid-probe"}
         until("status", lambda: app.reported() == running)
-        app.ask(ENABLE, "header-lifecycle")
+        own = {"windhawk.exe", "Windhawk-Mod.exe", "windhawk-ui.exe", "other.exe", str(bundle / "Runtime Test.exe"), str(bundle / "app/ui/Runtime Test.exe")}
+        for module, programs in (("injected-probe", own | {str(bundle / "app/runtime/ModHost.exe")}), ("hybrid-probe", own)):
+            ini = (bundle / "data/engine/Mods" / f"{module}.ini").read_text(encoding="utf-16")
+            excluded = next(line for line in ini.splitlines() if line.startswith("Exclude=")).removeprefix("Exclude=")
+            assert set(excluded.split("|")) == programs, excluded
+        passed("mods that exclude Windhawk's programs exclude the app's, except a tool mod's own process")
+        added = ["Say &hello", "", "Mod settings\tF2", "", "Runtime Test settings", "", "Start R&&D again", "Quit Runtime Test"]
+        labels = click(app, [DOWN, ENTER])
+        assert labels == ["Enable Header Lifecycle Test", "", *added], labels
         until("status after turning on another module", lambda: app.reported() == running | {"header-lifecycle"})
         passed("the status of every module after turning on one that was off at launch, and a repaired DLL")
+        worker = app.pid("tray-menu")
+        labels = click(app, [UP, UP, ENTER])
+        assert labels == ["Disable Header Lifecycle Test", "", *added], labels
+        until("restarted from its own menu", lambda: app.pid("tray-menu") not in (0, worker) and app.state("tray-menu") == "running")
+        passed("items for the app in the module's menu, above and below its own")
         assert subprocess.run([bundle / "Runtime Test.exe", "-tray-only"], timeout=10).returncode == 0
         time.sleep(1)
         assert not app.settings_window(), "Settings opened when the user signed in"
@@ -534,6 +681,37 @@ def main():
         until("unloaded after a crash", lambda: not loaded(target.pid, bundle))
         assert output.read_text(encoding="utf-8").splitlines()[-1].startswith("unloaded") and target.poll() is None
         passed("killing the app unloaded everything from the target")
+
+        # The user chooses whether starting with Windows opens Settings.
+        app = App(bundle, "Runtime Test", "-tray-only")
+        until("started with Windows", lambda: app.reported() >= {"injected-probe"})
+        time.sleep(1)
+        assert not app.settings_window(), "Settings must stay closed by default"
+        assert app.ask(QUIT) == 1 and app.process.wait(15) == 0
+        layout = bundle / "data" / "window.json"
+        pipeline.write_json(layout, json.loads(layout.read_text(encoding="utf-8")) | {"startInTray": False})
+        app = App(bundle, "Runtime Test", "-tray-only")
+        until("Settings when starting with Windows", app.settings_window)
+        app.close_settings()
+        assert app.process.poll() is None and json.loads(layout.read_text(encoding="utf-8"))["startInTray"] is False
+        assert app.ask(QUIT) == 1 and app.process.wait(15) == 0
+        passed("starting with Windows opens Settings only if the user wants that")
+
+        # Without any icon, starting the app opens Settings, and closing Settings leaves the app running.
+        pipeline.write_json(bundle / "data" / "tray-menu" / "preferences.json", {"enabled": False, "logging": "mod"})
+        app = App(bundle, "Runtime Test")
+        until("Settings at launch", app.settings_window)
+        app.close_settings()
+        time.sleep(1)
+        assert app.process.poll() is None and not app.has_icon()
+        app.ask(ENABLE, "tray-menu")
+        shown = app.log("tray-menu").count("icon 1: 1")
+        until("the module's icon", lambda: app.log("tray-menu").count("icon 1: 1") > shown or windows(app.pid("tray-menu"), "WindstrapTrayMenuTest"))
+        time.sleep(0.5)
+        assert not app.settings_window() and not app.has_icon()
+        click(app, [UP, ENTER])
+        assert app.process.wait(15) == 0
+        passed("an app without its own icon stays usable, and quits from the module's menu")
         pipeline.build(kit, artifacts, project)
         passed("rebundled over the used app")
     finally:
@@ -542,6 +720,7 @@ def main():
         target.kill()
     verify_32_bit(artifacts, bundle)
     two_apps.result()
+    symbols.result()
     print("All runtime checks passed")
 
 

@@ -18,8 +18,13 @@
   "tray": {
     "leftClick": "settings",
     "rightClick": "menu",
-    "settingsIn": "tray-menu",
-    "settingsLabel": "Combined Demo settings",
+    "icon": "fallback",
+    "menus": {
+      "tray-menu": [
+        { "action": "settings" },
+        { "action": "quit" }
+      ]
+    },
     "items": [
       { "action": "settings" },
       { "action": "toggle", "module": "group:examples" },

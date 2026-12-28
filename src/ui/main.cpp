@@ -10,7 +10,7 @@ void show_application();
 void startup_trace(std::string_view message) {
     if (!GetEnvironmentVariableW(L"WINDHAWK_KIT_STARTUP_LOG", nullptr, 0)) return;
     try {
-        auto data = executable_directory().parent_path() / L"data";
+        auto data = executable_directory().parent_path().parent_path() / L"data";
         fs::create_directories(data);
         std::ofstream stream(data / L"winui-startup.log", std::ios::app | std::ios::binary);
         stream << message << '\n';
@@ -19,7 +19,7 @@ void startup_trace(std::string_view message) {
 
 // XAML does not let a message box run on its thread while the app is starting.
 static void show_error(const std::wstring& message) {
-    std::thread([&] { MessageBoxW(nullptr, message.c_str(), L"Windstrap error", MB_ICONERROR); }).join();
+    std::thread([&] { MessageBoxW(nullptr, message.c_str(), executable_path().stem().c_str(), MB_ICONERROR); }).join();
 }
 
 struct KitApp : ApplicationT<KitApp, Markup::IXamlMetadataProvider> {
@@ -41,6 +41,8 @@ struct KitApp : ApplicationT<KitApp, Markup::IXamlMetadataProvider> {
             dictionaries.Append(compact);
             // TextBox, AutoSuggestBox and NumberBox share the native input padding resource.
             Resources().Insert(box_value(L"TextControlThemePadding"), box_value(single_line_padding));
+            // The compact sizes make a ComboBox shorter than the buttons and text boxes beside it.
+            Resources().Insert(box_value(L"ComboBoxMinHeight"), box_value(32.0));
             startup_trace("Launching window");
             show_application();
         } catch (const hresult_error& error) {
@@ -71,7 +73,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         return 0;
     } catch (const winrt::hresult_error& error) {
         kit::ui::startup_trace(kit::utf8(error.message()));
-        MessageBoxW(nullptr, error.message().c_str(), L"Windstrap error", MB_ICONERROR);
+        MessageBoxW(nullptr, error.message().c_str(), kit::executable_path().stem().c_str(), MB_ICONERROR);
         return 1;
     }
 }

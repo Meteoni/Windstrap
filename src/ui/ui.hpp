@@ -5,6 +5,7 @@
 #include <shellapi.h>
 #include <shobjidl.h>
 #include <shlobj.h>
+#include <shcore.h>
 #include <microsoft.ui.xaml.window.h>
 #undef GetCurrentTime
 #include <winrt/Microsoft.UI.Xaml.h>
@@ -41,6 +42,8 @@ inline HWND hwnd(const Window& window) {
     return handle;
 }
 
+inline Media::ImageSource app_icon(int size);
+
 // Keep the window material continuous behind the native caption buttons.
 inline void set_mica_content(const Window& window, const FrameworkElement& content, const UIElement& title_content = nullptr) {
     Grid shell;
@@ -50,6 +53,16 @@ inline void set_mica_content(const Window& window, const FrameworkElement& conte
     shell.RowDefinitions().Append(body);
     TitleBar title_bar;
     title_bar.Title(window.Title());
+    const auto handle = hwnd(window);
+    const auto dpi = GetDpiForWindow(handle);
+    ImageIconSource icon;
+    icon.ImageSource(app_icon(MulDiv(16, dpi, 96)));
+    title_bar.IconSource(icon);
+    // The taskbar and Alt+Tab show the window's own icon.
+    for (auto [type, metric] : {std::pair(ICON_SMALL, SM_CXSMICON), std::pair(ICON_BIG, SM_CXICON)}) {
+        const int size = GetSystemMetricsForDpi(metric, dpi);
+        SendMessageW(handle, WM_SETICON, type, reinterpret_cast<LPARAM>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(101), IMAGE_ICON, size, size, 0)));
+    }
     shell.Children().Append(title_bar);
     Grid::SetRow(content, 1);
     shell.Children().Append(content);
@@ -65,8 +78,13 @@ inline void set_mica_content(const Window& window, const FrameworkElement& conte
             auto content = weak_content.get();
             if (!bar || !content || !content.ActualWidth()) return;
             const auto margin = content.Margin();
-            const double left = content.TransformToVisual(bar).TransformPoint({0, 0}).X, shift = (bar.ActualWidth() - content.ActualWidth()) / 2 - left;
-            auto space = Media::VisualTreeHelper::GetParent(Media::VisualTreeHelper::GetParent(content)).try_as<FrameworkElement>();
+            double left = 0;
+            try { left = content.TransformToVisual(bar).TransformPoint({0, 0}).X; }
+            catch (const hresult_error&) { return; } // The window is closing, and its parts are no longer connected.
+            const double shift = (bar.ActualWidth() - content.ActualWidth()) / 2 - left;
+            const auto parent = Media::VisualTreeHelper::GetParent(content);
+            if (!parent) return; // The window is closing.
+            auto space = Media::VisualTreeHelper::GetParent(parent).try_as<FrameworkElement>();
             if (!space) return;
             const double wanted = bar.ActualWidth() < 760 ? 0 : std::clamp(margin.Left + 2 * shift, 0.0, (std::max)(0.0, space.ActualWidth() - content.ActualWidth()));
             if (std::abs(shift) > 1 && std::abs(wanted - margin.Left) > 1) content.Margin({wanted, 0, 0, 0});
@@ -206,10 +224,43 @@ inline Windows::Foundation::IAsyncOperation<bool> confirm(XamlRoot root, hstring
     catch (const hresult_error&) { co_return false; }
 }
 
-inline fs::path desktop_wallpaper() {
+// The picture on the desktop, and the copy that Windows shows in case the original is gone or has an unusual format.
+// Empty while the desktop is a plain color.
+inline std::vector<fs::path> desktop_wallpaper() {
     wchar_t path[MAX_PATH]{};
     SystemParametersInfoW(SPI_GETDESKWALLPAPER, ARRAYSIZE(path), path, 0);
-    return path;
+    std::vector<fs::path> result;
+    if (*path) result.push_back(path);
+    // Screens that have different pictures.
+    else if (auto desktop = try_create_instance<IDesktopWallpaper>(__uuidof(DesktopWallpaper), CLSCTX_ALL)) {
+        UINT screens = 0;
+        desktop->GetMonitorDevicePathCount(&screens);
+        for (UINT index = 0; index < screens; ++index) {
+            PWSTR screen = nullptr, picture = nullptr;
+            if (SUCCEEDED(desktop->GetMonitorDevicePathAt(index, &screen)) && SUCCEEDED(desktop->GetWallpaper(screen, &picture)) && *picture) result.push_back(picture);
+            CoTaskMemFree(screen);
+            CoTaskMemFree(picture);
+        }
+    }
+    wchar_t folder[MAX_PATH];
+    if (!result.empty() && SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, folder))) {
+        result.push_back(fs::path(folder) / L"Microsoft/Windows/Themes/TranscodedWallpaper");
+    }
+    return result;
+}
+
+// Open the first of these pictures that can be shown.
+inline Windows::Foundation::IAsyncOperation<Windows::Storage::Streams::IRandomAccessStream> open_picture(std::vector<fs::path> candidates) {
+    for (const auto& path : candidates) try {
+        Windows::Storage::Streams::IRandomAccessStream stream{nullptr};
+        check_hresult(CreateRandomAccessStreamOnFile(path.c_str(), static_cast<DWORD>(Windows::Storage::FileAccessMode::Read),
+            guid_of<Windows::Storage::Streams::IRandomAccessStream>(), put_abi(stream)));
+        Media::Imaging::BitmapImage probe;
+        probe.DecodePixelHeight(1);
+        co_await probe.SetSourceAsync(stream.CloneStream());
+        co_return stream;
+    } catch (const hresult_error&) {}
+    throw hresult_error(HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND));
 }
 
 inline constexpr Thickness single_line_padding{8, 4, 8, 6};
@@ -235,16 +286,50 @@ inline IconElement sidebar_icon(const std::string& code, Media::ImageSource sour
     return icon;
 }
 
+// Turn an icon into a picture, and free it.
+inline Media::ImageSource icon_picture(HICON icon, int size) {
+    if (!icon) return nullptr;
+    BITMAPINFO info{{sizeof(BITMAPINFOHEADER), size, -size, 1, 32, BI_RGB}};
+    void* pixels = nullptr;
+    auto dc = CreateCompatibleDC(nullptr);
+    auto bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &pixels, nullptr, 0);
+    Media::Imaging::WriteableBitmap image{nullptr};
+    if (bitmap) {
+        auto previous = SelectObject(dc, bitmap);
+        if (DrawIconEx(dc, 0, 0, icon, size, size, 0, nullptr, DI_NORMAL)) {
+            GdiFlush();
+            image = Media::Imaging::WriteableBitmap(size, size);
+            memcpy(image.PixelBuffer().data(), pixels, size_t(size) * size * 4);
+        }
+        SelectObject(dc, previous);
+        DeleteObject(bitmap);
+    }
+    DeleteDC(dc);
+    DestroyIcon(icon);
+    return image;
+}
+// The app's own icon, drawn at the size it is shown in.
+inline Media::ImageSource app_icon(int size) {
+    return icon_picture(static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(101), IMAGE_ICON, size, size, 0)), size);
+}
+
 inline Windows::Foundation::IAsyncOperation<ImageIcon> load_module_icon(fs::path path) {
     auto extension = path.extension().wstring();
     if (_wcsicmp(extension.c_str(), L".svg") && _wcsicmp(extension.c_str(), L".png") && _wcsicmp(extension.c_str(), L".ico")) {
         throw hresult_invalid_argument(L"Choose a supported image file.");
     }
-    auto file = co_await Windows::Storage::StorageFile::GetFileFromPathAsync(path.make_preferred().wstring());
-    auto stream = co_await file.OpenReadAsync();
     ImageIcon icon;
     icon.Width(20);
     icon.Height(20);
+    if (_wcsicmp(extension.c_str(), L".ico") == 0) {
+        // XAML would take the first size in the file, which is often the smallest.
+        constexpr int size = 64;
+        icon.Source(icon_picture(static_cast<HICON>(LoadImageW(nullptr, path.make_preferred().c_str(), IMAGE_ICON, size, size, LR_LOADFROMFILE)), size));
+        if (!icon.Source()) throw hresult_invalid_argument(L"Windows could not open this icon.");
+        co_return icon;
+    }
+    auto file = co_await Windows::Storage::StorageFile::GetFileFromPathAsync(path.make_preferred().wstring());
+    auto stream = co_await file.OpenReadAsync();
     if (_wcsicmp(extension.c_str(), L".svg") == 0) {
         Media::Imaging::SvgImageSource svg;
         if (co_await svg.SetSourceAsync(stream) != Media::Imaging::SvgImageSourceLoadStatus::Success) {

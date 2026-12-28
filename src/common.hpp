@@ -69,11 +69,12 @@ inline Json load_json(const fs::path& path, Json fallback = Json::object()) {
     return fs::exists(path) ? Json::parse(read_file(path)) : std::move(fallback);
 }
 
-inline fs::path executable_directory() {
+inline fs::path executable_path() {
     std::wstring path(32768, L'\0');
     DWORD length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
     if (!length || length == path.size()) win_error("Get executable path");
     path.resize(length);
-    return fs::path(path).parent_path();
+    return path;
 }
+inline fs::path executable_directory() { return executable_path().parent_path(); }
 }  // namespace kit

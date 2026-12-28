@@ -65,9 +65,16 @@ inline Json group_definitions(const Json& project, const Json& modules) {
     return groups;
 }
 
+inline std::string settings_layout(const Json& entry) {
+    auto layout = entry.value("settingsLayout", "");
+    if (!layout.empty() && layout != "single" && layout != "pages") throw std::runtime_error("Unknown settings layout: " + layout);
+    return layout;
+}
+
 // What the app shows as one item: a module, or several modules the author combined.
 struct Entry {
     std::string id, name, description, glyph, icon;
+    std::string layout; // How its settings are laid out: on a "single" page, on separate "pages", or as it suits them.
     std::vector<size_t> modules;
 };
 
@@ -87,7 +94,7 @@ inline std::vector<Entry> app_entries(const Json& catalog) {
         // A combined entry takes the place of its first member.
         if (std::ranges::any_of(entries, [&](auto const& entry) { return entry.id == entry_id; })) continue;
         Entry entry{entry_id, source.at("name").get<std::string>(), source.value("description", ""),
-            source.value("glyph", combined ? default_group_glyph : default_module_glyph), source.value("icon", ""), {}};
+            source.value("glyph", combined ? default_group_glyph : default_module_glyph), source.value("icon", ""), settings_layout(source), {}};
         if (!combined) {
             entry.modules.push_back(index);
             if (entry.description.empty() && module.contains("metadata")) entry.description = module["metadata"].value("description", "");

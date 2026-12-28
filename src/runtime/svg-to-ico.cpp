@@ -31,7 +31,7 @@ struct IconHeader { WORD zero, type, count; };
 struct IconEntry { BYTE width, height, colors, zero; WORD planes, depth; DWORD bytes, offset; };
 #pragma pack(pop)
 
-static void convert(PCWSTR svg, PCWSTR ico) {
+static void convert(PCWSTR input, PCWSTR ico) {
     ComPtr<ID3D11Device> d3d;
     check(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
         nullptr, 0, D3D11_SDK_VERSION, &d3d, nullptr, nullptr), "Initialize the Windows SVG renderer");
@@ -45,26 +45,40 @@ static void convert(PCWSTR svg, PCWSTR ico) {
     check(device->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &context), "Create Direct2D context");
     ComPtr<ID2D1DeviceContext5> renderer;
     check(context.As(&renderer), "Open the Direct2D SVG renderer");
-    ComPtr<IStream> source;
-    check(SHCreateStreamOnFileEx(svg, STGM_READ | STGM_SHARE_DENY_WRITE, 0, FALSE, nullptr, &source), "Open SVG icon file");
-    ComPtr<ID2D1SvgDocument> document;
-    D2D1_SIZE_F natural{256, 256};
-    check(renderer->CreateSvgDocument(source.Get(), natural, &document), "Read static SVG icon");
-    ComPtr<ID2D1SvgElement> root;
-    document->GetRoot(&root);
-    D2D1_SVG_VIEWBOX view_box{};
-    if (SUCCEEDED(root->GetAttributeValue(L"viewBox", D2D1_SVG_ATTRIBUTE_POD_TYPE_VIEWBOX, &view_box, sizeof(view_box))) &&
-        view_box.width > 0 && view_box.height > 0) natural = {view_box.width, view_box.height};
-    D2D1_SVG_LENGTH width{}, height{};
-    if (SUCCEEDED(root->GetAttributeValue(L"width", D2D1_SVG_ATTRIBUTE_POD_TYPE_LENGTH, &width, sizeof(width))) &&
-        SUCCEEDED(root->GetAttributeValue(L"height", D2D1_SVG_ATTRIBUTE_POD_TYPE_LENGTH, &height, sizeof(height))) &&
-        width.units == D2D1_SVG_LENGTH_UNITS_NUMBER && height.units == D2D1_SVG_LENGTH_UNITS_NUMBER &&
-        width.value > 0 && height.value > 0) natural = {width.value, height.value};
-    if (!std::isfinite(natural.width) || !std::isfinite(natural.height)) throw std::runtime_error("Invalid SVG icon viewport");
-    check(document->SetViewportSize(natural), "Set SVG icon viewport");
-
     ComPtr<IWICImagingFactory> imaging;
     check(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&imaging)), "Open Windows Imaging Component");
+    ComPtr<ID2D1SvgDocument> document;
+    ComPtr<ID2D1Bitmap1> picture;
+    D2D1_SIZE_F natural{256, 256};
+    if (_wcsicmp(PathFindExtensionW(input), L".svg") == 0) {
+        ComPtr<IStream> source;
+        check(SHCreateStreamOnFileEx(input, STGM_READ | STGM_SHARE_DENY_WRITE, 0, FALSE, nullptr, &source), "Open SVG icon file");
+        check(renderer->CreateSvgDocument(source.Get(), natural, &document), "Read static SVG icon");
+        ComPtr<ID2D1SvgElement> root;
+        document->GetRoot(&root);
+        D2D1_SVG_VIEWBOX view_box{};
+        if (SUCCEEDED(root->GetAttributeValue(L"viewBox", D2D1_SVG_ATTRIBUTE_POD_TYPE_VIEWBOX, &view_box, sizeof(view_box))) &&
+            view_box.width > 0 && view_box.height > 0) natural = {view_box.width, view_box.height};
+        D2D1_SVG_LENGTH width{}, height{};
+        if (SUCCEEDED(root->GetAttributeValue(L"width", D2D1_SVG_ATTRIBUTE_POD_TYPE_LENGTH, &width, sizeof(width))) &&
+            SUCCEEDED(root->GetAttributeValue(L"height", D2D1_SVG_ATTRIBUTE_POD_TYPE_LENGTH, &height, sizeof(height))) &&
+            width.units == D2D1_SVG_LENGTH_UNITS_NUMBER && height.units == D2D1_SVG_LENGTH_UNITS_NUMBER &&
+            width.value > 0 && height.value > 0) natural = {width.value, height.value};
+        if (!std::isfinite(natural.width) || !std::isfinite(natural.height)) throw std::runtime_error("Invalid SVG icon viewport");
+        check(document->SetViewportSize(natural), "Set SVG icon viewport");
+    } else {
+        ComPtr<IWICBitmapDecoder> decoder;
+        check(imaging->CreateDecoderFromFilename(input, nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder), "Open icon image");
+        ComPtr<IWICBitmapFrameDecode> frame;
+        check(decoder->GetFrame(0, &frame), "Read icon image");
+        ComPtr<IWICFormatConverter> pixels;
+        check(imaging->CreateFormatConverter(&pixels), "Create icon image converter");
+        check(pixels->Initialize(frame.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom), "Convert icon image");
+        const auto properties = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96, 96);
+        check(context->CreateBitmapFromWicBitmap(pixels.Get(), &properties, &picture), "Load icon image");
+        natural = picture->GetSize();
+    }
+
     constexpr std::array<unsigned, 9> sizes{16, 20, 24, 32, 40, 48, 64, 128, 256};
     std::array<IconEntry, sizes.size()> entries{};
     std::array<std::vector<BYTE>, sizes.size()> images;
@@ -81,8 +95,9 @@ static void convert(PCWSTR svg, PCWSTR ico) {
             D2D1::Matrix3x2F::Translation((size - scale * natural.width) / 2, (size - scale * natural.height) / 2));
         context->BeginDraw();
         context->Clear(D2D1::ColorF(0, 0));
-        renderer->DrawSvgDocument(document.Get());
-        check(context->EndDraw(), "Render SVG icon");
+        if (document) renderer->DrawSvgDocument(document.Get());
+        else context->DrawBitmap(picture.Get(), nullptr, 1, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+        check(context->EndDraw(), "Render icon");
         context->SetTarget(nullptr);
 
         settings.bitmapOptions = D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;

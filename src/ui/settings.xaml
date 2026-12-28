@@ -5,6 +5,18 @@
                 ExpandedModeThresholdWidth="720" IsPaneToggleButtonVisible="True" IsPaneOpen="True">
 
   <NavigationView.FooterMenuItems>
+    <NavigationViewItem x:Name="ShowLog" SelectsOnInvoked="False" Content="Show log output" ToolTipService.ToolTip="Show log output" Visibility="Collapsed">
+      <NavigationViewItem.Icon><FontIcon Glyph="&#xE8A5;"/></NavigationViewItem.Icon>
+    </NavigationViewItem>
+    <NavigationViewItem x:Name="StartInTray" SelectsOnInvoked="False" HorizontalContentAlignment="Stretch">
+      <NavigationViewItem.Icon><FontIcon Glyph="&#xE90E;"/></NavigationViewItem.Icon>
+      <Grid ColumnSpacing="6">
+        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+        <TextBlock x:Name="StartInTrayTitle" TextTrimming="CharacterEllipsis"/>
+        <TextBlock x:Name="StartInTrayMode" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+        <FontIcon Grid.Column="2" Glyph="&#xE70D;" FontSize="10" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+      </Grid>
+    </NavigationViewItem>
     <NavigationViewItem x:Name="Startup" SelectsOnInvoked="False" HorizontalContentAlignment="Stretch" ToolTipService.ToolTip="Run at startup">
       <NavigationViewItem.Icon><FontIcon Glyph="&#xE768;"/></NavigationViewItem.Icon>
       <Grid ColumnSpacing="6">
@@ -29,7 +41,21 @@
     <Grid x:Name="Header" MinHeight="38">
       <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
       <Image x:Name="AppIcon" Width="44" Height="44" Margin="1,0,14,0" Visibility="Collapsed"/>
-      <TextBlock x:Name="ModuleTitle" Grid.Column="1" VerticalAlignment="Center" FontSize="26" FontWeight="SemiBold" TextWrapping="Wrap"/>
+      <StackPanel Grid.Column="1" VerticalAlignment="Center">
+        <TextBlock x:Name="ModuleTitle" FontSize="26" FontWeight="SemiBold" TextWrapping="Wrap"/>
+        <BreadcrumbBar x:Name="Crumbs" AutomationProperties.Name="Back to all settings" Visibility="Collapsed">
+          <BreadcrumbBar.Resources>
+            <x:Double x:Key="BreadcrumbBarItemThemeFontSize">26</x:Double>
+            <x:Double x:Key="BreadcrumbBarChevronFontSize">14</x:Double>
+            <Thickness x:Key="BreadcrumbBarChevronPadding">10,4,10,0</Thickness>
+            <FontWeight x:Key="BreadcrumbBarItemFontWeight">SemiBold</FontWeight>
+            <StaticResource x:Key="BreadcrumbBarForegroundBrush" ResourceKey="TextFillColorSecondaryBrush"/>
+            <StaticResource x:Key="BreadcrumbBarNormalForegroundBrush" ResourceKey="TextFillColorSecondaryBrush"/>
+            <StaticResource x:Key="BreadcrumbBarHoverForegroundBrush" ResourceKey="TextFillColorPrimaryBrush"/>
+          </BreadcrumbBar.Resources>
+        </BreadcrumbBar>
+        <TextBlock x:Name="SectionOwner" FontSize="13" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Visibility="Collapsed"/>
+      </StackPanel>
       <ToggleSwitch x:Name="EntryEnabled" Grid.Column="2" MinWidth="0" Margin="10,0,0,0" OnContent="On" OffContent="Off" VerticalAlignment="Center"/>
     </Grid>
     <InfoBar x:Name="Paused" Grid.Row="1" Severity="Warning" IsClosable="False" IsOpen="False"
@@ -37,18 +63,30 @@
              Message="Windows Explorer crashed repeatedly. Turn off the module you suspect, then resume.">
       <InfoBar.ActionButton><Button x:Name="Resume" Content="Resume"/></InfoBar.ActionButton>
     </InfoBar>
-    <SelectorBar x:Name="Views" Grid.Row="2" Margin="-11,-4,0,0">
-      <SelectorBarItem Text="Settings" IsSelected="True"/>
-      <SelectorBarItem Text="Advanced"/>
-    </SelectorBar>
+    <Grid x:Name="ViewsRow" Grid.Row="2" ColumnSpacing="12">
+      <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+      <SelectorBar x:Name="Views" Margin="-11,-4,0,0">
+        <SelectorBarItem Text="Settings" IsSelected="True"/>
+        <SelectorBarItem Text="Advanced"/>
+      </SelectorBar>
+      <AutoSuggestBox x:Name="Search" Grid.Column="1" Width="260" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,4,0"
+                      PlaceholderText="Find a setting" AutomationProperties.Name="Find a setting" QueryIcon="Find" Visibility="Collapsed"/>
+    </Grid>
     <ScrollViewer x:Name="SettingsScroll" Grid.Row="3" VerticalScrollBarVisibility="Auto">
-      <StackPanel x:Name="Fields" Spacing="6" Margin="0,0,4,1"/>
+      <!-- A ScrollViewer misplaces its own content when that has a maximum width. -->
+      <Grid><Grid x:Name="FieldsArea"><StackPanel x:Name="Fields" Spacing="6" Margin="0,0,4,1"/></Grid></Grid>
     </ScrollViewer>
     <Grid x:Name="Footer" Grid.Row="4" ColumnSpacing="7">
       <Grid.ColumnDefinitions>
         <ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/>
       </Grid.ColumnDefinitions>
-      <TextBlock x:Name="Status" Margin="1,0,0,0" VerticalAlignment="Center" TextWrapping="Wrap" MaxLines="3"/>
+      <Grid>
+        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+        <ContentPresenter x:Name="StatusMark" Width="16" Height="16" Margin="1,0,8,0" VerticalAlignment="Center" Visibility="Collapsed"
+                          HorizontalContentAlignment="Center" VerticalContentAlignment="Center"/>
+        <TextBlock x:Name="Status" Grid.Column="1" Margin="1,0,0,0" VerticalAlignment="Center" TextWrapping="Wrap" MaxLines="3"
+                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+      </Grid>
       <Button x:Name="Restore" Grid.Column="1" Content="Restore defaults"/>
       <Button x:Name="Apply" Grid.Column="2" MinWidth="85" Content="Apply" Style="{StaticResource AccentButtonStyle}"/>
     </Grid>

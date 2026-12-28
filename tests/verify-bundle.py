@@ -2,13 +2,16 @@
 
 import argparse
 import concurrent.futures
+import ctypes
 import hashlib
 import json
 import pathlib
+import struct
 import subprocess
 import sys
 import tempfile
 import uuid
+import zlib
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -93,7 +96,10 @@ def verify_variants(kit, artifacts, sample_file, output_name):
         catalog = json.loads((app / "resources" / "app-catalog.json").read_text(encoding="utf-8"))
         variants.append((app, catalog))
         assert (bundle / f'{project["name"]}.exe').is_file()
-        assert (app / f'{project["name"]}.exe').is_file()
+        assert (app / "ui" / f'{project["name"]}.exe').is_file()
+        for program in (bundle / f'{project["name"]}.exe', app / "ui" / f'{project["name"]}.exe', app / "runtime/ModHost.exe"):
+            assert ctypes.windll.shell32.ExtractIconExW(str(program), -1, None, None, 0) == 1, f"{program} has no icon"
+        assert {entry.name for entry in app.iterdir()} == {"engine", "licenses", "modules", "resources", "runtime", "ui"}
         assert not (bundle / "Microsoft.UI.Xaml.dll").exists()
         assert not (bundle / "windhawk").exists()
         assert catalog["tray"]["items"][1]["module"] == project["tray"]["items"][1]["module"]
@@ -119,16 +125,26 @@ def verify_combined(kit, artifacts):
     project.update(appId=str(uuid.uuid4()), output=str(artifacts / "combined"), exportWindhawk=True)
     for module in project["modules"]:
         module["source"] = str((example.parent / module["source"]).resolve())
+    project["modules"][0]["settingsLayout"], project["groups"][0]["settingsLayout"] = "single", "pages"
     bundle = build(kit, artifacts, project)
     catalog_file = bundle / "app" / "resources" / "app-catalog.json"
     catalog = json.loads(catalog_file.read_text(encoding="utf-8"))
-    assert catalog["groups"] == project["groups"] and catalog["tray"]["settingsIn"] == "tray-menu"
+    assert catalog["groups"] == project["groups"] and catalog["tray"] == project["tray"]
     assert {entry.name for entry in (bundle / "app/engine/1").iterdir()} == {"64", "engine.ini"}, "Tool mods only need the x64 engine"
     # A mod that uses Windstrap's API is built again without it for Windhawk.
     modules = {module["id"]: module for module in catalog["modules"]}
+    assert [module.get("settingsLayout") for module in catalog["modules"]] == ["single"] + [None] * (len(modules) - 1)
     assert "exportDllSha256" not in modules["header-lifecycle"]
     exported = digest(bundle.with_name("combined Windhawk") / "x64" / "tray-menu.dll")
     assert exported == modules["tray-menu"]["exportDllSha256"] != modules["tray-menu"]["dllSha256"]
+
+    # Projects from before the menus of modules could hold more than Settings.
+    earlier = {key: value for key, value in project["tray"].items() if key not in ("icon", "menus")}
+    earlier |= {"settingsIn": "tray-menu", "settingsLabel": "Demo settings", "settingsAt": "top"}
+    build(kit, artifacts, {**project, "tray": earlier})
+    tray = json.loads(catalog_file.read_text(encoding="utf-8"))["tray"]
+    assert tray["menus"] == {"tray-menu": [{"action": "settings", "label": "Demo settings", "at": "top"}]}
+    assert tray["icon"] == "fallback" and "settingsIn" not in tray
 
     group = project["groups"][0]
     build(kit, artifacts, {**project, "groups": [{**group, "name": ""}], "backdrop": "missing.png"})
@@ -140,20 +156,35 @@ def verify_combined(kit, artifacts):
     for file in (picture, unsupported):
         file.write_bytes(b"any picture")
     separate = {**project, "groups": [], "tray": {**project["tray"], "items": [{"action": "quit"}]}}
-    build(kit, artifacts, {**separate, "backdrop": str(picture)})
-    shown = json.loads(catalog_file.read_text(encoding="utf-8"))["backdrop"]
-    assert (bundle / "app" / shown).read_bytes() == picture.read_bytes()
+    chunks = ((b"IHDR", struct.pack(">IIBBBBB", 40, 20, 8, 2, 0, 0, 0)), (b"IDAT", zlib.compress((b"\0" + b"\xff\0\0" * 40) * 20)), (b"IEND", b""))
+    red, module_icon = artifacts / "red.png", ROOT / "src/ui/kit.ico"
+    red.write_bytes(b"\x89PNG\r\n\x1a\n" + b"".join(
+        struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data)) for kind, data in chunks))
+    with_icon = [{**project["modules"][0], "icon": str(module_icon)}, *project["modules"][1:]]
+    before = digest(bundle / f'{project["name"]}.exe')
+    build(kit, artifacts, {**separate, "backdrop": str(picture), "icon": str(red), "modules": with_icon})
+    catalog = json.loads(catalog_file.read_text(encoding="utf-8"))
+    assert (bundle / "app" / catalog["backdrop"]).read_bytes() == picture.read_bytes()
+    assert (bundle / "app" / catalog["modules"][0]["icon"]).read_bytes() == module_icon.read_bytes()
+    program = bundle / f'{project["name"]}.exe'
+    assert digest(program) != before and ctypes.windll.shell32.ExtractIconExW(str(program), -1, None, None, 0) == 1
 
     published = digest(catalog_file)
     for change, expected in (
         ({"groups": [{**group, "modules": ["tray-menu"]}]}, "Combine at least two modules"),
         ({"groups": [{**group, "modules": ["tray-menu", "missing"]}]}, "Combined module is not included"),
         ({"groups": [group, {**group, "id": "group:again"}]}, "A module can only be combined once"),
-        ({"tray": {**project["tray"], "settingsIn": "header-lifecycle"}}, "doesn't open a tray menu"),
-        ({"tray": {**project["tray"], "settingsAt": "middle"}}, "at the top or bottom"),
+        ({"groups": [{**group, "settingsLayout": "tabs"}]}, "Unknown settings layout: tabs"),
+        ({"tray": {**project["tray"], "menus": {"header-lifecycle": [{"action": "quit"}]}}}, "doesn't open a tray menu"),
+        ({"tray": {**project["tray"], "menus": {"missing": [{"action": "quit"}]}}}, "Select an included module for every tray menu"),
+        ({"tray": {**project["tray"], "menus": {"tray-menu": [{"action": "quit", "at": "middle"}]}}}, "at the top or bottom"),
+        ({"tray": {**project["tray"], "icon": "sometimes"}}, "always, as a fallback, or never"),
         ({**separate, "backdrop": str(unsupported)}, "must be a JPG or PNG"),
         ({**separate, "backdrop": "missing.png"}, "File not found: missing.png"),
         ({"icon": "missing.ico"}, "File not found: missing.ico"),
+        ({"icon": str(unsupported)}, "Icons must be SVG, PNG, or ICO files"),
+        ({"icon": str(picture)}, "Could not convert the app icon"),
+        ({"modules": [{**with_icon[0], "icon": str(unsupported)}, *with_icon[1:]]}, "Icons must be SVG, PNG, or ICO files"),
         ({"output": str(artifacts)}, "This folder already has other files"),
         ({"compiler": str(artifacts)}, "compiler was not found"),
         ({"compiler": str(pathlib.Path(sys.executable))}, "compiler was not found"),

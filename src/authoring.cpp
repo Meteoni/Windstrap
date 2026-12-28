@@ -393,6 +393,11 @@ static std::vector<std::wstring> compiler_args(const Architecture& arch, const J
     return args;
 }
 
+static std::wstring icon_type(const fs::path& icon) {
+    for (auto type : {L".svg", L".png", L".ico"}) if (_wcsicmp(icon.extension().c_str(), type) == 0) return type;
+    throw std::runtime_error("Icons must be SVG, PNG, or ICO files");
+}
+
 // Write an Explorer icon into the selected launcher template.
 static void brand_icon(const fs::path& application, const fs::path& icon, std::string_view manifest = {}, int retries = 40) {
     const auto bytes = read_file(icon);
@@ -551,7 +556,7 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
     const auto clang = compiler_for_project(project, project_directory, data);
     const auto scratch = work_folder(output, app_id);
     const auto stage = scratch / L"portable";
-    const auto payload = stage / L"app";
+    const auto payload = stage / L"app", ui = payload / L"ui";
     const auto snapshots = scratch / L"snapshots";
     const auto export_stage = scratch / L"windhawk";
     const bool export_windhawk = project.value("exportWindhawk", false);
@@ -604,6 +609,8 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
         sources.push_back(std::move(source));
     }
     auto groups = group_definitions(project, listed);
+    for (const auto& module : project.at("modules")) settings_layout(module);
+    for (const auto& group : groups) settings_layout(group);
     auto tray = tray_definition(project, listed);
     size_t entries = sources.size();
     for (const auto& group : groups) entries -= group.at("modules").size() - 1;
@@ -622,18 +629,18 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
         {"administrator", admin}, {"upstream", upstream_commit}, {"modules", Json::array()}};
     try {
         fs::create_directories(payload);
-        fs::copy(kit_directory / L"templates" / (admin ? L"administrator" : L"standard"), payload, fs::copy_options::recursive);
+        fs::copy(kit_directory / L"templates" / (admin ? L"administrator" : L"standard"), ui, fs::copy_options::recursive);
         auto filename = wide(name) + L".exe";
-        fs::rename(payload / L"Launcher.exe", payload / filename);
-        fs::rename(payload / L"Launcher.pri", payload / (wide(name) + L".pri"));
+        fs::rename(ui / L"Launcher.exe", ui / filename);
+        fs::rename(ui / L"Launcher.pri", ui / (wide(name) + L".pri"));
         fs::copy_file(support / L"StartBundle.exe", stage / filename);
         auto icon = project.value("icon", "");
         auto app_icon = icon.empty() ? support / L"default.ico" : fs::absolute(project_directory / wide(icon));
-        if (_wcsicmp(app_icon.extension().c_str(), L".svg") == 0) {
+        if (icon_type(app_icon) != L".ico") {
             auto converted = scratch / L"app-icon.ico";
             auto log = diagnostics / L"app-icon.log";
             if (run_logged(support / L"IconConverter.exe", {app_icon.wstring(), converted.wstring()}, scratch, log, cancel)) {
-                throw ModuleBuildError("Could not convert the application SVG icon: " + read_file(log), {}, log);
+                throw ModuleBuildError("Could not convert the app icon: " + read_file(log), {}, log);
             }
             app_icon = std::move(converted);
         }
@@ -643,12 +650,13 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
             R"(<compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1"><application><supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/></application></compatibility>)"
             R"(<application xmlns="urn:schemas-microsoft-com:asm.v3"><windowsSettings><dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness></windowsSettings></application></assembly>)";
         brand_icon(stage / filename, app_icon, host_manifest);
-        if (!icon.empty()) brand_icon(payload / filename, app_icon);
+        if (!icon.empty()) brand_icon(ui / filename, app_icon);
         fs::create_directories(payload / L"runtime");
         fs::create_directories(payload / L"modules");
         fs::create_directories(payload / L"resources");
         fs::create_directories(snapshots);
         fs::copy(kit_directory / L"runtime", payload / L"runtime", fs::copy_options::recursive);
+        brand_icon(payload / L"runtime/ModHost.exe", app_icon); // Windows lists the processes of tool mods with it.
 
         if (backdrop == "wallpaper") catalog["backdrop"] = backdrop;
         else if (!backdrop.empty()) {
@@ -663,11 +671,7 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
         }
         auto package_icon = [&](const std::string& icon, const std::wstring& stem) {
             auto source = project_directory / wide(icon);
-            auto extension = source.extension().wstring();
-            if (_wcsicmp(extension.c_str(), L".svg") == 0) extension = L".svg";
-            else if (_wcsicmp(extension.c_str(), L".png") == 0) extension = L".png";
-            else throw std::runtime_error("Module icon must be an SVG or PNG file");
-            auto destination = fs::path(L"resources") / (stem + extension);
+            auto destination = fs::path(L"resources") / (stem + icon_type(source));
             fs::copy_file(source, payload / destination);
             return utf8(destination.generic_wstring());
         };
@@ -789,6 +793,7 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
                 }
                 if (!translations.empty()) module["translations"] = std::move(translations);
                 if (definition.contains("defaults")) module["defaults"] = definition["defaults"];
+                if (auto layout = settings_layout(definition); !layout.empty()) module["settingsLayout"] = layout;
                 if (auto icon = definition.value("icon", ""); !icon.empty()) module["icon"] = package_icon(icon, wide(id));
                 catalog["modules"].push_back(std::move(module));
             } catch (const Canceled&) { throw; }
@@ -803,9 +808,9 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
             catalog["groups"] = std::move(groups);
         }
         catalog["tray"] = std::move(tray);
-        if (auto id = catalog["tray"].value("settingsIn", ""); !id.empty()) {
-            for (const auto& module : catalog["modules"]) if (module["id"] == id && !module["trayMenu"].get<bool>()) {
-                throw std::runtime_error(module["name"].get<std::string>() + " doesn't open a tray menu that Settings can be added to");
+        for (const auto& module : catalog["modules"]) {
+            if (catalog["tray"].value("menus", Json::object()).contains(module["id"].get<std::string>()) && !module["trayMenu"].get<bool>()) {
+                throw std::runtime_error(module["name"].get<std::string>() + " doesn't open a tray menu that items can be added to");
             }
         }
         fs::create_directories(payload / L"engine/1");
