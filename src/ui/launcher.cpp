@@ -65,7 +65,7 @@ struct ModulePage : ModuleState {
     std::map<std::string, FieldVisibility> visibility;
     std::vector<std::pair<FrameworkElement, StackPanel>> containers; // Hidden while nothing in them is visible.
     std::vector<SettingsSection> sections;
-    std::map<std::string, std::wstring> typed; // Unsaved text on the Advanced page.
+    std::map<std::string, std::wstring> typed; // Unsaved text on the Advanced page or in a dialog.
     bool damaged = false; // The saved settings can't be read.
 
     bool changed() const { return settings_snapshot(draft) != committed || yaml_text != committed_yaml; }
@@ -220,6 +220,8 @@ struct SettingsWindow {
     bool preview = false;
     bool has_backdrop = false;
     bool closing = false;
+    ContentDialog open_dialog{nullptr};
+    std::function<Windows::Foundation::IAsyncAction()> question; // What to ask in place of the open dialog.
     bool remember_pane = false;
     Microsoft::UI::Dispatching::DispatcherQueueTimer timer{nullptr};
 
@@ -395,7 +397,7 @@ struct SettingsWindow {
             if (current) set_enabled(entries[*current], sender.template as<ToggleSwitch>().IsOn());
         });
         named<Button>(view, L"Resume").Click([this](auto&&, auto&&) {
-            if (!ask_host(host, HostAction::resume_engine)) confirm(view.XamlRoot(), L"Could not resume the modules", {}, {}, L"Close");
+            if (!ask_host(host, HostAction::resume_engine)) show_message(L"Could not resume the modules");
             poll();
         });
         named<SelectorBar>(view, L"Views").SelectionChanged([this](SelectorBar const& bar, auto&&) {
@@ -545,14 +547,45 @@ struct SettingsWindow {
     }
 
     bool unsaved() const { return !closing && std::ranges::any_of(pages, [](const ModulePage& page) { return page.changed() || !page.typed.empty(); }); }
-    fire_and_forget close_unsaved() {
+    // Show a dialog. A question about closing the window can take its place, and brings it back if the user stays.
+    // Dialogs with an editor keep its unsaved text in page.typed["dialog"] until then.
+    fire_and_forget show(ContentDialog dialog, ModulePage* page = nullptr) {
+        try {
+            do {
+                const auto closed = dialog.ShowAsync();
+                open_dialog = dialog;
+                co_await closed;
+                open_dialog = nullptr;
+                if (!question) break;
+                co_await std::exchange(question, nullptr)();
+            } while (!closing);
+        } catch (const hresult_error&) {} // Another dialog is open.
+        if (page) page->typed.erase("dialog");
+    }
+    void show_message(std::wstring_view title, const hstring& detail = {}) {
+        ContentDialog dialog;
+        dialog.XamlRoot(view.XamlRoot());
+        dialog.Title(box_value(hstring(title)));
+        if (!detail.empty()) dialog.Content(paragraph(detail));
+        dialog.CloseButtonText(L"Close");
+        show(dialog);
+    }
+    bool replace_dialog(std::function<Windows::Foundation::IAsyncAction()> next) {
+        if (!open_dialog) return false;
+        question = std::move(next);
+        open_dialog.Hide();
+        return true;
+    }
+    Windows::Foundation::IAsyncAction close_unsaved() {
+        if (replace_dialog([this] { return close_unsaved(); })) co_return;
         if (IsIconic(handle)) ShowWindow(handle, SW_RESTORE);
         if (!co_await confirm(view.XamlRoot(), L"Unsaved settings", L"You have unsaved settings changes. Are you sure you want to discard them?",
             L"Discard changes", L"Keep editing")) co_return;
         closing = true;
         PostMessageW(handle, WM_CLOSE, 0, 0);
     }
-    fire_and_forget quit() {
+    Windows::Foundation::IAsyncAction quit() {
+        if (replace_dialog([this] { return quit(); })) co_return;
         const auto name = catalog.at("name").get<std::string>();
         const bool discard = unsaved();
         if (!co_await confirm(view.XamlRoot(), label("Quit " + name + "?"), discard ? L"You have unsaved settings changes." : L"",
@@ -641,7 +674,7 @@ struct SettingsWindow {
     void refresh_status();
     void refresh_header();
     void apply(ModulePage& page);
-    fire_and_forget edit_yaml(ModulePage& page);
+    void edit_yaml(ModulePage& page);
     void render();
     void render_home(StackPanel panel);
     struct StartupMode { Startup mode; std::wstring title; };
@@ -659,7 +692,7 @@ struct SettingsWindow {
     void show_log() {
         const auto log = log_file(state);
         if (fs::is_regular_file(log)) ShellExecuteW(handle, L"open", log.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-        else confirm(view.XamlRoot(), L"There is no log yet", logging() ? L"Nothing has been logged so far." : L"Turn on debug logging first.", {}, L"Close");
+        else show_message(L"There is no log yet", logging() ? L"Nothing has been logged so far." : L"Turn on debug logging first.");
     }
     // Whether Settings stays closed when the app starts with Windows. The host reads this.
     bool start_in_tray() const { return window_layout.flag("startInTray", true); }
@@ -670,7 +703,7 @@ struct SettingsWindow {
         not_saved({});
         view.DispatcherQueue().TryEnqueue([this] { render(); });
     }
-    void not_saved(const hstring& reason) { confirm(view.XamlRoot(), L"Could not save this option", reason, {}, L"Close"); }
+    void not_saved(const hstring& reason) { show_message(L"Could not save this option", reason); }
     std::wstring start_in_tray_title() const {
         return catalog.value("tray", Json::object()).value("icon", "") == "never" ? L"Start hidden" : L"Start in tray";
     }
@@ -1141,7 +1174,7 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
             MenuFlyout menu;
             MenuFlyoutItem manual;
             manual.Text(L"Enter shortcut manually…");
-            manual.Click([this, &page, commit, control, &value, modifiers, names, key_name](auto&&, auto&&) -> fire_and_forget {
+            manual.Click([this, &page, commit, control, &value, modifiers, names, key_name](auto&&, auto&&) {
                 ContentDialog dialog;
                 dialog.XamlRoot(view.XamlRoot());
                 dialog.Title(box_value(L"Enter shortcut"));
@@ -1167,9 +1200,11 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
                     return key >= 7 && key < 255 && key != VK_CONTROL && key != VK_SHIFT && key != VK_MENU &&
                         key != VK_LWIN && key != VK_RWIN && (key < VK_LSHIFT || key > VK_RMENU);
                 };
-                keys.TextChanged([valid_key, key_name](AutoSuggestBox const& sender, AutoSuggestBoxTextChangedEventArgs const& args) {
+                for (const auto& box : boxes) box.Click([&page](auto&&, auto&&) { page.typed["dialog"]; });
+                keys.TextChanged([&page, valid_key, key_name](AutoSuggestBox const& sender, AutoSuggestBoxTextChangedEventArgs const& args) {
                     if (args.Reason() != AutoSuggestionBoxTextChangeReason::UserInput) return;
                     auto query = std::wstring(sender.Text());
+                    page.typed["dialog"] = query;
                     auto items = single_threaded_vector<Windows::Foundation::IInspectable>(); // ItemsSource fails with a list of strings.
                     for (unsigned key = 7; key < 255; ++key) {
                         if (!valid_key(key)) continue;
@@ -1208,8 +1243,7 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
                         args.Cancel(true);
                     }
                 });
-                try { co_await dialog.ShowAsync(); }
-                catch (const hresult_error& error) { page.notice = {error.message(), true}; refresh_status(); }
+                show(dialog, &page);
             });
             menu.Items().Append(manual);
             MenuFlyoutItem clear;
@@ -2020,7 +2054,7 @@ void SettingsWindow::apply(ModulePage& page) {
     refresh_status();
 }
 
-fire_and_forget SettingsWindow::edit_yaml(ModulePage& page) {
+void SettingsWindow::edit_yaml(ModulePage& page) {
     auto source = page.yaml_text.empty() ? settings_as_yaml(settings_snapshot(page.draft)) : page.yaml_text;
     ContentDialog dialog;
     dialog.XamlRoot(view.XamlRoot());
@@ -2038,6 +2072,11 @@ fire_and_forget SettingsWindow::edit_yaml(ModulePage& page) {
     editor.FontFamily(Media::FontFamily(L"Consolas"));
     ScrollViewer::SetVerticalScrollBarVisibility(editor, ScrollBarVisibility::Auto);
     set_accessible_name(editor, L"YAML settings");
+    editor.TextChanged([&page, initial = editor.Text()](auto const& sender, auto&&) {
+        const auto value = sender.template as<TextBox>().Text();
+        if (value == initial) page.typed.erase("dialog");
+        else page.typed["dialog"] = value;
+    });
     TextBlock error = paragraph(L"");
     error.Foreground(theme_brush(L"SystemFillColorCriticalBrush"));
     contents.Children().Append(editor);
@@ -2055,8 +2094,7 @@ fire_and_forget SettingsWindow::edit_yaml(ModulePage& page) {
             args.Cancel(true);
         }
     });
-    try { co_await dialog.ShowAsync(); }
-    catch (const hresult_error& error) { page.notice = {error.message(), true}; refresh_status(); }
+    show(dialog, &page);
 }
 
 #ifdef WINDSTRAP_BUNDLER
