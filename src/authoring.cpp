@@ -6,6 +6,8 @@
 #include "tray_model.hpp"
 #include <bcrypt.h>
 #include <objbase.h>
+#include <shellapi.h>
+#include <tlhelp32.h>
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -17,28 +19,62 @@
 
 using namespace kit;
 
+fs::path kit::compiler_in(const fs::path& path) {
+    std::error_code ignored;
+    if (fs::is_directory(path, ignored)) for (auto inside : {L"Compiler/bin/clang++.exe", L"bin/clang++.exe", L"clang++.exe"}) {
+        if (fs::is_regular_file(path / inside, ignored)) return (path / inside).lexically_normal();
+    }
+    return path;
+}
+
+// Folders that can hold Windhawk: where a copy is running or installed, then the usual places.
+static std::vector<fs::path> windhawk_folders() {
+    std::vector<fs::path> folders;
+    wchar_t path[32768];
+    if (GetEnvironmentVariableW(L"WINDHAWK_SDK", path, ARRAYSIZE(path))) folders.emplace_back(path);
+    Handle processes(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
+    PROCESSENTRY32W entry{sizeof(entry)};
+    if (processes.get() != INVALID_HANDLE_VALUE) for (BOOL more = Process32FirstW(processes.get(), &entry); more; more = Process32NextW(processes.get(), &entry)) {
+        if (_wcsicmp(entry.szExeFile, L"windhawk.exe")) continue;
+        Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ProcessID));
+        DWORD length = ARRAYSIZE(path);
+        if (process && QueryFullProcessImageNameW(process.get(), 0, path, &length)) folders.push_back(fs::path(path).parent_path());
+    }
+    DWORD size = sizeof(path);
+    if (!RegGetValueW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\Windhawk", L"ImagePath", RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
+            nullptr, path, &size)) {
+        int count = 0;
+        if (auto command = CommandLineToArgvW(path, &count)) {
+            if (count) folders.push_back(fs::path(command[0]).parent_path());
+            LocalFree(command);
+        }
+    }
+    for (PCWSTR variable : {L"ProgramFiles", L"LOCALAPPDATA", L"USERPROFILE"}) {
+        const auto length = GetEnvironmentVariableW(variable, path, ARRAYSIZE(path));
+        if (length && length < ARRAYSIZE(path)) for (auto name : {L"Windhawk", L"Portable Programs/Windhawk"}) folders.push_back(fs::path(path) / name);
+    }
+    return folders;
+}
+
 fs::path kit::compiler_for_project(const Json& project, const fs::path& project_directory, const fs::path& data_directory) {
     if (const auto path = project.value("compiler", ""); !path.empty()) {
-        return fs::absolute(project_directory / wide(path)).lexically_normal();
+        return compiler_in(fs::absolute(project_directory / wide(path)).lexically_normal());
     }
     if (const auto legacy = project.value("sdk", ""); !legacy.empty()) {
         return fs::absolute(project_directory / wide(legacy) / L"Compiler/bin/clang++.exe").lexically_normal();
     }
     wchar_t path[32768];
     DWORD length = GetEnvironmentVariableW(L"WINDSTRAP_COMPILER", path, ARRAYSIZE(path));
-    if (length && length < ARRAYSIZE(path)) return fs::absolute(path);
+    if (length && length < ARRAYSIZE(path)) return compiler_in(fs::absolute(path));
     const auto preferences = load_json(data_directory / L"compiler.json");
     if (const auto remembered = preferences.value("compiler", ""); !remembered.empty()) {
-        return (data_directory / wide(remembered)).lexically_normal();
+        // The remembered compiler can move or be removed. Look for another one then.
+        auto candidate = (data_directory / wide(remembered)).lexically_normal();
+        if (fs::is_regular_file(candidate)) return candidate;
     }
-
-    for (PCWSTR variable : {L"WINDHAWK_SDK", L"ProgramFiles", L"LOCALAPPDATA", L"USERPROFILE"}) {
-        length = GetEnvironmentVariableW(variable, path, ARRAYSIZE(path));
-        if (!length || length >= ARRAYSIZE(path)) continue;
-        for (const auto& root : {fs::path(path), fs::path(path) / L"Windhawk", fs::path(path) / L"Portable Programs/Windhawk"}) {
-            auto candidate = root / L"Compiler/bin/clang++.exe";
-            if (fs::is_regular_file(candidate)) return candidate;
-        }
+    for (const auto& folder : windhawk_folders()) {
+        std::error_code ignored;
+        if (auto candidate = folder / L"Compiler/bin/clang++.exe"; fs::is_regular_file(candidate, ignored)) return candidate;
     }
     return {};
 }
@@ -170,7 +206,7 @@ struct PeImage {
 };
 
 // Resolve PE addresses against raw section data without executing the image.
-static PeImage inspect_pe(std::string_view bytes) {
+static PeImage inspect_pe(std::string_view bytes, WORD machine = IMAGE_FILE_MACHINE_AMD64) {
     auto read = [&]<typename T>(size_t offset) {
         if (offset > bytes.size() || sizeof(T) > bytes.size() - offset) throw std::runtime_error("Truncated PE image");
         T result;
@@ -180,8 +216,8 @@ static PeImage inspect_pe(std::string_view bytes) {
     auto dos = read.operator()<IMAGE_DOS_HEADER>(0);
     if (dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew < 0) throw std::runtime_error("Invalid PE image");
     auto nt = read.operator()<IMAGE_NT_HEADERS64>(dos.e_lfanew);
-    if (nt.Signature != IMAGE_NT_SIGNATURE || nt.FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
-        nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) throw std::runtime_error("Expected an x64 PE image");
+    if (nt.Signature != IMAGE_NT_SIGNATURE || nt.FileHeader.Machine != machine) throw std::runtime_error("The PE image has an unexpected architecture");
+    const bool is_32_bit = machine == IMAGE_FILE_MACHINE_I386;
     size_t section_table = dos.e_lfanew + offsetof(IMAGE_NT_HEADERS64, OptionalHeader) + nt.FileHeader.SizeOfOptionalHeader;
     auto offset = [&](DWORD rva) -> size_t {
         for (unsigned index = 0; index < nt.FileHeader.NumberOfSections; ++index) {
@@ -199,7 +235,8 @@ static PeImage inspect_pe(std::string_view bytes) {
         return std::string(bytes.substr(start, end - start));
     };
     PeImage image;
-    auto directories = nt.OptionalHeader.DataDirectory;
+    const auto nt32 = read.operator()<IMAGE_NT_HEADERS32>(dos.e_lfanew);
+    auto directories = is_32_bit ? nt32.OptionalHeader.DataDirectory : nt.OptionalHeader.DataDirectory;
     if (auto rva = directories[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress) {
         auto table = read.operator()<IMAGE_EXPORT_DIRECTORY>(offset(rva));
         if (table.NumberOfNames) {
@@ -217,10 +254,11 @@ static PeImage inspect_pe(std::string_view bytes) {
             auto dll = name(entry.Name);
             for (auto& character : dll) if (character >= 'A' && character <= 'Z') character += 'a' - 'A';
             auto& symbols = image.imports[dll];
-            for (auto thunk = offset(entry.OriginalFirstThunk ? entry.OriginalFirstThunk : entry.FirstThunk);; thunk += sizeof(ULONGLONG)) {
-                auto symbol = read.operator()<ULONGLONG>(thunk);
+            for (auto thunk = offset(entry.OriginalFirstThunk ? entry.OriginalFirstThunk : entry.FirstThunk);; thunk += is_32_bit ? sizeof(DWORD) : sizeof(ULONGLONG)) {
+                const ULONGLONG symbol = is_32_bit ? read.operator()<DWORD>(thunk) : read.operator()<ULONGLONG>(thunk);
                 if (!symbol) break;
-                symbols.push_back(IMAGE_SNAP_BY_ORDINAL64(symbol) ? "#" + std::to_string(IMAGE_ORDINAL64(symbol))
+                const bool ordinal = is_32_bit ? IMAGE_SNAP_BY_ORDINAL32(symbol) : IMAGE_SNAP_BY_ORDINAL64(symbol);
+                symbols.push_back(ordinal ? "#" + std::to_string(IMAGE_ORDINAL64(symbol))
                     : name(static_cast<DWORD>(symbol) + sizeof(WORD)));
             }
         }
@@ -229,11 +267,32 @@ static PeImage inspect_pe(std::string_view bytes) {
     return image;
 }
 
-static constexpr PCWSTR target = L"--target=x86_64-w64-mingw32";
+// A processor architecture that mods are compiled for, with Windhawk's name for its folder.
+struct Architecture {
+    PCWSTR target, folder, exported;
+    WORD machine;
+    // Files for x64 are kept directly in their folder, and others in a folder inside it.
+    fs::path in(const fs::path& parent) const { return machine == IMAGE_FILE_MACHINE_AMD64 ? parent : parent / folder; }
+};
+static constexpr Architecture x64{L"--target=x86_64-w64-mingw32", L"64", L"x64", IMAGE_FILE_MACHINE_AMD64},
+    x86{L"--target=i686-w64-mingw32", L"32", L"x86", IMAGE_FILE_MACHINE_I386},
+    arm64{L"--target=aarch64-w64-mingw32", L"arm64", L"arm64", IMAGE_FILE_MACHINE_ARM64};
+
+// Follow Windhawk's compile_targets.rs: a mod without @architecture is built for x86 and x86-64, and x86-64 includes ARM64 where it's enabled.
+static std::vector<Architecture> architectures(const Json& metadata, bool with_arm64) {
+    const auto listed = metadata.value("architecture", std::vector<std::string>{});
+    auto lists = [&](std::string_view name) { return std::ranges::find(listed, name) != listed.end(); };
+    const bool all = listed.empty();
+    std::vector<Architecture> result;
+    if (all || lists("x86-64") || lists("amd64")) result.push_back(x64);
+    if (all || lists("x86")) result.push_back(x86);
+    if (with_arm64 && (all || lists("x86-64") || lists("arm64"))) result.push_back(arm64);
+    return result;
+}
 
 // Compile and link against the headers and import library used by actual bundles.
 std::string kit::compiler_version(const fs::path& compiler, const fs::path& support, const fs::path& diagnostics) {
-    if (compiler.empty()) throw std::runtime_error("Choose a Clang compiler for Windows x64 (LLVM-MinGW)");
+    if (compiler.empty()) throw std::runtime_error("No compiler was found. Install Windhawk with its development tools, or set \"compiler\" to its folder.");
     if (!fs::is_regular_file(compiler) || _wcsicmp(compiler.extension().c_str(), L".exe")) {
         throw std::runtime_error("Compiler executable not found: " + utf8(compiler.wstring()));
     }
@@ -247,17 +306,17 @@ std::string kit::compiler_version(const fs::path& compiler, const fs::path& supp
         throw std::runtime_error("Could not query the compiler.\n" + read_file(version_log));
     }
     auto version = read_file(version_log);
-    if (version.find("clang version") == version.npos) throw std::runtime_error("Choose a Clang compiler for Windows x64 (LLVM-MinGW)");
+    if (version.find("clang version") == version.npos) throw std::runtime_error("This isn't Windhawk's compiler: " + utf8(compiler.wstring()));
     version.resize((std::min)(version.size(), version.find_first_of("\r\n")));
     const auto source = directory / L"probe.cpp";
     const auto dll = directory / L"probe.dll";
     write_file(source, "#include <windhawk_api.h>\n#include <string>\n"
         "extern \"C\" __declspec(dllexport) int probe() { return Wh_GetIntSetting(L\"probe\") + std::wstring(L\"x64\").size(); }\n");
-    if (run_logged(compiler, {L"--driver-mode=g++", target, L"-std=c++23", L"-fuse-ld=lld", L"-stdlib=libc++",
+    if (run_logged(compiler, {L"--driver-mode=g++", x64.target, L"-std=c++23", L"-fuse-ld=lld", L"-stdlib=libc++",
             L"-DUNICODE", L"-D_UNICODE", L"-DWH_MOD", L"-mguard=cf-nochecks", L"-shared", L"-static",
             L"-I", (support / L"include").wstring(), source.wstring(), (support / L"windhawk.lib").wstring(), L"-o", dll.wstring()},
             directory, probe_log)) {
-        throw std::runtime_error("This compiler could not build a Windows x64 GNU DLL. Select a Clang/LLVM-MinGW toolchain with its C++ headers and linker.\n" + read_file(probe_log));
+        throw std::runtime_error("This compiler could not build a Windows x64 DLL. Choose the one that comes with Windhawk.\n" + read_file(probe_log));
     }
     if (!inspect_pe(read_file(dll)).imports.contains("windhawk.dll")) {
         throw std::runtime_error("The selected compiler did not produce a Windhawk-compatible DLL");
@@ -267,7 +326,7 @@ std::string kit::compiler_version(const fs::path& compiler, const fs::path& supp
 
 // The compiler argument order and compatibility includes follow Windhawk's
 // GPL-3.0 flags.rs at the pinned revision. Compile the same UTF-8 snapshot used for parsing.
-static std::vector<std::wstring> compiler_args(const Json& metadata, const fs::path& support,
+static std::vector<std::wstring> compiler_args(const Architecture& arch, const Json& metadata, const fs::path& support,
     const fs::path& source, const fs::path& original, const fs::path& result, bool windstrap) {
     const auto id = metadata.at("id").get<std::string>();
     const auto version = metadata.value("version", "1.0");
@@ -289,7 +348,7 @@ static std::vector<std::wstring> compiler_args(const Json& metadata, const fs::p
             throw std::runtime_error("Compiler option conflicts with a controlled build output: " + utf8(option));
         }
     }
-    std::vector<std::wstring> args{L"--driver-mode=g++", target, L"-std=c++23", L"-fuse-ld=lld", L"-stdlib=libc++",
+    std::vector<std::wstring> args{L"--driver-mode=g++", arch.target, L"-std=c++23", L"-fuse-ld=lld", L"-stdlib=libc++",
         L"-O2", L"-ffp-exception-behavior=maytrap", L"-mguard=cf-nochecks", L"-shared", L"-static"};
     if (std::ranges::none_of(options, [](const auto& arg) { return arg.starts_with(L"-g") && arg != L"-g0"; })) args.push_back(L"-s");
     args.insert(args.end(), {L"-DUNICODE", L"-D_UNICODE", L"-Wno-unneeded-internal-declaration", L"-Wno-deprecated-declarations"});
@@ -307,7 +366,7 @@ static std::vector<std::wstring> compiler_args(const Json& metadata, const fs::p
     args.insert(args.end(), {L"-D__USE_MINGW_ANSI_STDIO=0", L"-DWH_MOD", L"-DWH_MOD_ID=" + literal(id),
         L"-DWH_MOD_VERSION=" + literal(version), L"-DWH_WINDHAWK_VERSION=0x02000000",
         L"-I", (support / L"include").wstring(), L"-iquote", original.parent_path().wstring(),
-        source.wstring(), (support / L"windhawk.lib").wstring(), L"-include", L"windhawk_api.h",
+        source.wstring(), (arch.in(support) / L"windhawk.lib").wstring(), L"-include", L"windhawk_api.h",
         L"-Wl,--export-all-symbols", L"-o", result.wstring()});
     if (windstrap) args.insert(args.end(), {L"-DWINDSTRAP=1", L"-include", L"windstrap_api.h"});
     args.insert(args.end(), options.begin(), options.end());
@@ -320,7 +379,7 @@ static std::vector<std::wstring> compiler_args(const Json& metadata, const fs::p
 }
 
 // Write an Explorer icon into the selected launcher template.
-static void brand_icon(const fs::path& application, const fs::path& icon, std::string_view manifest = {}) {
+static void brand_icon(const fs::path& application, const fs::path& icon, std::string_view manifest = {}, int retries = 40) {
     const auto bytes = read_file(icon);
     auto word = [&](size_t offset) { WORD value; memcpy(&value, &bytes[offset], 2); return value; };
     auto dword = [&](size_t offset) { DWORD value; memcpy(&value, &bytes[offset], 4); return value; };
@@ -350,7 +409,12 @@ static void brand_icon(const fs::path& application, const fs::path& icon, std::s
         EndUpdateResourceW(update, TRUE);
         throw;
     }
-    if (!EndUpdateResourceW(update, FALSE)) win_error("Commit launcher icon");
+    if (EndUpdateResourceW(update, FALSE)) return;
+    const auto error = GetLastError();
+    // Another program, such as an antivirus, can still be reading the copied file.
+    if (!retries || (error != ERROR_OPEN_FAILED && error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED)) win_error("Commit launcher icon", error);
+    Sleep(50);
+    brand_icon(application, icon, manifest, retries - 1);
 }
 
 void kit::bundle(const Json& project, const fs::path& project_directory, const fs::path& kit_directory,
@@ -437,10 +501,19 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
         fs::create_directories(payload / L"modules");
         fs::create_directories(payload / L"resources");
         fs::create_directories(snapshots);
-        if (export_windhawk) fs::create_directories(export_stage / L"x64");
         fs::copy(kit_directory / L"runtime", payload / L"runtime", fs::copy_options::recursive);
         const auto compat = inspect_pe(read_file(payload / L"runtime/windhawk.dll"));
-        const auto engine = inspect_pe(read_file(kit_directory / L"engine/1/64/windhawk.dll"));
+        if (auto backdrop = project.value("backdrop", ""); backdrop == "wallpaper") catalog["backdrop"] = backdrop;
+        else if (!backdrop.empty()) {
+            const auto source = project_directory / wide(backdrop);
+            const auto extension = source.extension().wstring();
+            if (std::ranges::none_of(std::array{L".jpg", L".jpeg", L".png"}, [&](auto type) { return _wcsicmp(extension.c_str(), type) == 0; })) {
+                throw std::runtime_error("The Home background must be a JPG or PNG file");
+            }
+            const auto destination = fs::path(L"resources") / (L"backdrop" + extension);
+            fs::copy_file(source, payload / destination);
+            catalog["backdrop"] = utf8(destination.generic_wstring());
+        }
         auto package_icon = [&](const std::string& icon, const std::wstring& stem) {
             auto source = project_directory / wide(icon);
             auto extension = source.extension().wstring();
@@ -453,8 +526,10 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
         };
         const auto version = compiler_version(clang, support, diagnostics);
         std::set<std::string> ids;
-        wchar_t system_directory[MAX_PATH];
+        std::set<std::wstring> engine_folders{x64.folder}; // The host itself always loads the x64 engine.
+        wchar_t system_directory[MAX_PATH], system_directory_32[MAX_PATH];
         if (!GetSystemDirectoryW(system_directory, ARRAYSIZE(system_directory))) win_error("Find Windows system directory");
+        if (!GetSystemWow64DirectoryW(system_directory_32, ARRAYSIZE(system_directory_32))) win_error("Find Windows system directory");
 
         unsigned module_index = 0;
         for (const auto& definition : project.at("modules")) {
@@ -471,79 +546,98 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
                 if (!std::regex_match(id, std::regex("[a-z0-9][a-z0-9-]*")) || !ids.insert(id).second) {
                     throw std::runtime_error("Invalid or duplicate mod ID: " + id);
                 }
-                if (auto arch = metadata.value("architecture", std::vector<std::string>{}); !arch.empty() &&
-                    std::ranges::find(arch, "x86-64") == arch.end() && std::ranges::find(arch, "amd64") == arch.end()) {
-                    throw std::runtime_error("Mod metadata does not allow x64");
-                }
+                const auto targets = architectures(metadata, project.value("arm64", false));
+                if (targets.empty()) throw std::runtime_error("This mod is only for ARM64 programs. Turn on support for them for the app.");
                 auto snapshot = snapshots / (wide(id) + L".wh.cpp");
-                auto dll = payload / L"modules" / (wide(id) + L".dll");
                 write_file(snapshot, source);
                 progress(L"Compiling " + wide(metadata.value("name", id)) + L"…");
                 // A mod that uses Windstrap's API needs a second DLL without it for Windhawk.
                 const bool windstrap = source.find("WINDSTRAP") != source.npos;
-                const auto export_dll = export_stage / L"x64" / dll.filename();
-                auto exit_code = run_logged(clang, compiler_args(metadata, support, snapshot, input, dll, windstrap), input.parent_path(), log);
-                if (!exit_code && windstrap && export_windhawk) {
-                    exit_code = run_logged(clang, compiler_args(metadata, support, snapshot, input, export_dll, false), input.parent_path(), log);
-                }
-                // The staged source disappears on failure. Keep source locations clickable in the log.
-                auto compiler_output = read_file(log);
-                for (const auto& staged_name : {utf8(snapshot.wstring()), utf8(snapshot.generic_wstring())}) {
-                    for (size_t at = 0; (at = compiler_output.find(staged_name, at)) != std::string::npos;) {
-                        auto original_name = utf8(input.wstring());
-                        compiler_output.replace(at, staged_name.size(), original_name);
-                        at += original_name.size();
-                    }
-                }
-                write_file(log, compiler_output);
-                if (exit_code) throw std::runtime_error("Clang compilation failed");
-                const auto dll_bytes = read_file(dll);
-                const auto image = inspect_pe(dll_bytes);
-                const bool modern = image.exports.contains("InternalWhToolModMarker");
-                const bool legacy = image.exports.contains("_Z14WhTool_ModInitv") && image.exports.contains("_Z10Wh_ModInitv") &&
-                    (source.find("L\"-tool-mod\"") != source.npos || source.find("L\"-windhawk-tool-mod\"") != source.npos);
-                const bool injected = !modern && !legacy;
-                if (!image.exports.contains("InternalWhModPtr") || !image.exports.contains("_Z10Wh_ModInitv")) {
-                    throw std::runtime_error("PE exports do not identify a supported Windhawk mod");
-                }
-                if (injected && std::ranges::all_of(metadata.value("include", std::vector<std::string>{}),
-                    [](const auto& process) { return _stricmp(process.c_str(), "windhawk.exe") == 0; })) {
-                    throw std::runtime_error("The mod has no @include process that Windstrap can load it into");
-                }
-                if (image.delay_loads) throw std::runtime_error("Delay-loaded DLL dependencies require explicit compatibility support");
+                PeImage image; // The first build, which is the x64 one unless the mod excludes x64.
+                bool modern = false, injected = false;
+                std::string hash, export_hash;
+                Json libraries = Json::object();
                 std::set<std::string> dependencies;
-                std::function<void(const PeImage&)> package_dependencies = [&](const PeImage& pe) {
-                    for (const auto& [dependency, symbols] : pe.imports) {
-                        if (dependency == "windhawk.dll") {
-                            for (const auto& symbol : symbols) if (!(injected ? engine : compat).exports.contains(symbol)) {
-                                throw std::runtime_error("Unsupported Windhawk API import: " + symbol);
-                            }
-                            continue;
-                        }
-                        if (dependency.starts_with("api-ms-win-") || dependency.starts_with("ext-ms-win-") ||
-                            fs::is_regular_file(fs::path(system_directory) / wide(dependency))) continue;
-                        if (!std::regex_match(dependency, std::regex("[a-z0-9_+.-]+\\.(dll|whl)"))) {
-                            throw std::runtime_error("Invalid DLL dependency name: " + dependency);
-                        }
-                        if (injected) throw std::runtime_error("Mods that run inside other processes can't bring their own DLL: " + dependency);
-                        if (!dependencies.insert(dependency).second) continue;
-                        const auto bin = clang.parent_path();
-                        const fs::path locations[]{bin, bin.parent_path() / L"x86_64-w64-mingw32/bin",
-                            bin.parent_path().parent_path() / L"ModsRuntime/64"};
-                        const auto located = std::ranges::find_if(locations, [&](const auto& location) {
-                            return fs::is_regular_file(location / wide(dependency));
-                        });
-                        if (located == std::ranges::end(locations)) throw std::runtime_error("Missing compiler runtime dependency: " + dependency);
-                        const auto bytes = read_file(*located / wide(dependency));
-                        write_file(payload / L"runtime" / wide(dependency), bytes);
-                        package_dependencies(inspect_pe(bytes));
+                for (const auto& arch : targets) {
+                    const bool first = libraries.empty();
+                    if (!first && !injected) break; // Tool mods run in Windstrap's own x64 process.
+                    const auto dll = arch.in(payload / L"modules") / (wide(id) + L".dll");
+                    const auto export_dll = export_stage / arch.exported / dll.filename();
+                    fs::create_directories(dll.parent_path());
+                    if (export_windhawk) fs::create_directories(export_dll.parent_path());
+                    auto exit_code = run_logged(clang, compiler_args(arch, metadata, support, snapshot, input, dll, windstrap), input.parent_path(), log);
+                    if (!exit_code && windstrap && export_windhawk) {
+                        exit_code = run_logged(clang, compiler_args(arch, metadata, support, snapshot, input, export_dll, false), input.parent_path(), log);
                     }
-                };
-                package_dependencies(image);
-                if (export_windhawk) {
-                    fs::copy_file(snapshot, export_stage / snapshot.filename());
-                    if (!windstrap) fs::copy_file(dll, export_dll);
+                    // The staged source disappears on failure. Keep source locations clickable in the log.
+                    auto compiler_output = read_file(log);
+                    for (const auto& staged_name : {utf8(snapshot.wstring()), utf8(snapshot.generic_wstring())}) {
+                        for (size_t at = 0; (at = compiler_output.find(staged_name, at)) != std::string::npos;) {
+                            auto original_name = utf8(input.wstring());
+                            compiler_output.replace(at, staged_name.size(), original_name);
+                            at += original_name.size();
+                        }
+                    }
+                    write_file(log, compiler_output);
+                    if (exit_code) throw std::runtime_error("Clang compilation failed for " + utf8(arch.exported));
+                    const auto dll_bytes = read_file(dll);
+                    const auto built = inspect_pe(dll_bytes, arch.machine);
+                    if (!built.exports.contains("InternalWhModPtr") || !built.exports.contains("_Z10Wh_ModInitv")) {
+                        throw std::runtime_error("PE exports do not identify a supported Windhawk mod");
+                    }
+                    if (built.delay_loads) throw std::runtime_error("Delay-loaded DLL dependencies require explicit compatibility support");
+                    if (first) {
+                        image = built;
+                        hash = sha256(dll_bytes);
+                        modern = image.exports.contains("InternalWhToolModMarker");
+                        const bool legacy = image.exports.contains("_Z14WhTool_ModInitv") &&
+                            (source.find("L\"-tool-mod\"") != source.npos || source.find("L\"-windhawk-tool-mod\"") != source.npos);
+                        injected = !modern && !legacy;
+                        if (!injected && arch.machine != x64.machine) throw std::runtime_error("Mod metadata does not allow x64");
+                        if (injected && std::ranges::all_of(metadata.value("include", std::vector<std::string>{}),
+                            [](const auto& process) { return _stricmp(process.c_str(), "windhawk.exe") == 0; })) {
+                            throw std::runtime_error("The mod has no @include process that Windstrap can load it into");
+                        }
+                    }
+                    const auto engine_folder = kit_directory / L"engine/1" / arch.folder;
+                    const auto api = injected ? inspect_pe(read_file(engine_folder / L"windhawk.dll"), arch.machine) : compat;
+                    const fs::path system = arch.machine == x86.machine ? system_directory_32 : system_directory;
+                    std::function<void(const PeImage&)> package_dependencies = [&](const PeImage& pe) {
+                        for (const auto& [dependency, symbols] : pe.imports) {
+                            if (dependency == "windhawk.dll") {
+                                for (const auto& symbol : symbols) if (!api.exports.contains(symbol)) {
+                                    throw std::runtime_error("Unsupported Windhawk API import: " + symbol);
+                                }
+                                continue;
+                            }
+                            if (dependency.starts_with("api-ms-win-") || dependency.starts_with("ext-ms-win-") ||
+                                fs::is_regular_file(system / wide(dependency))) continue;
+                            if (!std::regex_match(dependency, std::regex("[a-z0-9_+.-]+\\.(dll|whl)"))) {
+                                throw std::runtime_error("Invalid DLL dependency name: " + dependency);
+                            }
+                            if (injected) throw std::runtime_error("Mods that run inside other processes can't bring their own DLL: " + dependency);
+                            if (!dependencies.insert(dependency).second) continue;
+                            const auto bin = clang.parent_path();
+                            const fs::path locations[]{bin, bin.parent_path() / L"x86_64-w64-mingw32/bin",
+                                bin.parent_path().parent_path() / L"ModsRuntime/64"};
+                            const auto located = std::ranges::find_if(locations, [&](const auto& location) {
+                                return fs::is_regular_file(location / wide(dependency));
+                            });
+                            if (located == std::ranges::end(locations)) throw std::runtime_error("Missing compiler runtime dependency: " + dependency);
+                            const auto bytes = read_file(*located / wide(dependency));
+                            write_file(payload / L"runtime" / wide(dependency), bytes);
+                            package_dependencies(inspect_pe(bytes));
+                        }
+                    };
+                    package_dependencies(built);
+                    if (export_windhawk) {
+                        if (!windstrap) fs::copy_file(dll, export_dll);
+                        else if (first) export_hash = sha256(read_file(export_dll));
+                    }
+                    libraries[utf8(arch.folder)] = sha256(dll_bytes);
+                    if (injected) engine_folders.insert(arch.folder);
                 }
+                if (export_windhawk) fs::copy_file(snapshot, export_stage / snapshot.filename());
                 Json module = {{"id", id}, {"name", definition.value("name", metadata.value("name", id))},
                     {"metadata", metadata}, {"schema", parsed["initialSettings"]}, {"glyph", definition.value("glyph", default_module_glyph)},
                     {"restartLabel", definition.value("restartLabel", "")}, {"presentation", definition.value("presentation", Json::object())},
@@ -551,9 +645,10 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
                     {"reload", injected || image.exports.contains("_Z25WhTool_ModSettingsChangedv")},
                     {"trayMenu", !injected && image.uses("shell32.dll", "Shell_NotifyIconW") &&
                         (image.uses("user32.dll", "TrackPopupMenu") || image.uses("user32.dll", "TrackPopupMenuEx"))},
-                    {"sourceSha256", sha256(source)}, {"dllSha256", sha256(dll_bytes)}, {"dependencies", dependencies},
+                    {"sourceSha256", sha256(source)}, {"dllSha256", hash}, {"dependencies", dependencies},
                     {"compiler", version}};
-                if (windstrap && export_windhawk) module["exportDllSha256"] = sha256(read_file(export_dll));
+                if (injected) module["libraries"] = std::move(libraries);
+                if (!export_hash.empty()) module["exportDllSha256"] = export_hash;
                 static const std::regex localized(R"(\$(?:name|description|options):([a-zA-Z0-9_-]+)[ \t]*:)");
                 Json translations = Json::object();
                 for (auto match = std::sregex_iterator(source.begin(), source.end(), localized); match != std::sregex_iterator(); ++match) {
@@ -585,7 +680,11 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
             }
         }
         if (std::ranges::any_of(catalog["modules"], runs_in_engine)) {
-            fs::copy(kit_directory / L"engine", payload / L"engine", fs::copy_options::recursive);
+            for (const auto& folder : engine_folders) {
+                fs::create_directories(payload / L"engine/1");
+                fs::copy(kit_directory / L"engine/1" / folder, payload / L"engine/1" / folder, fs::copy_options::recursive);
+            }
+            fs::copy_file(kit_directory / L"engine/1/engine.ini", payload / L"engine/1/engine.ini");
         }
         if (fs::is_directory(kit_directory / L"licenses")) fs::copy(kit_directory / L"licenses", payload / L"licenses", fs::copy_options::recursive);
         for (const auto& publication : publications) {

@@ -9,6 +9,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <ranges>
 #include <sstream>
 #include <thread>
 
@@ -73,7 +74,7 @@ struct BundlerWindow {
     fs::path compiler, failed_source, status_target;
     bool output_was_edited = false;
     bool name_was_edited = false;
-    bool checking_compiler = false;
+    bool checking_compiler = false, compiler_missing = false;
     bool busy = false;
     bool rendering = false;
     bool showing_summary = true;
@@ -96,8 +97,11 @@ struct BundlerWindow {
         MenuFlyout profile_menu;
         profile_menu.Opening([this](auto const& sender, auto&&) { fill_profiles(sender.template as<MenuFlyout>()); });
         profile.Flyout(profile_menu);
-        profile.MaxWidth(320);
-        profile.Padding({10, 3, 10, 4});
+        window.SizeChanged([this](auto&&, WindowSizeChangedEventArgs const& event) {
+            profile.Width(std::clamp(event.Size().Width - 470.0, 180.0, 300.0));
+        });
+        profile.Height(32);
+        profile.HorizontalAlignment(HorizontalAlignment::Center);
         set_accessible_name(profile, L"Profile");
         set_mica_content(window, view, profile);
         auto handle = hwnd(window);
@@ -138,6 +142,9 @@ struct BundlerWindow {
         named<ToggleSwitch>(view, L"Administrator").Toggled([this](auto const& sender, auto&&) {
             set_option("administrator", sender.template as<ToggleSwitch>().IsOn());
         });
+        named<ToggleSwitch>(view, L"Arm64").Toggled([this](auto const& sender, auto&&) {
+            set_option("arm64", sender.template as<ToggleSwitch>().IsOn());
+        });
         named<ToggleSwitch>(view, L"ExportWindhawk").Toggled([this](auto const& sender, auto&&) {
             set_option("exportWindhawk", sender.template as<ToggleSwitch>().IsOn());
         });
@@ -174,6 +181,20 @@ struct BundlerWindow {
             show_icon();
             save_project();
         });
+        auto set_backdrop = [this](const std::string& backdrop) {
+            if (backdrop.empty()) project.erase("backdrop");
+            else project["backdrop"] = backdrop;
+            show_backdrop_choice();
+            save_project();
+        };
+        named<MenuFlyoutItem>(view, L"BackdropNone").Click([set_backdrop](auto&&, auto&&) { set_backdrop(""); });
+        named<MenuFlyoutItem>(view, L"BackdropWallpaper").Click([set_backdrop](auto&&, auto&&) { set_backdrop("wallpaper"); });
+        named<MenuFlyoutItem>(view, L"BackdropImage").Click([this, set_backdrop](auto&&, auto&&) {
+            try {
+                auto paths = pick(hwnd(window), false, false, L"*.jpg;*.jpeg;*.png");
+                if (!paths.empty()) set_backdrop(saved_path(paths.front(), project_path.parent_path()));
+            } catch (const hresult_error& error) { status(error.message()); }
+        });
         named<Button>(view, L"Browse").Click([this, output](auto&&, auto&&) {
             try {
                 auto paths = pick(hwnd(window), true, false);
@@ -207,15 +228,15 @@ struct BundlerWindow {
         });
         named<Button>(view, L"SelectCompiler").Click([this](auto&&, auto&&) {
             try {
-                auto paths = pick(hwnd(window), false, false, L"*.exe");
-                if (!paths.empty()) check_compiler(paths.front(), true);
+                auto paths = pick(hwnd(window), true, false);
+                if (!paths.empty()) check_compiler(compiler_in(paths.front()), true);
             } catch (const hresult_error& error) { status(error.message()); }
         });
         auto compiler_path = named<TextBox>(view, L"CompilerPath");
         compiler_path.TextChanged([this, compiler_path](auto&&, auto&&) {
             if (!checking_compiler) {
                 auto current = std::wstring(compiler_path.Text());
-                compiler_feedback(current.empty() || current == compiler.wstring() ? L"" : L"Press Enter to check this compiler path.");
+                compiler_feedback(current.empty() || current == compiler.wstring() ? L"" : L"Press Enter to use this folder.");
             }
             update_build_button();
         });
@@ -226,8 +247,12 @@ struct BundlerWindow {
             auto first = path.find_first_not_of(L" \t\"");
             if (first == path.npos) { compiler_path.Text(L""); return; }
             path = path.substr(first, path.find_last_not_of(L" \t\"") - first + 1);
-            try { check_compiler(fs::absolute(project_path.parent_path() / path).lexically_normal(), true); }
+            try { check_compiler(compiler_in(fs::absolute(project_path.parent_path() / path).lexically_normal()), true); }
             catch (const std::exception& error) { compiler_feedback(wide(error.what()), true); }
+        });
+        // Windhawk can be installed while the window is open.
+        window.Activated([this](auto&&, WindowActivatedEventArgs const& event) {
+            if (event.WindowActivationState() != WindowActivationState::Deactivated && compiler_missing) find_compiler();
         });
         open_project(project_path);
         window.Activate();
@@ -248,6 +273,7 @@ struct BundlerWindow {
         if (!output_was_edited) set_default_output();
         else named<TextBox>(view, L"Output").Text(fs::absolute(project_path.parent_path() / wide(project.value("output", ""))).lexically_normal().wstring());
         named<ToggleSwitch>(view, L"Administrator").IsOn(project.value("administrator", false));
+        named<ToggleSwitch>(view, L"Arm64").IsOn(project.value("arm64", false));
         named<ToggleSwitch>(view, L"ExportWindhawk").IsOn(project.value("exportWindhawk", false));
         named<Button>(view, L"StatusAction").Visibility(Visibility::Collapsed);
         if (is_profile()) {
@@ -257,9 +283,13 @@ struct BundlerWindow {
         failed_source.clear();
         page = app_page;
         show_icon();
+        show_backdrop_choice();
         show_profile();
         show_summary();
         render();
+        find_compiler();
+    }
+    void find_compiler() {
         try { check_compiler(compiler_for_project(project, project_path.parent_path(), data), false); }
         catch (const std::exception& error) { compiler_feedback(wide(error.what()), true); }
     }
@@ -428,6 +458,39 @@ struct BundlerWindow {
         save_project();
     }
 
+    fs::path source_path(size_t index) const {
+        return (project_path.parent_path() / wide(project.at("modules")[index].at("source").get<std::string>())).lexically_normal();
+    }
+    bool source_missing(size_t index) const {
+        std::error_code ignored;
+        return !fs::exists(source_path(index), ignored);
+    }
+    // Point a module to its moved source file, and other missing ones to the files beside it.
+    void locate(size_t index) {
+        if (busy) return;
+        try {
+            const auto paths = pick(hwnd(window), false, false, L"*.wh.cpp");
+            if (paths.empty()) return;
+            auto use = [&](size_t module, const fs::path& path) {
+                for (size_t other = 0; other < parsed_sources.size(); ++other) {
+                    if (other != module && _wcsicmp(source_path(other).c_str(), path.c_str()) == 0) return false;
+                }
+                project["modules"][module]["source"] = saved_path(path, project_path.parent_path());
+                parsed_sources[module] = get_source(project["modules"][module]);
+                return true;
+            };
+            if (!use(index, paths.front())) return status(L"That file is already used by another module.");
+            page = project["modules"][index].at("source").get<std::string>();
+            for (size_t other = 0; other < parsed_sources.size(); ++other) {
+                const auto beside = paths.front().parent_path() / source_path(other).filename();
+                if (source_missing(other) && fs::is_regular_file(beside)) use(other, beside);
+            }
+            save_project();
+            show_summary();
+            render();
+        } catch (const hresult_error& error) { status(error.message()); }
+    }
+
     void status(std::wstring_view message) {
         showing_summary = false;
         auto control = named<TextBlock>(view, L"Status");
@@ -465,6 +528,14 @@ struct BundlerWindow {
         }(preview, fallback, path.empty() ? root / L"authoring/default.ico" : project_path.parent_path() / path);
     }
 
+    void show_backdrop_choice() {
+        const auto backdrop = project.value("backdrop", "");
+        const auto path = fs::path(wide(backdrop));
+        auto control = named<TextBlock>(view, L"BackdropLabel");
+        control.Text(backdrop.empty() ? L"None" : backdrop == "wallpaper" ? L"Desktop wallpaper" : path.filename().wstring());
+        ToolTipService::SetToolTip(control, box_value(control.Text()));
+    }
+
     void update_build_button() {
         named<Button>(view, L"Build").IsEnabled(!busy && !checking_compiler && !compiler.empty() && !parsed_sources.empty()
             && named<TextBox>(view, L"CompilerPath").Text() == compiler.wstring()
@@ -480,8 +551,21 @@ struct BundlerWindow {
         control.Visibility(message.empty() ? Visibility::Collapsed : Visibility::Visible);
     }
 
+    // Say how a working compiler differs from the one that comes with the pinned Windhawk release.
+    static std::wstring compiler_note(const fs::path& path, std::wstring_view version) {
+        if (!fs::is_regular_file(path.parent_path().parent_path() / L"include/winrt/base.h")) {
+            return L"This isn't Windhawk's compiler. Mods that use WinRT won't compile.";
+        }
+        const auto tested = wide(tested_compiler);
+        if (version.find(L"clang version " + tested) != version.npos) return {};
+        const auto start = version.find(L"clang version ") + 14;
+        return L"Windstrap was tested with Clang " + tested + L". This is " + std::wstring(version.substr(start, version.find(L' ', start) - start)) + L".";
+    }
+
     void check_compiler(fs::path candidate, bool remember) {
-        if (candidate.empty()) return;
+        compiler_missing = candidate.empty();
+        named<UIElement>(view, L"GetWindhawk").Visibility(compiler_missing ? Visibility::Visible : Visibility::Collapsed);
+        if (compiler_missing) return compiler_feedback(L"Install Windhawk with its development tools, or choose the folder it's in.");
         checking_compiler = true;
         auto input = named<TextBox>(view, L"CompilerPath");
         input.Text(candidate.wstring());
@@ -506,7 +590,7 @@ struct BundlerWindow {
                         save_project();
                     } catch (const std::exception& failure) { status(wide(failure.what())); }
                 }
-                compiler_feedback(error, !error.empty());
+                compiler_feedback(error.empty() ? compiler_note(candidate, version) : error, !error.empty());
                 auto input = named<TextBox>(view, L"CompilerPath");
                 ToolTipService::SetToolTip(input, box_value(error.empty() ? candidate.wstring() + L"\n" + version : candidate.wstring()));
                 input.IsReadOnly(false);
@@ -564,6 +648,9 @@ struct BundlerWindow {
             for (size_t index = 0; index < parsed_sources.size(); ++index) {
                 if (auto id = module_id(index); !id.empty() && lists_id(group["modules"], id)) members.push_back(id);
             }
+            // Keep the place of mods whose source can't be read right now.
+            for (const auto& member : group["modules"]) if (auto id = member.get<std::string>(); !lists_id(members, id) && std::ranges::none_of(std::views::iota(size_t{}, parsed_sources.size()),
+                [&](size_t index) { return module_id(index) == id; })) members.push_back(id);
             group["modules"] = std::move(members);
         }
         save_project();
@@ -705,6 +792,8 @@ struct BundlerWindow {
             line.Text(detail);
             line.Visibility(detail.empty() ? Visibility::Collapsed : Visibility::Visible);
         };
+        // An app with a single entry has no Home page.
+        named<UIElement>(view, L"BackdropCard").Visibility(blocks().size() > 1 ? Visibility::Visible : Visibility::Collapsed);
         named<UIElement>(view, L"AppPage").Visibility(page == app_page ? Visibility::Visible : Visibility::Collapsed);
         if (page == app_page) show(L"App");
         else if (page == tray_page) {
@@ -887,19 +976,28 @@ struct BundlerWindow {
             arrange(blocks());
         });
 
-        auto problem = [&](const std::wstring& message) {
+        auto problem = [&](const std::wstring& message, Button const& action = nullptr, InfoBarSeverity severity = InfoBarSeverity::Error) {
             InfoBar bar;
-            bar.Severity(InfoBarSeverity::Error);
+            bar.ActionButton(action);
+            bar.Severity(severity);
             bar.IsClosable(false);
             bar.IsOpen(true);
             bar.Message(message);
             body.Children().Append(bar);
         };
-        if (parsed.contains("error")) problem(wide(parsed.at("error").get<std::string>()));
+        if (source_missing(index)) problem(L"The mod's source file was moved or deleted.", button(L"Locate…", [this, index] { locate(index); }));
+        else if (parsed.contains("error")) problem(wide(parsed.at("error").get<std::string>()));
         else if (build_failed(index)) problem(build_error);
         for (const auto& include : metadata.value("include", std::vector<std::string>{})) {
             if (include == "windhawk-mod-uiaccess.exe" || include == "windhawk-mod-elevated.exe") {
                 body.Children().Append(secondary(L"This mod declares a higher-privilege Windhawk host. Administrator mode applies to the entire bundle."));
+                break;
+            }
+            // Windows runs these under accounts of its own.
+            static constexpr const char* system_processes[]{"dwm.exe", "winlogon.exe", "logonui.exe", "lsass.exe", "services.exe", "svchost.exe", "audiodg.exe", "wininit.exe"};
+            const auto name = include.substr(include.find_last_of('\\') + 1);
+            if (!project.value("administrator", false) && std::ranges::any_of(system_processes, [&](auto process) { return _stricmp(name.c_str(), process) == 0; })) {
+                problem(L"Loading this mod into " + wide(name) + L" requires administrator privileges. Turn them on in App.", nullptr, InfoBarSeverity::Warning);
                 break;
             }
         }

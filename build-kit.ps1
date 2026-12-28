@@ -34,39 +34,47 @@ function Invoke-Checked([string]$program, [string[]]$arguments) {
     if ($LASTEXITCODE -ne 0) { throw "$program exited with code $LASTEXITCODE" }
 }
 
+# Download a pinned file, and keep it only if it is the one this script was written for.
+function Get-Pinned([string]$url, [string]$destination, [string]$hash) {
+    if (!(Test-Path $destination)) { Invoke-Checked curl.exe @('-fLsS', $url, '-o', $destination) }
+    $actual = (Get-FileHash -LiteralPath $destination).Hash
+    if ($actual -ne $hash) {
+        Move-Item -LiteralPath $destination "$destination.rejected" -Force
+        throw "$url has an unexpected SHA-256 hash: $actual. It was kept as $destination.rejected."
+    }
+}
+
 if ($Restore) {
     if (!(Test-Path "$deps/include/json.hpp")) {
-        Invoke-Checked curl.exe @('-fLsS', 'https://raw.githubusercontent.com/nlohmann/json/v3.12.0/single_include/nlohmann/json.hpp', '-o', "$deps/include/json.hpp")
+        Get-Pinned 'https://raw.githubusercontent.com/nlohmann/json/v3.12.0/single_include/nlohmann/json.hpp' "$deps/include/json.hpp" AAF127C04CB31C406E5B04A63F1AE89369FCCDE6D8FA7CDDA1ED4F32DFC5DE63
     }
     if (!(Test-Path "$deps/windhawk-$upstream/LICENSE")) {
-        Invoke-Checked curl.exe @('-fLsS', "https://codeload.github.com/ramensoftware/windhawk/zip/$upstream", '-o', "$deps/windhawk.zip")
+        Get-Pinned "https://codeload.github.com/ramensoftware/windhawk/zip/$upstream" "$deps/windhawk.zip" FBD7D66848249412F2DB5AC00E3864A49600A3B1C6C0FAE5E2E1BA1B1A84F53D
         Expand-Archive -LiteralPath "$deps/windhawk.zip" -DestinationPath $deps -Force
     }
     if (!(Test-Path "$deps/libyaml-0.2.5/License")) {
-        Invoke-Checked curl.exe @('-fLsS', 'https://codeload.github.com/yaml/libyaml/zip/refs/tags/0.2.5', '-o', "$deps/libyaml.zip")
+        Get-Pinned 'https://codeload.github.com/yaml/libyaml/zip/refs/tags/0.2.5' "$deps/libyaml.zip" 14605BAA6DFC0C4D3AB943A46A627413C0388736E453B67FE4E90C9683C8CBC8
         Expand-Archive -LiteralPath "$deps/libyaml.zip" -DestinationPath $deps -Force
     }
     $packages = [ordered]@{
-        'microsoft.windows.cppwinrt' = '2.0.250303.1'
-        'microsoft.web.webview2' = '1.0.3179.45'
-        'microsoft.windowsappsdk.base' = '1.8.251216001'
-        'microsoft.windowsappsdk.foundation' = '1.8.260803002'
-        'microsoft.windowsappsdk.interactiveexperiences' = '1.8.260708001'
-        'microsoft.windowsappsdk.winui' = '1.8.260803003'
-        'microsoft.windowsappsdk.dwrite' = '1.8.25122902'
-        'microsoft.windowsappsdk.widgets' = '1.8.251231004'
-        'microsoft.windowsappsdk.ai' = '1.8.79'
-        'microsoft.windowsappsdk.ml' = '1.8.2223'
-        'microsoft.windowsappsdk.runtime' = '1.8.260921001'
+        'microsoft.windows.cppwinrt' = @('2.0.250303.1', '955E3051B35DB1C00177ED14AB6B7B995C3B32A53FDB6C184EA53B1DBA66E439')
+        'microsoft.web.webview2' = @('1.0.3179.45', '70BD381C5D67F97A6A80294001CDE125AB5B24B6D36098AD901D8E15EFD752D0')
+        'microsoft.windowsappsdk.base' = @('1.8.251216001', '58F0C69AD99293E7EFD36B7F8C6EAD0E20940A5E91866B16901B9610B08642C9')
+        'microsoft.windowsappsdk.foundation' = @('1.8.260803002', 'B9232041AFD605B606C6F78F442D92EAD0076453F1F2A3260D2B7F8089BCAB0E')
+        'microsoft.windowsappsdk.interactiveexperiences' = @('1.8.260708001', '496EEA92D353B5D3601B67353F06DCADD6D2D9B635575ACEBE6E42587DBFAD76')
+        'microsoft.windowsappsdk.winui' = @('1.8.260803003', 'BDF72C0CBC385BA6E6AB916B17D3AA00950811C9D6372D11AC2F32F1C83F2496')
+        'microsoft.windowsappsdk.dwrite' = @('1.8.25122902', '77E0C020966A76C4755485A1011E48C6B888066B49CD6CBCD2A546817D803B6C')
+        'microsoft.windowsappsdk.widgets' = @('1.8.251231004', '067CFFE62ED912B855AA89162062E6DB6AF6C775B8058ECB2CFBD45422E71B83')
+        'microsoft.windowsappsdk.ai' = @('1.8.79', '3A32A513EE0821C39394F4C65F8699E1827A81886F79590007AF7E569F3AAFF4')
+        'microsoft.windowsappsdk.ml' = @('1.8.2223', 'DC9066A72A7A728E8BABFAE3B97F9F883B7FC09FF24FD82192F23FCCB28B4A73')
+        'microsoft.windowsappsdk.runtime' = @('1.8.260921001', '7C354110E299C4854713F75C6D47B594DE8C1989E5914DC72B43037EF2C6CF14')
     }
     foreach ($entry in $packages.GetEnumerator()) {
         $id = $entry.Key
-        $version = $entry.Value
+        $version, $hash = $entry.Value
         $package = "$id.$version"
         if (!(Test-Path "$nuget/$package/.extracted")) {
-            if (!(Test-Path "$nuget/$package.nupkg")) {
-                Invoke-Checked curl.exe @('-fLsS', "https://api.nuget.org/v3-flatcontainer/$id/$version/$package.nupkg", '-o', "$nuget/$package.nupkg")
-            }
+            Get-Pinned "https://api.nuget.org/v3-flatcontainer/$id/$version/$package.nupkg" "$nuget/$package.nupkg" $hash
             New-Item -ItemType Directory -Force "$nuget/$package" | Out-Null
             Invoke-Checked tar.exe @('-xf', "$nuget/$package.nupkg", '-C', "$nuget/$package")
             New-Item -ItemType File -Force "$nuget/$package/.extracted" | Out-Null
@@ -88,7 +96,10 @@ if ($Target -in 'All','Runtime') {
     & git -C $root apply "--directory=$engineSource" --reverse --check $patch 2>$null
     if ($LASTEXITCODE -ne 0) { Invoke-Checked git @('-C', $root, 'apply', "--directory=$engineSource", $patch) }
     $engineSolution = [IO.Path]::GetFullPath("$root/$engineSource/src/windhawk") + '\'
-    Invoke-Checked $msbuild @("${engineSolution}engine/engine.vcxproj", '-m', '-v:minimal', '/p:Configuration=Release', '/p:Platform=x64', "/p:SolutionDir=$engineSolution")
+    $architectures = [ordered]@{'64'='x64'; '32'='Win32'; 'arm64'='ARM64'} # Windhawk's folder names and MSBuild's platforms.
+    foreach ($platform in $architectures.Values) {
+        Invoke-Checked $msbuild @("${engineSolution}engine/engine.vcxproj", '-m', '-v:minimal', '/p:Configuration=Release', "/p:Platform=$platform", "/p:SolutionDir=$engineSolution")
+    }
     if (!$WindhawkRoot -and (!$AuthoringSupport -or !$Compiler)) {
         $WindhawkRoot = @($env:WINDHAWK_SDK, "$env:ProgramFiles/Windhawk", "$env:LOCALAPPDATA/Windhawk", "$env:USERPROFILE/Portable Programs/Windhawk") |
             Where-Object { $_ -and (Test-Path "$_/Compiler/bin/clang++.exe") -and (Test-Path "$_/windhawk-core.dll") } |
@@ -104,29 +115,35 @@ if ($Target -in 'All','Runtime') {
         $supportSource = (Resolve-Path -LiteralPath $AuthoringSupport).Path
         $parser = Join-Path $supportSource 'windhawk-core.dll'
         $headers = Join-Path $supportSource 'include'
-        $symbolFiles = @("$supportSource/symbols", "$supportSource/../engine/1/64")
+        $symbolFiles = @("$supportSource/symbols", "$supportSource/../engine/1")
     } else {
         if (!$WindhawkRoot) { throw 'Pass -AuthoringSupport with the pinned parser, headers, and x64 import library, or pass -WindhawkRoot to seed these files.' }
         $parser = Join-Path $WindhawkRoot 'windhawk-core.dll'
         $headers = Join-Path $WindhawkRoot 'Compiler/include'
         $symbolFiles = @()
     }
-    if ($WindhawkRoot) { $symbolFiles += Get-ChildItem "$WindhawkRoot/Engine/*/64" -Directory | ForEach-Object FullName }
-    $symbolFiles = $symbolFiles | Where-Object { Test-Path "$_/msdia140_windhawk.dll" } | Select-Object -First 1
-    if (!$symbolFiles) { throw 'The symbol DLLs (msdia140_windhawk.dll and symsrv_windhawk.dll) were not found. Pass -WindhawkRoot, or add a symbols folder to -AuthoringSupport.' }
+    if ($WindhawkRoot) { $symbolFiles += Get-ChildItem "$WindhawkRoot/Engine/*" -Directory | ForEach-Object FullName }
+    $symbolFiles = $symbolFiles | Where-Object { $folder = $_; !($architectures.Keys | Where-Object { !(Test-Path "$folder/$_/msdia140_windhawk.dll") }) } | Select-Object -First 1
+    if (!$symbolFiles) { throw 'The symbol DLLs (msdia140_windhawk.dll and symsrv_windhawk.dll) for x64, x86, and ARM64 were not found. Pass -WindhawkRoot, or add a symbols folder to -AuthoringSupport.' }
     New-Item -ItemType Directory -Force "$support/include" | Out-Null
-    $files = @(@{Source=$parser; Destination="$support/windhawk-core.dll"}, @{Source="${engineSolution}Release/64/windhawk.lib"; Destination="$support/windhawk.lib"})
+    $files = @(@{Source=$parser; Destination="$support/windhawk-core.dll"})
     foreach ($header in 'windhawk_api.h','windhawk_api_internal.h','windhawk_tool_mod.h','windhawk_utils.h') {
         $files += @{Source=(Join-Path $headers $header); Destination="$support/include/$header"}
     }
     $files += @{Source="$root/src/windstrap_api.h"; Destination="$support/include/windstrap_api.h"}
     $engine = "$app/engine/1"
-    New-Item -ItemType Directory -Force "$engine/64" | Out-Null
-    $files += @{Source="${engineSolution}Release/64/windhawk.dll"; Destination="$engine/64/windhawk.dll"},
-        @{Source="$root/src/engine/mod-imports.manifest"; Destination="$engine/64/mod-imports.manifest"},
-        @{Source="$root/src/engine/engine.ini"; Destination="$engine/engine.ini"}
-    foreach ($file in 'msdia140_windhawk.dll','symsrv_windhawk.dll','symsrv.yes') {
-        $files += @{Source="$symbolFiles/$file"; Destination="$engine/64/$file"}
+    $files += @{Source="$root/src/engine/engine.ini"; Destination="$engine/engine.ini"}
+    foreach ($folder in $architectures.Keys) {
+        $libraries = if ($folder -eq '64') { $support } else { "$support/$folder" }
+        New-Item -ItemType Directory -Force "$engine/$folder", $libraries | Out-Null
+        $files += @{Source="${engineSolution}Release/$folder/windhawk.lib"; Destination="$libraries/windhawk.lib"},
+            @{Source="${engineSolution}Release/$folder/windhawk.dll"; Destination="$engine/$folder/windhawk.dll"}
+        foreach ($file in 'msdia140_windhawk.dll','symsrv_windhawk.dll','symsrv.yes') {
+            $files += @{Source="$symbolFiles/$folder/$file"; Destination="$engine/$folder/$file"}
+        }
+        $processor = @{'64'='amd64'; '32'='x86'; 'arm64'='arm64'}[$folder]
+        (Get-Content -Raw "$root/src/engine/mod-imports.manifest").Replace('"amd64"', "`"$processor`"") |
+            Set-Content -NoNewline -Encoding utf8 -LiteralPath "$engine/$folder/mod-imports.manifest"
     }
     foreach ($file in $files) {
         $source = (Resolve-Path -LiteralPath $file.Source).Path

@@ -14,7 +14,7 @@ A module runs in one of two ways, decided at build time and recorded as `workerL
 ## Authoring and build pipeline
 
 1. **Select input.** Accept one or more original `.wh.cpp` files from drag and drop or file picker. Keep the simple default flow source-first. An authoring project definition can carry app identity, ordered modules, source paths, presentation overrides and privilege choice so a GUI build can be reproduced from CI. Make it possible to use the same packaging implementation from a CLI.
-2. **Select a compiler.** Find a compatible compiler or let the author select the path to `clang++.exe`. Windstrap supplies the pinned Windhawk headers and import library and probes the selected compiler with an x64 build. The authoring parser can inspect settings before this step.
+2. **Select a compiler.** Find Windhawk's compiler or let the author select the folder it's in. It is LLVM-MinGW with a renamed C++ runtime and added C++/WinRT and WinUI headers, so a stock LLVM-MinGW can't compile mods that use WinRT. A compiler named by the project or environment is never replaced by another one. Windstrap supplies the pinned Windhawk headers and import library and probes the selected compiler with an x64 build. The authoring parser can inspect settings before this step.
 3. **Compile from a snapshot.** Read each source once at build start and convert BOM-marked UTF-16 to UTF-8. Parse metadata and settings and compile the same UTF-8 snapshot. Reuse Windhawk's target, standard and build defines, compiler options, applicable headers and compatibility flags. Preserve compiler diagnostics by module and source location. Capture the snapshot hash, DLL hash, compiler and SDK versions, architecture, and compatibility/catalog version. Keep the mod binaries intact for both channels.
 4. **Preflight.** Check duplicate IDs, source validity, target architecture, actual PE imports and exports, required callbacks or markers, and additional DLL dependencies. Make failures actionable and scoped to the relevant module. Detect both stock pasted launchers and modern header-based tool mods. MultiWM in this bundle declares `explorer.exe` but contains the legacy tool launcher, so an include-name-only detector would reject it incorrectly.
 5. **Publish.** Assemble into a staging directory, then promote a successful output so a failed build keeps the prior output usable. The final app needs no SDK, installed Windhawk, or source parser. Keep the app definition and generated settings schemas in one versioned catalog in the app's internal files. This replaces the earlier suggestion to embed the schema in PE resources. A matching source/DLL identity should remain traceable even if the files are packaged separately for Windhawk.
@@ -33,11 +33,13 @@ app/
   modules/
     multiwm.dll
     virtual-desktop-helper.dll
+    32/[mod].dll             [x86 build of an injected mod]
   engine/                  [only with injected mods]
     1/engine.ini
     1/64/windhawk.dll
     1/64/mod-imports.manifest
     1/64/[symbol DLLs]
+    1/32/, 1/arm64/          [same files, when a mod is built for them]
   resources/
     app-catalog.json
 ```
@@ -58,9 +60,13 @@ The tray host loads the engine and drives its global hook session, as Windhawk's
 
 - **Sharing a process with Windhawk or another bundled app.** The patch makes two changes. The per-process session semaphore also includes the engine's module address, so two engines don't block each other. Mods load under an activation context (`mod-imports.manifest`) that binds their `windhawk.dll` import to the engine beside it rather than another one with the same name.
 - **Scope.** The engine only enters the processes that enabled modules name. Its app-wide include list overrides its built-in protection of critical processes and games, so a pattern such as `*` never goes in that list. When a module uses a pattern, the app-wide exclude list is emptied instead, which is Windhawk's default behavior with its protections in place.
+- **App-wide settings.** Windhawk's app-wide inclusion and exclusion lists have no page here, because each module has its own. `InjectIntoCriticalProcesses` follows the modules: it is on while one of them has **Consider inclusion list patterns for critical system processes** turned on. A mod that names a critical process, such as `dwm.exe`, reaches it without that option. Processes of other accounts also need `SeDebugPrivilege`, which the host turns on when it runs as administrator.
 - **Updating a module.** Windows locks a loaded DLL, so each build is installed under a file name that includes its hash. Old ones are removed when the app next starts.
 - **Crashes.** The host watches for the same Explorer crash event as Windhawk's crash monitor. Two crashes within a minute unload all injected mods until the user resumes them.
-- **Limits.** Only the x64 engine is included. Injected mods can't have extra DLL dependencies, because those would be searched for from the target process.
+- **Architectures.** An injected mod is compiled for each architecture its metadata allows, x64 and x86 by default as in Windhawk, plus ARM64 when the project sets `arm64`. The catalog's `libraries` lists the hash of each build. Only the engine folders that a bundle needs are copied into it. Tool mods run in the x64 `Worker.exe` and are built for x64 only. The ARM64 output has been checked by its file headers but not run.
+- **Loading time.** A program can stall for a second or two right after the engine first enters it. Windhawk's own signed engine does the same, and the likely cause is antivirus scanning. It happens again only when the engine restarts, for example because a module names a new target.
+- **Unloading.** Turning a module off unloads its DLL, while the engine stays in the target until the app quits.
+- **Limits.** Injected mods can't have extra DLL dependencies, because those would be searched for from the target process.
 
 To move to a newer Windhawk version, change the pinned commit in `build-kit.ps1`, reapply the patch, update the authoring files to match, and run both test scripts.
 
@@ -80,7 +86,7 @@ Explain the choice near any source whose metadata requests a higher-privilege Wi
 
 ## Verification
 
-`verify-bundle.py` compiles the fixtures in both privilege modes. It verifies source and DLL identity across the portable and Windhawk outputs, worker reload revisions, combined modules, and rebundling rollback. `verify-runtime.py` runs a generated app and checks the engine, the settings API, and the tray menu integration against a target process that the test owns. The optional Desktop Tools tests use the user’s own copies of the two modules. See [test instructions](README.md#test-windstrap) and the [release checks](RELEASING.md).
+`verify-bundle.py` compiles the fixtures in both privilege modes. It verifies source and DLL identity across the portable and Windhawk outputs, worker reload revisions, combined modules, and rebundling rollback. `verify-runtime.py` runs a generated app and checks the engine, the settings API, and the tray menu integration against 64-bit and 32-bit target processes that the test owns. The optional Desktop Tools tests use the user’s own copies of the two modules. See [test instructions](README.md#test-windstrap) and the [release checks](RELEASING.md).
 
 ## References for the implementation
 

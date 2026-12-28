@@ -6,14 +6,18 @@
 #include "../settings_model.hpp"
 #include "../host_ipc.hpp"
 #include "../worker_preferences.hpp"
+#include <winrt/Microsoft.UI.Composition.h>
 #include <winrt/Microsoft.UI.Input.h>
+#include <winrt/Microsoft.UI.Xaml.Hosting.h>
 #include <winrt/Windows.UI.Core.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <format>
 #include <limits>
 #include <map>
+#include <numbers>
 #include <optional>
 #include <set>
 
@@ -63,6 +67,86 @@ struct ModulePage {
     }
 };
 
+// The app's own icon, drawn at the size it is shown in.
+static Media::ImageSource app_icon(int size) {
+    auto icon = static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(101), IMAGE_ICON, size, size, 0));
+    if (!icon) return nullptr;
+    BITMAPINFO info{{sizeof(BITMAPINFOHEADER), size, -size, 1, 32, BI_RGB}};
+    void* pixels = nullptr;
+    auto dc = CreateCompatibleDC(nullptr);
+    auto bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &pixels, nullptr, 0);
+    Media::Imaging::WriteableBitmap image{nullptr};
+    if (bitmap) {
+        auto previous = SelectObject(dc, bitmap);
+        if (DrawIconEx(dc, 0, 0, icon, size, size, 0, nullptr, DI_NORMAL)) {
+            GdiFlush();
+            image = Media::Imaging::WriteableBitmap(size, size);
+            memcpy(image.PixelBuffer().data(), pixels, size_t(size) * size * 4);
+        }
+        SelectObject(dc, previous);
+        DeleteObject(bitmap);
+    }
+    DeleteDC(dc);
+    DestroyIcon(icon);
+    return image;
+}
+
+static fs::path desktop_wallpaper() {
+    wchar_t path[MAX_PATH]{};
+    SystemParametersInfoW(SPI_GETDESKWALLPAPER, ARRAYSIZE(path), path, 0);
+    return path;
+}
+
+// Show a picture that fades away downwards, like the Home pages of Rebound's Control Panel and the WinUI Gallery.
+static fire_and_forget show_backdrop(Border host, fs::path path) {
+    HIGHCONTRASTW contrast{sizeof(contrast)};
+    if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0) && (contrast.dwFlags & HCF_HIGHCONTRASTON)) co_return;
+    try {
+        auto file = co_await Windows::Storage::StorageFile::GetFileFromPathAsync(path.make_preferred().wstring());
+        auto stream = co_await file.OpenReadAsync();
+        auto compositor = Hosting::ElementCompositionPreview::GetElementVisual(host).Compositor();
+        auto surface = Media::LoadedImageSurface::StartLoadFromStream(stream, {1920, 1920});
+        auto picture = compositor.CreateSurfaceBrush(surface);
+        picture.Stretch(Microsoft::UI::Composition::CompositionStretch::UniformToFill);
+
+        // Only the height of the mask matters, so it can be stretched to any width.
+        const float height = static_cast<float>(host.Height()), fade = 180;
+        auto gradient = compositor.CreateLinearGradientBrush();
+        gradient.StartPoint({0, 0});
+        gradient.EndPoint({0, 1});
+        constexpr int steps = 20;
+        for (int step = 0; step <= steps; ++step) {
+            const float position = static_cast<float>(step) / steps;
+            const auto alpha = static_cast<uint8_t>(std::lround(255 * (1 + std::cos(std::numbers::pi * position)) / 2));
+            gradient.ColorStops().Append(compositor.CreateColorGradientStop(1 - fade * (1 - position) / height, {alpha, 0, 0, 0}));
+        }
+        auto shape = compositor.CreateSpriteVisual();
+        shape.Size({16, height});
+        shape.Brush(gradient);
+        auto shape_surface = compositor.CreateVisualSurface();
+        shape_surface.SourceVisual(shape);
+        shape_surface.SourceSize(shape.Size());
+        auto shape_brush = compositor.CreateSurfaceBrush(shape_surface);
+        shape_brush.Stretch(Microsoft::UI::Composition::CompositionStretch::Fill);
+        auto masked = compositor.CreateMaskBrush();
+        masked.Source(picture);
+        masked.Mask(shape_brush);
+
+        auto visual = compositor.CreateSpriteVisual();
+        visual.RelativeSizeAdjustment({1, 1});
+        visual.Opacity(0);
+        visual.Brush(masked);
+        Hosting::ElementCompositionPreview::SetElementChildVisual(host, visual);
+        surface.LoadCompleted([compositor, visual](auto&&, Media::LoadedImageSourceLoadCompletedEventArgs const& event) {
+            if (event.Status() != Media::LoadedImageSourceLoadStatus::Success) return;
+            auto appear = compositor.CreateScalarKeyFrameAnimation();
+            appear.InsertKeyFrame(1, 0.5f);
+            appear.Duration(std::chrono::milliseconds(300));
+            visual.StartAnimation(L"Opacity", appear);
+        });
+    } catch (const hresult_error&) {} // The picture is only decoration.
+}
+
 struct SettingsWindow {
     Window window{nullptr};
     FrameworkElement view{nullptr};
@@ -84,6 +168,7 @@ struct SettingsWindow {
     bool engine_paused = false;
     bool rendering = false;
     bool preview = false;
+    bool has_backdrop = false;
     bool remember_pane = false;
     Microsoft::UI::Dispatching::DispatcherQueueTimer timer{nullptr};
 
@@ -240,6 +325,13 @@ struct SettingsWindow {
                 go_to(index ? std::optional<size_t>(index - 1) : std::nullopt);
             });
         } else current = 0;
+        if (has_module_navigation) {
+            named<Image>(view, L"AppIcon").Source(app_icon(MulDiv(44, GetDpiForWindow(handle), 96)));
+            const auto backdrop = catalog.value("backdrop", "");
+            has_backdrop = !backdrop.empty();
+            const auto picture = backdrop == "wallpaper" ? desktop_wallpaper() : root / wide(backdrop);
+            if (has_backdrop && !picture.empty()) show_backdrop(named<Border>(view, L"Backdrop"), picture);
+        }
         named<ToggleSwitch>(view, L"EntryEnabled").Toggled([this](auto const& sender, auto&&) {
             if (current) set_enabled(entries[*current], sender.template as<ToggleSwitch>().IsOn());
         });
@@ -1098,6 +1190,11 @@ void SettingsWindow::refresh_header() {
     named<TextBlock>(view, L"ModuleTitle").Text(label(current ? entries[*current].name : catalog.at("name").get<std::string>()));
     for (auto name : {L"EntryEnabled", L"Views", L"Footer"}) named<UIElement>(view, name).Visibility(shown(current.has_value()));
     named<Button>(view, L"Restore").Visibility(shown(!advanced));
+    // Home introduces the app, so its name is larger and sits on the picture.
+    for (auto name : {L"AppIcon", L"Backdrop"}) named<UIElement>(view, name).Visibility(shown(!current && (has_backdrop || name[0] == L'A')));
+    named<TextBlock>(view, L"ModuleTitle").FontSize(current ? 26 : 32);
+    auto header = named<Grid>(view, L"Header");
+    header.Padding({0, current ? 0.0 : has_backdrop ? 56.0 : 6.0, 0, current ? 0.0 : 10.0});
     if (current) set_accessible_name(named<ToggleSwitch>(view, L"EntryEnabled"), L"Turn on " + wide(entries[*current].name));
 }
 
@@ -1213,7 +1310,9 @@ void SettingsWindow::render_home(StackPanel panel) {
         Grid::SetRow(footer, 2);
         contents.Children().Append(footer);
         home_cards.push_back({enabled, status});
-        cards.Children().Append(card(contents, {14, 12, 14, 10}));
+        auto tile = card(contents, {14, 12, 14, 10});
+        if (has_backdrop) tile.Background(theme_brush(L"AcrylicInAppFillColorDefaultBrush")); // Blur the picture behind the text.
+        cards.Children().Append(tile);
     }
     // Fit as many columns as the width allows, with cards in a row sharing its height.
     auto arrange = [cards](double width) {

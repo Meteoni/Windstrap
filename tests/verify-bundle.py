@@ -1,6 +1,7 @@
 """Exercise the x64 authoring pipeline and standalone worker on Windows."""
 
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import pathlib
@@ -247,6 +248,12 @@ def verify_combined(kit, artifacts):
     exported = digest(bundle.with_name("combined Windhawk") / "x64" / "tray-menu.dll")
     assert exported == modules["tray-menu"]["exportDllSha256"] != modules["tray-menu"]["dllSha256"]
 
+    picture = artifacts / "Picture.PNG"
+    picture.write_bytes(b"any picture")
+    build(kit, artifacts, {**project, "backdrop": str(picture)})
+    shown = json.loads(catalog_file.read_text(encoding="utf-8"))["backdrop"]
+    assert (bundle / "app" / shown).read_bytes() == picture.read_bytes()
+
     published = digest(catalog_file)
     group = project["groups"][0]
     for change, expected in (
@@ -255,10 +262,43 @@ def verify_combined(kit, artifacts):
         ({"groups": [group, {**group, "id": "group:again"}]}, "A module can only be combined once"),
         ({"tray": {**project["tray"], "settingsIn": "header-lifecycle"}}, "doesn't open a tray menu"),
         ({"tray": {**project["tray"], "settingsAt": "middle"}}, "at the top or bottom"),
+        ({"backdrop": "picture.gif"}, "must be a JPG or PNG"),
     ):
         build(kit, artifacts, {**project, **change}, expected)
         assert digest(catalog_file) == published
     print("Combined modules, Settings in a module's tray menu, and the Windhawk build of an API user passed")
+
+
+def verify_architectures(kit, artifacts):
+    """An injected mod is built for each architecture that it and the app support."""
+    probe = (ROOT / "tests/fixtures/injected-probe.wh.cpp").read_text(encoding="utf-8")
+    header = "// @version         1.0\n"
+    machines = {"32": 0x14C, "64": 0x8664, "arm64": 0xAA64}
+    cases = ((None, False, ["64", "32"]), (None, True, ["64", "32", "arm64"]), ("x86-64", True, ["64", "arm64"]), ("amd64", True, ["64"]), ("x86", True, ["32"]))
+
+    def check(case):
+        index, (declared, arm64, expected) = case
+        folder = artifacts / f"arch-{index}"
+        folder.mkdir()
+        source = folder / "probe.wh.cpp"
+        source.write_text(probe.replace(header, header + f"// @architecture    {declared}\n") if declared else probe, encoding="utf-8")
+        bundle = build(kit, folder, {"version": 1, "appId": str(uuid.uuid4()), "name": "Architectures", "output": str(folder / "app"),
+                                     "arm64": arm64, "exportWindhawk": True, "modules": [{"source": str(source)}]})
+        module = json.loads((bundle / "app/resources/app-catalog.json").read_text(encoding="utf-8"))["modules"][0]
+        assert sorted(module["libraries"]) == sorted(expected), module["libraries"]
+        for name, expected_hash in module["libraries"].items():
+            files = [bundle / "app/modules" / ("" if name == "64" else name) / "injected-probe.dll", bundle / "app/engine/1" / name / "windhawk.dll"]
+            assert digest(files[0]) == expected_hash
+            assert (folder / "app Windhawk" / {"32": "x86", "64": "x64", "arm64": "arm64"}[name] / "injected-probe.dll").is_file()
+            for file in files:
+                data = file.read_bytes()
+                assert int.from_bytes(data[(pe := int.from_bytes(data[60:64], "little")) + 4:pe + 6], "little") == machines[name], file
+        engines = {entry.name for entry in (bundle / "app/engine/1").iterdir() if entry.is_dir()}
+        assert engines == {"64", *expected}, engines
+
+    with concurrent.futures.ThreadPoolExecutor(3) as pool:
+        list(pool.map(check, enumerate(cases)))
+    print("Injected mods were built for x64, x86, and ARM64 as their metadata and the project ask")
 
 
 def verify_reference_mods(kit, artifacts):
@@ -334,6 +374,7 @@ def main():
     print("Malformed settings, incompatible architecture, and unsupported API were rejected; last bundle stayed usable")
     verify_source_encoding(kit, artifacts, example, fixture)
     verify_combined(kit, artifacts)
+    verify_architectures(kit, artifacts)
     if args.reference_mods:
         verify_reference_mods(kit, artifacts)
 

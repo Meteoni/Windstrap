@@ -1,6 +1,6 @@
 # Windstrap
 
-Turn [Windhawk](https://windhawk.net/) mods into a standalone Windows 11 tray app. Give Windstrap the original `.wh.cpp` files and it builds a portable x64 app with a tray icon, a Home page for turning modules on and off, and a Settings page for each one. The people you share it with don't need Windhawk or a compiler.
+Turn [Windhawk](https://windhawk.net/) mods into a standalone Windows 11 tray app. Give Windstrap the original `.wh.cpp` files and it builds a portable app with a tray icon, a Home page for turning modules on and off, and a Settings page for each one. The people you share it with don't need Windhawk or a compiler.
 
 Mods that run in their own process get a worker process each. Mods that target other programs, such as Explorer, are loaded by a bundled copy of Windhawk's own engine.
 
@@ -10,16 +10,18 @@ After [building Windstrap](#build-windstrap-from-source), open **Windstrap.exe**
 
 1. Drop your `.wh.cpp` files in the window or choose **Add mods…**.
 2. On the **App** page, set the name and icon.
-3. Under **Output**, choose a folder and an LLVM-MinGW `clang++.exe`. The one that comes with portable Windhawk works. Windstrap supplies the Windhawk headers and import library.
+3. Under **Output**, choose a folder. Compiling mods takes [Windhawk](https://windhawk.net/)'s own compiler, which is part of the optional development tools in its installer. Windstrap finds it if Windhawk is running or installed. Otherwise, choose the folder Windhawk is in.
 4. Choose **Bundle**.
 
-Select a module in the sidebar to rename it, change its icon, or preview its settings. Icons can be built-in Fluent icons or an imported `.svg` or `.png`. The app icon can be an `.ico` or `.svg`.
+Select a module in the sidebar to rename it, change its icon, or preview its settings. Icons can be built-in Fluent icons or an imported `.svg` or `.png`. The app icon can be an `.ico` or `.svg`. **Home page background** puts an image, or the wallpaper of whoever uses the app, behind the top of the Home page.
 
-**Require administrator privileges** elevates the app and everything it runs. Leave it off unless a mod needs it.
+**Require administrator privileges** elevates the app and everything it runs. Leave it off unless a mod needs it, as mods for system processes such as `dwm.exe` do.
 
 ### Profiles
 
 The drop-down in the title bar switches between profiles. Each one is a separate app with its own mods, icon, tray menu, and output. Use it to create, duplicate, or delete a profile. Deleting a profile keeps the apps you already bundled.
+
+If a mod's source file moves, choose **Locate…** on its page. Other missing mods in the same folder are found too.
 
 ### Combine modules
 
@@ -60,7 +62,7 @@ Mods that use symbols download them from Microsoft the first time they load, whi
 
 ## Limits
 
-- x64 only. 32-bit programs and native ARM64 programs aren't supported.
+- The app itself is x64. Mods that load into other programs work in 64-bit and 32-bit ones, as far as each mod supports them. **Support ARM64 programs** adds native programs on ARM64 PCs, but hasn't been tested on one yet.
 - Mods that load into other programs can't bring their own extra DLLs.
 - UIAccess isn't available. Administrator mode covers most elevated windows.
 - Bundled apps can run alongside each other and Windhawk, but don't run the same mod in more than one of them.
@@ -76,8 +78,8 @@ A profile is a JSON project file, and the command-line bundler builds the same f
 ```
 
 - Paths are relative to the project file unless absolute.
-- `compiler` in the project or the `WINDSTRAP_COMPILER` environment variable selects the compiler.
-- `administrator` and `exportWindhawk` match the options on the **App** page. **Export Windhawk files** writes the matching source and DLLs to a separate folder, for use in Windhawk.
+- `compiler` in the project or the `WINDSTRAP_COMPILER` environment variable selects the compiler, as a Windhawk folder or a path to `clang++.exe`.
+- `administrator`, `arm64`, and `exportWindhawk` match the options on the **App** page. `backdrop` is `wallpaper` or the path to a `.jpg` or `.png`. **Export Windhawk files** writes the matching source and DLLs to a separate folder for use in Windhawk, with a subfolder for each architecture.
 - `groups` combines modules, and `tray.settingsIn` adds Settings to a module's tray menu, at the bottom unless `tray.settingsAt` is `top`. See [combined-demo.json](examples/combined-demo.json).
 - `presentation.sections` and `presentation.fields` arrange and label settings by their original key, and `defaults` changes their defaults. See [desktop-tools.json](examples/desktop-tools.json).
 
@@ -87,13 +89,13 @@ Set `WINDHAWK_KIT_STARTUP_LOG=1` to write a startup trace to `data/winui-startup
 
 ## Build Windstrap from source
 
-You need Git, Visual Studio 2022 Build Tools with the C++ x64 workload, Windows SDK `10.0.26100.0`, and [Windhawk 2.0 alpha 8](https://github.com/ramensoftware/windhawk/releases/tag/2.0.0-alpha.8) for its compiler, settings parser, and symbol DLLs. Run this in the repository root:
+You need Git, Visual Studio 2022 Build Tools with the C++ x64/x86 and ARM64 tools, Windows SDK `10.0.26100.0`, and [Windhawk 2.0 alpha 8](https://github.com/ramensoftware/windhawk/releases/tag/2.0.0-alpha.8) for its compiler, settings parser, and symbol DLLs. Run this in the repository root:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build-kit.ps1 -Restore
 ```
 
-The script downloads the pinned dependencies, applies [a small patch](src/engine/windhawk-engine.patch) to Windhawk's engine, and builds everything. Later builds can omit `-Restore`.
+The script downloads the pinned dependencies and checks their SHA-256 hashes, applies [a small patch](src/engine/windhawk-engine.patch) to Windhawk's engine, and builds everything. Later builds can omit `-Restore`.
 
 - `-WindhawkRoot` points to a Windhawk folder that isn't found automatically.
 - `-Compiler` and `-AuthoringSupport` select the compiler and the authoring files separately.
@@ -106,7 +108,7 @@ python tests/verify-bundle.py
 python tests/verify-runtime.py
 ```
 
-The first checks bundling: both privilege modes, hashes, settings reload, combined modules, and rollback after a failed build. The second runs a generated app for about a minute, with real tray icons and windows, and checks loading, settings, tray menus, the settings API, and unloading. Its injected test mod only enters the test's own process.
+The first checks bundling: both privilege modes, hashes, settings reload, combined modules, and rollback after a failed build. The second runs a generated app for about a minute, with real tray icons and windows, and checks loading, settings, tray menus, the settings API, and unloading. Its injected test mod only enters the test's own processes.
 
 Pass a folder to test a build other than `dist/Windstrap`. The optional [Desktop Tools recipe](examples/desktop-tools.json) needs your own copies of `multiwm.wh.cpp` and `virtual-desktop-helper.wh.cpp` in `reference-mods/`. Pass `--reference-mods` to `verify-bundle.py` to test it too.
 

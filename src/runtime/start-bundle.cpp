@@ -161,8 +161,7 @@ struct TrayHost {
             if (runs_in_engine(definition)) {
                 module.target.emplace();
                 if (engine) try {
-                    module.target = engine->install(app / L"modules" / (wide(module.id) + L".dll"), module.id,
-                        definition.at("dllSha256").get<std::string>(), definition.at("metadata"));
+                    module.target = engine->install(app / L"modules", module.id, definition.at("libraries"), definition.at("metadata"));
                     engine_files.insert({module.target->library, wide(module.id) + L".ini"});
                 } catch (const std::exception& failure) { engine_error = failure.what(); }
             } else if (module.enabled) start(module);
@@ -195,6 +194,7 @@ struct TrayHost {
     // Bring the engine and its reported state in line with the saved settings of every module it runs.
     void apply_engine(std::string error = {}, Module* changed = nullptr) {
         std::set<std::wstring> wanted;
+        bool critical = false;
         for (auto& module : modules) if (module.target) {
             std::string detail = error;
             const bool active = module.enabled && !module.stopping && !engine_paused;
@@ -202,12 +202,15 @@ struct TrayHost {
                 auto settings = load_json(module.state / L"settings.json");
                 engine->configure(module.id, *module.target, read_worker_preferences(module.state), settings.at("values"), active);
             } catch (const std::exception& failure) { detail = failure.what(); }
-            if (active) wanted.insert(module.target->processes.begin(), module.target->processes.end());
+            if (active) {
+                wanted.insert(module.target->processes.begin(), module.target->processes.end());
+                critical |= module.target->critical_patterns;
+            }
             if (!detail.empty()) module.report("stopped", detail);
             else module.report(module.stopping ? "stopping" : active ? "running" : "stopped", module.enabled && engine_paused ? "Paused" : "");
             if (changed == &module && !detail.empty()) error = detail;
         }
-        if (engine) try { engine->follow(wanted); }
+        if (engine) try { engine->follow(wanted, critical); }
         catch (const std::exception& failure) {
             error = failure.what();
             for (auto& module : modules) if (module.target && module.enabled) module.report("stopped", error);

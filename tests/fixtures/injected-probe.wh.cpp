@@ -5,7 +5,6 @@
 // @description     Hooks a function in the test's own target process.
 // @version         1.0
 // @include         windstrap-probe-target.exe
-// @architecture    x86-64
 // ==/WindhawkMod==
 
 // ==WindhawkModSettings==

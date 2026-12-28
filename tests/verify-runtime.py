@@ -267,6 +267,33 @@ def verify_engine(app, target, output, bundle):
     passed("two reported Explorer crashes paused injected mods until they were resumed")
 
 
+def verify_32_bit(artifacts, bundle):
+    """The same module also enters a 32-bit program, with its own engine and build."""
+    folder = artifacts / "32"
+    folder.mkdir()
+    output, executable = folder / "probe.txt", folder / "windstrap-probe-target.exe"
+    shutil.copy(pathlib.Path(os.environ["SystemRoot"]) / "SysWOW64/cmd.exe", executable)
+    target = subprocess.Popen([executable, "/k"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                              env=os.environ | {"WINDSTRAP_PROBE_OUTPUT": str(output)}, creationflags=subprocess.CREATE_NO_WINDOW)
+    last = lambda text: until(f"32-bit {text}", lambda: output.read_text(encoding="utf-8").splitlines()[-1].startswith(text))
+    app = App(bundle, "Runtime Test")
+    try:
+        last("loaded")
+        app.ask(DISABLE, "injected-probe")
+        last("unloaded")
+        app.ask(ENABLE, "injected-probe")
+        last("loaded")
+        assert any("\\engine\\1\\32\\" in name for name in loaded(target.pid, bundle))
+        assert app.ask(QUIT) == 1
+        until("32-bit engine unloaded", lambda: not loaded(target.pid, bundle))
+        assert target.poll() is None
+        passed("an injected mod loaded into and left a 32-bit program")
+    finally:
+        if app.process.poll() is None:
+            app.process.kill()
+        target.kill()
+
+
 def verify_two_apps(kit, artifacts, executable):
     """Two apps hook the same function of one program, and the first to start also quits first."""
     probe = (ROOT / "tests/fixtures/injected-probe.wh.cpp").read_text(encoding="utf-8")
@@ -365,6 +392,7 @@ def main():
         if app and app.process.poll() is None:
             app.process.kill()
         target.kill()
+    verify_32_bit(artifacts, bundle)
     verify_two_apps(kit, artifacts, executable)
     print("All runtime checks passed")
 

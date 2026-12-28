@@ -24,6 +24,7 @@
 #include <winrt/Windows.System.h>
 #include <winrt/Windows.UI.Text.h>
 #include <algorithm>
+#include <cmath>
 #include <memory>
 
 namespace kit::ui {
@@ -58,6 +59,18 @@ inline void set_mica_content(const Window& window, const FrameworkElement& conte
     window.SetTitleBar(title_bar);
     if (title_content) {
         title_bar.Content(title_content);
+        // The title bar centers its content beside the title. Center it in the window instead where there's room.
+        title_bar.LayoutUpdated([weak_bar = weak_ref(title_bar), weak_content = weak_ref(title_content.as<FrameworkElement>())](auto&&, auto&&) {
+            auto bar = weak_bar.get();
+            auto content = weak_content.get();
+            if (!bar || !content || !content.ActualWidth()) return;
+            const auto margin = content.Margin();
+            const double left = content.TransformToVisual(bar).TransformPoint({0, 0}).X, shift = (bar.ActualWidth() - content.ActualWidth()) / 2 - left;
+            auto space = Media::VisualTreeHelper::GetParent(Media::VisualTreeHelper::GetParent(content)).try_as<FrameworkElement>();
+            if (!space) return;
+            const double wanted = bar.ActualWidth() < 760 ? 0 : std::clamp(margin.Left + 2 * shift, 0.0, (std::max)(0.0, space.ActualWidth() - content.ActualWidth()));
+            if (std::abs(shift) > 1 && std::abs(wanted - margin.Left) > 1) content.Margin({wanted, 0, 0, 0});
+        });
         window.AppWindow().TitleBar().PreferredHeightOption(Microsoft::UI::Windowing::TitleBarHeightOption::Tall);
     }
 }

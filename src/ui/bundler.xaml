@@ -55,10 +55,33 @@
             <Button x:Name="ChooseIcon" Grid.Column="3" Content="Choose…" AutomationProperties.Name="Choose app icon"/>
             <Button x:Name="ResetIcon" Grid.Column="4" Content="Reset" AutomationProperties.Name="Reset app icon"/>
           </Grid>
+          <Grid x:Name="BackdropCard" Style="{StaticResource Card}">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+            <TextBlock Style="{StaticResource Label}" Text="Home page background"/>
+            <TextBlock x:Name="BackdropLabel" Grid.Column="1" MaxWidth="180" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+            <DropDownButton x:Name="Backdrop" Grid.Column="2" Content="Choose…" AutomationProperties.Name="Choose Home page background">
+              <DropDownButton.Flyout>
+                <MenuFlyout Placement="BottomEdgeAlignedRight">
+                  <MenuFlyoutItem x:Name="BackdropNone" Text="None"/>
+                  <MenuFlyoutItem x:Name="BackdropWallpaper" Text="Desktop wallpaper"/>
+                  <MenuFlyoutItem x:Name="BackdropImage" Text="Image…"/>
+                </MenuFlyout>
+              </DropDownButton.Flyout>
+            </DropDownButton>
+          </Grid>
           <Grid Style="{StaticResource Card}">
             <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
             <TextBlock Style="{StaticResource Label}" Text="Require administrator privileges"/>
             <ToggleSwitch x:Name="Administrator" Grid.Column="1" MinWidth="0" OnContent="" OffContent="" Margin="0,-4,-12,-4" AutomationProperties.Name="Require administrator privileges"/>
+          </Grid>
+          <Grid Style="{StaticResource Card}">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+            <StackPanel Spacing="2">
+              <TextBlock Style="{StaticResource Label}" Text="Support ARM64 programs"/>
+              <TextBlock FontSize="13" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                         Text="Also build mods for programs that run natively on ARM64 PCs, such as Explorer."/>
+            </StackPanel>
+            <ToggleSwitch x:Name="Arm64" Grid.Column="1" MinWidth="0" OnContent="" OffContent="" Margin="0,-4,-12,-4" AutomationProperties.Name="Support ARM64 programs"/>
           </Grid>
           <TextBlock Style="{StaticResource Section}" Text="Output"/>
           <Grid Style="{StaticResource Card}">
@@ -76,10 +99,11 @@
             <StackPanel Grid.Column="1" Spacing="4">
               <Grid ColumnSpacing="6">
                 <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                <TextBox x:Name="CompilerPath" PlaceholderText="Path to clang++.exe" AutomationProperties.Name="Compiler path"/>
+                <TextBox x:Name="CompilerPath" PlaceholderText="Windhawk folder" AutomationProperties.Name="Compiler path"/>
                 <Button x:Name="SelectCompiler" Grid.Column="1" Content="Browse…" AutomationProperties.Name="Browse for compiler"/>
               </Grid>
               <TextBlock x:Name="CompilerFeedback" FontSize="13" Visibility="Collapsed" TextWrapping="Wrap" MaxLines="3" TextTrimming="CharacterEllipsis"/>
+              <HyperlinkButton x:Name="GetWindhawk" Content="Get Windhawk" NavigateUri="https://windhawk.net/" Padding="0,2" Visibility="Collapsed"/>
             </StackPanel>
           </Grid>
           <Grid Style="{StaticResource Card}">
