@@ -573,8 +573,8 @@ struct TrayHost {
             if (restart && !module.injected) { start(module); return; }
             // Unload first. The timer loads the module again once its hooks are gone.
             module.stopping = restart;
-            apply_engine({}, &module);
             if (restart) SetTimer(window, module.index + 1, 1500, nullptr);
+            apply_engine({}, &module);
             return;
         }
         module.restart = restart;

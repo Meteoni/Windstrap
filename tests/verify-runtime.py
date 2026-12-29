@@ -735,6 +735,18 @@ def timing_host_file(app):
     passed("modules start, stop, and change while another program has host.json open")
 
 
+def timing_failed_restart(app):
+    ini = f"engine/Mods/{INJECTED}.ini"
+    with app.held(ini):
+        app.ask_until_answered(RESTART, INJECTED)
+    app.wait("running after a restart that failed", app.runs, INJECTED)
+    count = pathlib.Path(os.environ["WINDSTRAP_TIMING_OUTPUT"]).read_text().count(f"{INJECTED} inside loaded")
+    assert app.ask(RESTART, INJECTED) == 1
+    until("the next restart", lambda: pathlib.Path(os.environ["WINDSTRAP_TIMING_OUTPUT"]).read_text().count(f"{INJECTED} inside loaded") > count)
+    app.wait("running after the next restart", app.runs, INJECTED)
+    passed("an injected mod runs again after a restart that failed")
+
+
 TIMING = {name.removeprefix("timing_"): check for name, check in list(globals().items()) if name.startswith("timing_")}
 
 
