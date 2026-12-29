@@ -10,11 +10,19 @@ inline constexpr PCWSTR engine_folder = L"engine/1";
 
 inline fs::path preferences_file(const fs::path& directory) { return directory / L"preferences.json"; }
 
+// Whether every option has the type that the app saves it with.
+inline bool valid_preferences(const Json& preferences) {
+    static const Json saved{{"enabled", true}, {"logging", ""}, {"include", Json::array()}, {"exclude", Json::array()}, {"customOnly", false}, {"criticalPatterns", false}};
+    if (!preferences.is_object()) return false;
+    for (const auto& [key, value] : preferences.items()) if (saved.contains(key) && saved.at(key).type() != value.type()) return false;
+    return true;
+}
+
 // What to show. The host, which saves them, must know when they can't be read.
 inline Json read_worker_preferences(const fs::path& directory) {
     try {
         auto preferences = load_json(preferences_file(directory));
-        if (preferences.is_object()) return preferences;
+        if (valid_preferences(preferences)) return preferences;
     } catch (const std::exception&) {}
     return Json::object();
 }

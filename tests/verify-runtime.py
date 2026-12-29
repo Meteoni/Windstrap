@@ -889,6 +889,20 @@ def timing_damaged_settings(app):
     passed("modules with damaged settings say so, and run once usable ones are applied")
 
 
+def timing_wrong_types(app):
+    """Valid JSON that no version of the app has saved. The options are damaged then, and the rest doesn't matter."""
+    app.quit()
+    preferences = app.data / TOOL / "preferences.json"
+    preferences.write_text('{"enabled": true, "logging": 1}')
+    (app.data / "host.json").write_text('{"enginePaused": 1}')
+    app.start_again()
+    until("damaged options", lambda: "can't be read" in app.read(TOOL, "controller.json")["detail"])
+    app.wait("running beside it", app.runs, INJECTED)
+    assert app.ask(DISABLE, TOOL) == 1 and app.ask(ENABLE, TOOL) == 1
+    app.wait("starting over", app.runs, TOOL)
+    passed("saved values of the wrong type don't keep the app from starting")
+
+
 def timing_group(app):
     with app.held(f"engine/Mods/{INJECTED}.ini"):
         user32.PostMessageW(app.host, 0x8000 + 8, 0, 0x205)

@@ -54,7 +54,7 @@ struct TrayHost {
         void read_preferences() {
             try {
                 preferences = load_json(preferences_file(state));
-                unreadable = !preferences.is_object();
+                unreadable = !valid_preferences(preferences);
             } catch (const std::exception&) { unreadable = true; }
             if (unreadable) preferences = Json::object();
         }
@@ -174,7 +174,7 @@ struct TrayHost {
         // Mods in ordinary processes must still reach an app that runs as administrator.
         ChangeWindowMessageFilterEx(window, open_page, MSGFLT_ALLOW, nullptr);
         ChangeWindowMessageFilterEx(window, explorer_restarted, MSGFLT_ALLOW, nullptr);
-        engine_paused = load_host_state().value("enginePaused", false);
+        engine_paused = load_host_state().value("enginePaused", Json()) == true;
         std::string engine_error;
         try { engine = std::make_unique<EngineSession>(app, state, name, [window = window] { PostMessageW(window, mod_task_message, 0, 0); }); }
         catch (const std::exception& failure) { engine_error = failure.what(); }
