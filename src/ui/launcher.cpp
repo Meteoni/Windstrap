@@ -1066,6 +1066,8 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
                     .ParseDouble(written.substr(start, written.find_last_not_of(L' ') - start + 1));
                 set_number(number ? number.Value() : control.Value()); // The box goes back to its value if the text isn't a number.
             });
+            // Show the whole number that is saved. This comes before the slider follows the box.
+            if (!decimal) control.ValueChanged([](NumberBox const& box, auto&&) { if (std::isfinite(box.Value())) box.Value(std::round(box.Value())); });
             if (format == "slider" && schema.contains("min") && schema.contains("max") && maximum > minimum) {
                 Grid controls;
                 ColumnDefinition span, number;
@@ -1092,13 +1094,13 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
                     *synchronizing = false;
                     set_number(number);
                 });
-                control.ValueChanged([range = weak_ref(slider), set_number, synchronizing, minimum](auto&&, NumberBoxValueChangedEventArgs const& e) {
+                control.ValueChanged([range = weak_ref(slider), set_number, synchronizing, minimum](NumberBox const& box, auto&&) {
                     if (*synchronizing) return;
                     *synchronizing = true;
-                    auto position = std::isfinite(e.NewValue()) ? e.NewValue() : minimum;
+                    auto position = std::isfinite(box.Value()) ? box.Value() : minimum;
                     if (auto bar = range.get(); bar && bar.Value() != position) bar.Value(position);
                     *synchronizing = false;
-                    set_number(e.NewValue());
+                    set_number(box.Value());
                 });
                 controls.Children().Append(slider);
                 Grid::SetColumn(control, 1);
