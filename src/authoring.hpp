@@ -25,6 +25,8 @@ struct SourceTraits {
     std::vector<std::string> menu_items; // The labels it adds to menus. A separator is empty.
 };
 SourceTraits source_traits(std::string_view source, const Json& metadata);
+// Whether a mod's code names registry keys, files or programs of Windhawk itself, which an app doesn't have.
+bool uses_windhawk(std::string source);
 
 struct ModuleBuildError : std::runtime_error {
     fs::path source, log;

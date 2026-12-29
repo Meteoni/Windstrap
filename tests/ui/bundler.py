@@ -824,6 +824,23 @@ def system_process(run):
 
 
 @scenario()
+def parts_of_windhawk(run):
+    """The page of a mod that uses Windhawk's own settings or programs says so. One that only knows their names doesn't."""
+    uses = {"key": r'L"SOFTWARE\\Windhawk\\Engine\\Mods\\" WH_MOD_ID', "ini": r'L"\\windhawk.ini"', "program": r'folder + L"\\Windhawk.exe"',
+            "name": 'L"windhawk.exe"', "own": r'L"Software\\Windhawk_Mine"', "comment": 'L"" // See SOFTWARE\\Windhawk\\Engine'}
+    sources = [mod(run.folder, id, id.title(), include="notepad.exe", body=f"#include <string>\nstd::wstring folder;\nauto value = std::wstring() + {code}\n;\n"
+                   "BOOL Wh_ModInit() { return TRUE; }\n") for id, code in uses.items()]
+    bundler = run.bundler(run.project("Parts", modules=[{"source": str(source)} for source in sources]))
+    note = "This mod refers to Windhawk's own settings or programs. Some features may not work in the app, or may change an installed Windhawk."
+    found = []
+    for id in uses:
+        bundler.go(id.title())
+        bundler.window.shows("Settings preview")
+        found.append(note in bundler.window.texts())
+    assert found == [True, True, True, False, False, False], found
+
+
+@scenario()
 def notices(run):
     """Closing a notice leaves no gap, and the next one is shown again."""
     text = run.folder / "text.txt"

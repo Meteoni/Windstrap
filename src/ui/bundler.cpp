@@ -598,6 +598,7 @@ struct BundlerWindow {
             auto parsed = parse_source(root / L"authoring", source);
             auto traits = source_traits(source, parsed.at("metadata"));
             parsed["traits"] = {{"targets", traits.targets}, {"trayMenu", traits.tray_menu}, {"menuItems", traits.menu_items}};
+            parsed["usesWindhawk"] = uses_windhawk(source);
             parsed["time"] = time;
             return parsed;
         } catch (const std::exception& error) {
@@ -1504,6 +1505,10 @@ struct BundlerWindow {
                 named<ToggleSwitch>(view, L"Administrator").IsOn(true);
                 render();
             }), InfoBarSeverity::Warning);
+        }
+        if (parsed.value("usesWindhawk", false)) {
+            problem(L"This mod refers to Windhawk's own settings or programs. Some features may not work in the app, or may change an installed Windhawk.",
+                nullptr, InfoBarSeverity::Informational);
         }
         Owner owner = [this, index]() -> Json* {
             auto& modules = project["modules"];

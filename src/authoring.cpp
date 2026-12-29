@@ -189,6 +189,13 @@ SourceTraits kit::source_traits(std::string_view bytes, const Json& metadata) {
     return traits;
 }
 
+bool kit::uses_windhawk(std::string source) {
+    std::ranges::transform(source, source.begin(), [](unsigned char character) { return static_cast<char>(std::tolower(character)); });
+    // As they are written in code. Many mods only compare the name of a program with windhawk.exe, which does no harm.
+    return std::ranges::any_of(std::array{R"(windhawk\\engine)", R"(windhawk\\settings)", R"(windhawk\\modswritable)", R"(\\engine\\mods)",
+        R"(\\windhawk.ini)", R"(\\engine.ini)", R"(\\windhawk.exe)"}, [&](auto part) { return source.find(part) != source.npos; });
+}
+
 std::string kit::new_app_id() {
     GUID guid;
     if (FAILED(CoCreateGuid(&guid))) throw std::runtime_error("Could not create app ID");
