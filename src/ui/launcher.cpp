@@ -68,9 +68,11 @@ struct ModulePage : ModuleState {
     std::vector<SettingsSection> sections;
     std::map<std::string, std::wstring> typed; // Unsaved text on the Advanced page or in a dialog.
     bool damaged = false; // The saved settings can't be read.
+    unsigned edition = 0; // Goes up when values in the draft move. Editors from before still get events, but point to where the values were.
 
     bool changed() const { return settings_snapshot(draft) != committed || yaml_text != committed_yaml; }
     bool can_apply() const { return damaged || changed(); }
+    void replace_draft(Json next) { draft = std::move(next); ++edition; }
 
     void commit() {
         Json flat = Json::object();
@@ -439,7 +441,7 @@ struct SettingsWindow {
         })), true);
         named<Button>(view, L"Restore").Click([this](auto&&, auto&&) {
             for (auto index : entries[*current].modules) {
-                pages[index].draft = pages[index].defaults;
+                pages[index].replace_draft(pages[index].defaults);
                 pages[index].yaml_text.clear();
                 if (pages[index].can_apply()) pages[index].notice = L"Defaults loaded. Apply to save.";
                 else pages[index].notice.clear();
@@ -902,6 +904,7 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
                 action.Click([this, &page, &value, index, direction](auto&&, auto&&) {
                     if (!direction) value.erase(value.begin() + index);
                     else std::swap(value[index], value[direction < 0 ? index - 1 : index + 1]);
+                    ++page.edition;
                     page.yaml_text.clear();
                     render();
                 });
@@ -916,19 +919,20 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
         StackPanel list_actions;
         list_actions.Orientation(Orientation::Horizontal);
         list_actions.Spacing(8);
-        list_actions.Children().Append(button(L"Add item", [this, &value] {
+        list_actions.Children().Append(button(L"Add item", [this, &page, &value] {
             value.push_back(nullptr);
+            ++page.edition;
             render();
         }));
         list_actions.Children().Append(button(L"Clear list", [this, &page, &value] {
-            value = Json::array(); page.yaml_text.clear(); render();
+            value = Json::array(); ++page.edition; page.yaml_text.clear(); render();
         }));
         if (!preview) list.Children().Append(list_actions);
         element = grouping(page, path, title, list, true, false);
     } else {
         FrameworkElement editor{nullptr};
-        auto commit = [this, &page, &value](Json next) {
-            if (rendering || next == value) return;
+        auto commit = [this, &page, &value, edition = page.edition](Json next) {
+            if (rendering || edition != page.edition || next == value) return;
             value = std::move(next);
             page.notice.clear();
             page.yaml_text.clear();
@@ -1784,7 +1788,7 @@ void SettingsWindow::render_advanced(const Entry& entry, StackPanel panel) {
             auto save = button(L"Save", [this, page, box, kept, tell] {
                 try {
                     const auto values = unflatten_values(Json::parse(text(box.Text())));
-                    page->draft = merge_defaults(page->defaults, settings_from_yaml(values.dump(), page->schema), true);
+                    page->replace_draft(merge_defaults(page->defaults, settings_from_yaml(values.dump(), page->schema), true));
                     page->yaml_text.clear();
                 } catch (const Json::exception&) { return tell({L"Invalid JSON data", true}); }
                 catch (const std::exception& error) { return tell({wide(error.what()), true}); }
@@ -2141,7 +2145,7 @@ void SettingsWindow::edit_yaml(ModulePage& page) {
     dialog.PrimaryButtonClick([this, &page, editor, error](auto&&, ContentDialogButtonClickEventArgs const& args) {
         try {
             auto source = text(editor.Text());
-            page.draft = merge_defaults(page.defaults, settings_from_yaml(source, page.schema), true);
+            page.replace_draft(merge_defaults(page.defaults, settings_from_yaml(source, page.schema), true));
             page.yaml_text = std::move(source);
             page.notice = L"YAML draft updated. Apply to save.";
             render();
