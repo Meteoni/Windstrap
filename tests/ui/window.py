@@ -1,14 +1,16 @@
 """Scenarios for window sizes, themes, and keyboard and mouse input."""
 
+import collections
 import contextlib
+import itertools
 import json
 import shutil
 import subprocess
 import threading
 import time
 
-from .apps import EDITORS, LONG, MENU, SYMBOL_TARGET, groups, mod
-from .driver import CLOSE, KINDS, UIA, C, NotYet, class_name, equals, pattern, picture, runtime, send, stays, uia, until, user32, W
+from .apps import EDITORS, LONG, MENU, SYMBOL_TARGET, TARGET, groups, mod
+from .driver import CLOSE, KINDS, ROOT, UIA, C, NotYet, Window, class_name, equals, passing, pattern, picture, process_of, runtime, send, stays, uia, until, user32, W, write_picture
 from .home import CMD, OFF, PROBE, progress, symbol_server
 from .scenario import scenario
 
@@ -1343,6 +1345,481 @@ def names_of_editors(run):
     for kind, name in (("Edit", "Color"), ("Edit", "Size"), ("Edit", "Ratio"), ("Slider", "Slide"), ("Button", "On"), ("Edit", "Extra"), ("ComboBox", "Mode"), ("Edit", "Key"), ("Group", "Rgb"),
                        ("Edit", "Rgb"), ("Group", "Argb"), ("Edit", "Argb"), ("Edit", "File"), ("Edit", "Folder"), ("Edit", "Face"), ("Edit", "Title"), ("ComboBox", "Kind")):
         assert any(found == kind and shown.startswith(name) for found, shown in controls), f"There is no {kind} named {name}"
+
+
+DARK, LIGHT = {"apps_light": 0, "taskbar_light": 0}, {"apps_light": 1, "taskbar_light": 1}
+
+
+def luminance(color):
+    """How light a pixel is for the eye, from 0 to 1, as WCAG defines it."""
+    parts = [(color >> shift & 0xFF) / 255 for shift in (16, 8, 0)]
+    red, green, blue = (part / 12.92 if part <= 0.04045 else ((part + 0.055) / 1.055) ** 2.4 for part in parts)
+    return 0.2126 * red + 0.7152 * green + 0.0722 * blue
+
+
+def contrast(a, b):
+    a, b = sorted((luminance(a), luminance(b)))
+    return (b + 0.05) / (a + 0.05)
+
+
+def rectangle(element):
+    area = element.CurrentBoundingRectangle
+    return area.left, area.top, area.right, area.bottom
+
+
+class Picture:
+    """A picture of a window, whose places are those that Windows tells, in its own pixels."""
+
+    def __init__(self, handle):
+        self.frame = outline(Window(0, handle))
+        self.width, self.height, self.pixels = picture(handle)
+        assert self.pixels, "The window has no picture"
+        self.colors = memoryview(self.pixels).cast("I")
+        self.scale = self.width / (self.frame[2] - self.frame[0])
+        self.background = collections.Counter(self.colors[::97]).most_common(1)[0][0] & 0xFFFFFF
+        self.focus = []
+        with contextlib.suppress(*passing):  # The one with the focus may just have gone.
+            focused = uia.GetFocusedElement()
+            if focused.CurrentProcessId == process_of(handle):
+                left, top, right, bottom = rectangle(focused)
+                self.focus = [(left - 7, top - 7, right + 7, top + 3), (left - 7, bottom - 3, right + 7, bottom + 7), (left - 7, top, left + 3, bottom), (right - 3, top, right + 7, bottom)]
+
+    def pixels_of(self, area):
+        return [int((value - self.frame[side % 2]) * self.scale) for side, value in enumerate(area)]
+
+    def part(self, area):
+        """The colors in each row of a place on the screen."""
+        left, right = (min(max(int((x - self.frame[0]) * self.scale), 0), self.width) for x in (area[0], area[2]))
+        top, bottom = (min(max(int((y - self.frame[1]) * self.scale), 0), self.height) for y in (area[1], area[3]))
+        return [[color & 0xFFFFFF for color in self.colors[row * self.width + left:row * self.width + right]] for row in range(top, bottom)]
+
+    def difference(self, other, but=()):
+        """How many pixels clearly differ from those in another picture, apart from some places in that one and the outline of the control with the focus.
+
+        WinUI draws that outline in the colors of the earlier theme until the focus moves. One of its two lines can be seen in any theme.
+        """
+        if (self.width, self.height) != (other.width, other.height):
+            return self.width * self.height
+        size, count = self.width * 4, 0
+        skipped = [self.pixels_of(area) for area in self.focus] + [other.pixels_of(area) for area in [*other.focus, *but]]
+        for row in range(self.height):
+            a, b = (one.pixels[row * size:(row + 1) * size] for one in (self, other))
+            if a != b:
+                hidden = [(left, right) for left, top, right, bottom in skipped if top <= row <= bottom]
+                count += sum(max(abs(a[at + part] - b[at + part]) for part in range(3)) > 24 and not any(left <= at // 4 <= right for left, right in hidden)
+                             for at in range(0, size, 4) if a[at:at + 4] != b[at:at + 4])
+        return count
+
+
+def settled(handle, light):
+    """A picture of a window that has the light or dark colors and doesn't move any more."""
+    last, since = Picture(handle), time.monotonic()
+
+    def still():
+        nonlocal last, since
+        now = Picture(handle)
+        if now.difference(last) >= 100:  # A text cursor may blink.
+            last, since = now, time.monotonic()
+        behind = now.colors[now.width * 8 + now.width // 4] & 0xFFFFFF  # The title bar's material can follow later than the controls, and a dialog darkens it.
+        if (luminance(now.background) > 0.4) != light or (luminance(behind) > 0.2) != light:
+            raise NotYet(f"its background is {now.background:06X}, and {behind:06X} in the title bar")
+        return time.monotonic() - since > 0.4 and now  # Animations can start a little later.
+    return until(f"a {'light' if light else 'dark'} window", still, 8)
+
+
+def readable(window, shown, what, scroller=None):
+    """Every text that can be used stands out from what is behind it, at least 4.5 to 1 as WCAG asks, and text boxes have a visible lower edge. While a dialog is open, only its own."""
+    title = window.dialog()
+    inside = window.find("Window", title) if title else None
+    scroller = window.find(id="ContentScrollViewer", inside=inside) if title else window.find(id=scroller) if scroller else None
+    page = scroller.area if scroller and scroller.exists else None
+    walker, bad = uia.ControlViewWalker, []
+
+    def whole(area):
+        """Not cut off by the edge of the page."""
+        return not (page and page[0] <= area[0] and area[2] <= page[2] + 1 and (area[1] <= page[1] + 1 < area[3] or area[1] < page[3] - 1 <= area[3]))
+    texts = 0
+    for element in window.find("Text", inside=inside).matches():
+        area = rectangle(element)
+        parent = walker.GetParentElement(element)
+        if not element.CurrentName.strip() or area[2] <= area[0] or not whole(area) or not parent.CurrentIsEnabled:
+            continue
+        texts += 1
+        colors = collections.Counter(itertools.chain(*shown.part(area)))
+        behind = colors.most_common(1)[0][0]
+        best = max(contrast(color, behind) for color in colors)
+        if best < 4.5:
+            bad.append(f"{element.CurrentName!r} has {best:.1f} on {behind:06X}")
+    assert texts, f"{what}: no text was found"
+    for element in window.find("Edit", inside=inside).matches():
+        area = rectangle(element)
+        if area[2] <= area[0] or not element.CurrentIsEnabled or not whole(area) or title and area[3] - area[1] > 200:
+            continue  # A low window cuts off the lower end of the YAML editor.
+        middle = (area[0] + area[2]) // 2
+        edge = [row[0] for row in shown.part((middle, area[3] - 3, middle + 2, area[3] + 4))]
+        if max(contrast(color, edge[-1]) for color in edge) < 1.05:
+            bad.append(f"the lower edge of {element.CurrentName!r} can't be seen on {edge[-1]:06X}")
+    assert not bad, f"{what}: {bad}"
+
+
+def follow_the_theme(run, pages, scroller, but=lambda window: ()):
+    """Open each page in both themes. It has to be readable, and after a change it has to look like a page that is opened in the new theme.
+
+    `pages` are the name, a function that opens a window with that page, and one that closes it.
+    """
+    def alike(name, changed, opened, window):
+        count = changed.difference(opened, but(window))
+        if count >= 150:
+            folder = ROOT / "build" / "ui-themes"
+            folder.mkdir(exist_ok=True)
+            for shown, kind in ((changed, "changed"), (opened, "opened")):
+                write_picture(folder / f"{name}, {kind}.png", shown.width, shown.height, shown.pixels)
+        assert count < 150, f"{name}: after the change, {count} pixels differ from a window that is opened in this theme"
+    for name, start, end in pages:
+        run.change_windows(**DARK)
+        window = start()
+        dark = settled(window.handle, False)
+        readable(window, dark, f"{name}, dark", scroller)
+        run.change_windows(**LIGHT)
+        changed = settled(window.handle, True)
+        end(window)
+        window = start()
+        light = settled(window.handle, True)
+        readable(window, light, f"{name}, light", scroller)
+        alike(f"{name}, light", changed, light, window)
+        run.change_windows(**DARK)
+        alike(f"{name}, dark", settled(window.handle, False), dark, window)
+        end(window)
+
+
+def close_anyway(window):
+    """Close Settings, also with unsaved changes."""
+    window.close()
+    until("a closed window or the question", lambda: not window.open or window.dialog() == "Unsaved settings")
+    if window.open:
+        window.answer(True)
+    until("a closed window", lambda: not window.open)
+
+
+@scenario("several", "editors", limit=240)
+def light_and_dark_in_settings(run):
+    """Every kind of page and dialog of Settings is readable in light and dark, and follows a change of the theme as if it had just been opened. Drafts stay."""
+    apps = {}
+
+    def opened(name, module, prepare):
+        def start():
+            if name not in apps or not apps[name].alive:
+                for app in apps.values():
+                    app.stop()
+                # Something that runs, waits, is off, and failed
+                files = {"plain/preferences.json": {"enabled": False}, "second/preferences.json": "{", "inside/preferences.json": {"include": ['a"b']}} if name == "several" else {}
+                apps[name] = run.app(name, files=files)
+            window = apps[name].open_settings(module)
+            prepare(window)
+            window.front()
+            return window
+        return start
+
+    def home(window):
+        window.resize(1000, 800)
+        until("the states", lambda: {"Running", "Off", f"Waiting for {TARGET}"} <= set(window.texts()) and any("saved options" in text for text in window.texts()))
+
+    def section(window):
+        window.find("Button", "Group B").press()
+        until("the section", lambda: window.find("Edit", "Text B").exists)
+
+    def advanced(window):
+        window.find("ListItem", "Advanced").select()
+        until("Advanced", lambda: window.find("ComboBox", "Debug logging").exists)
+
+    def hints(window):
+        window.find("Edit", "Color").set("UNSAVED")
+        window.find("Edit", "Rgb").set("red")
+        window.shows("Enter a color as #RRGGBB")
+        equals("the status", lambda: window.find("Text", id="Status").name, "Unsaved changes")
+
+    def yaml(window):
+        window.find("Edit", "Color").set("UNSAVED")
+        advanced(window)
+        window.find("Button", "Edit as YAML…").press()
+        window.expect_dialog("Edit settings as YAML")
+        window.find("Edit", "YAML settings").set("a: [")
+        window.answer(True)
+        until("the error", lambda: any(text.startswith("YAML line") for text in window.texts()))
+
+    def shortcut(window):
+        window.find("Button", "Shortcut options").press()
+        window.menu("Enter shortcut manually…")
+        window.expect_dialog("Enter shortcut")
+
+    def question(window):
+        window.find("Edit", "Color").set("UNSAVED")
+        equals("the status", lambda: window.find("Text", id="Status").name, "Unsaved changes")
+        window.close()
+        window.expect_dialog("Unsaved settings")
+
+    def kept(window):
+        assert window.find("Edit", "Color").value == "UNSAVED" and window.find("Edit", "Rgb").value == "red", "The draft is gone"
+        close_anyway(window)
+    nothing = lambda window: None
+    follow_the_theme(run, [("Home", opened("several", None, home), close_anyway), ("links to sections", opened("several", "paged", nothing), close_anyway),
+                           ("a section", opened("several", "paged", section), close_anyway), ("a page with an error", opened("several", "second", nothing), close_anyway),
+                           ("Advanced", opened("several", "inside", advanced), close_anyway), ("a page with hints", opened("editors", None, hints), kept),
+                           ("the YAML dialog", opened("editors", None, yaml), close_anyway), ("the shortcut dialog", opened("editors", None, shortcut), close_anyway),
+                           ("a question", opened("editors", None, question), close_anyway)], "SettingsScroll")
+
+
+@scenario("several")
+def focus_after_a_theme_change(run):
+    """On a section's page, the focus stays on the way back instead of moving to a text box. Real keyboard."""
+    window = run.app("several").open_settings("paged")
+    link, back = window.find("Button", "Group B"), window.find("Button", "Paged", inside=window.find(id="Crumbs"))
+    window.front()
+    link.focus()
+    until("the focus on the link", lambda: link.focused)
+    window.keys("enter")
+    until("the focus on the way back", lambda: back.focused)
+    for theme, light in ((LIGHT, True), (DARK, False)) * 4:
+        run.change_windows(**theme)
+        settled(window.handle, light)
+        until("the focus on the way back", lambda: back.focused)
+
+
+@scenario(limit=240)
+def light_and_dark_in_the_bundler(run):
+    """The same for the Bundler, with its tray menu, icon picker, and dialogs."""
+    folder = run.folder / "themed"
+    folder.mkdir()
+    sources = [mod(folder, id, id.title(), groups("A", "B")) for id in ("alpha", "beta", "gamma")]
+    modules = [{"source": str(source)} for source in sources] + [{"id": "gone", "source": str(folder / "gone.wh.cpp")}]
+    modules[1]["icon"] = str(folder / "gone.svg")
+    run.profiles("Themed", modules=modules, tray=MENU, administrator=True)
+
+    def opened(page, prepare=lambda bundler: None):
+        def start():
+            bundler = run.bundler()
+            until("the compiler to be checked", lambda: bundler.find("Text", id="Status").name.endswith(" is missing"), 20)
+            if page != "App":
+                bundler.go(page)
+            prepare(bundler)
+            bundler.window.front()
+            return bundler.window
+        return start
+
+    def close(window):
+        for bundler in run.started:
+            bundler.stop()
+        run.started.clear()
+
+    def menu(bundler):
+        bundler.find("ListItem", "Quit", inside=bundler.find("List", "Menu preview")).select()
+
+    def picker(bundler):
+        bundler.find("Button", "Choose module icon").press()
+        until("the icon picker", lambda: bundler.find("Edit", "Search icons").exists)
+
+    def delete(bundler):
+        bundler.find("Button", "Profile").expand()
+        bundler.window.menu("Delete…")
+        bundler.window.expect_dialog("Delete Themed?")
+
+    def clock(window):
+        """It can show another minute."""
+        shown = window.find("Text", id="Clock", mouse_only=True)
+        return [shown.area] if shown.exists else []
+    follow_the_theme(run, [("App", opened("App"), close), ("Tray icon", opened("Tray icon", menu), close), ("a module", opened("Alpha"), close),
+                           ("a module without its icon", opened("Beta"), close), ("a missing module", opened("gone.wh"), close),
+                           ("the icon picker", opened("Alpha", picker), close), ("a question", opened("App", delete), close)], "PageScroll", clock)
+
+
+@scenario()
+def taskbar_with_colors_of_its_own(run):
+    """The picture of the taskbar follows the taskbar's light or dark setting, also if only that changes, and the menu above it follows the one for apps."""
+    bundler = run.bundler(run.project("Taskbar", modules=[{"source": str(mod(run.folder, "alpha", "Alpha"))}], tray=MENU))
+    window = bundler.window
+    bundler.go("Tray icon")
+    icons, menu = window.find("List", "Tray icons"), window.find("List", "Menu preview")
+
+    def behind(control):
+        colors = collections.Counter(itertools.chain(*Picture(window.handle).part(control.area)))
+        return luminance(colors.most_common(1)[0][0]) > 0.4
+    for apps, taskbar in ((0, 0), (0, 1), (1, 1), (1, 0), (0, 0)):
+        run.change_windows(apps_light=apps, taskbar_light=taskbar)
+        equals(f"light colors of the taskbar and the menu with {taskbar} and {apps}", lambda: (behind(icons), behind(menu)), (bool(taskbar), bool(apps)))
+
+
+@scenario("symbols")
+def theme_of_the_tray_menu_and_the_progress_window(run):
+    """Both have the colors of the current theme, also if it changed while the app runs or while the window is open."""
+    with symbol_server() as server:
+        run.change_windows(**DARK)
+        program = run.program(CMD, SYMBOL_TARGET)
+        app = run.app("symbols", files=OFF | {"symbol-probe/settings.json": server.settings(True)})
+        window = progress(app)
+        for theme, light in ((DARK, False), (LIGHT, True), (DARK, False), (LIGHT, True)):
+            run.change_windows(**theme)
+            until("the percentage", lambda: any("%" in text for text in window.texts()), 10)
+            readable(window, settled(window.handle, light), f"loading, {'light' if light else 'dark'}")
+            popup, _ = app.open_menu()
+            try:
+                equals("a light tray menu", lambda: luminance(Picture(popup).background) > 0.4, light)
+            finally:
+                user32.PostMessageW(popup, 0x100, runtime.ESCAPE, 0)
+            until("a closed tray menu", lambda: not runtime.windows(app.process.pid, "#32768"))
+        server.finish()
+        until("Restart", lambda: window.find("Button", f"Restart {PROBE}").exists, 15)
+        for theme, light in ((LIGHT, True), (DARK, False)):
+            run.change_windows(**theme)
+            readable(window, settled(window.handle, light), f"failed, {'light' if light else 'dark'}")
+        assert program.poll() is None and app.alive
+
+
+def below_the_line(window, name, above):
+    """How far the letters of a name in the sidebar go below those of another one that has no such letters, in pixels."""
+    shown = Picture(window.handle)
+
+    def last(name):
+        text = window.find("Text", name, inside=window.find("ListItem", name)).area
+        rows = shown.part((text[0], text[1], text[2], text[3] + 4))
+        behind = collections.Counter(itertools.chain(*rows)).most_common(1)[0][0]
+        return max(row for row, colors in enumerate(rows) if any(contrast(color, behind) > 2 for color in colors))
+    return last(name) - last(above)
+
+
+def ends_in_dots(window, item):
+    """The name of an item in the sidebar is too long and ends in an ellipsis: at its right end, only the lower part of the line has something."""
+    area = item.area
+    columns = list(zip(*Picture(window.handle).part((area[0] + 38, area[1], area[2], area[3]))))
+    behind = collections.Counter(columns[-1]).most_common(1)[0][0]
+    marks = [[row / len(column) for row, color in enumerate(column) if contrast(color, behind) > 2] for column in columns]
+    last = max(index for index, rows in enumerate(marks) if rows)
+    assert min(row for rows in marks[last - 6:last + 1] for row in rows) > 0.6, f"The name of {item!r} is cut off without an ellipsis"
+
+
+def fits_with_large_texts(window, scroller, lines):
+    """All of the page can be reached, its texts have grown and aren't cut off, and the ones in buttons fit in them. `lines` is the height that a line had before."""
+    page = window.find(id=scroller).area  # Before anything is scrolled, which changes it.
+    everything_fits(window, scroller)
+    texts_fit(window, scroller)
+    for element in window.find("Text").matches():
+        left, top, right, bottom = rectangle(element)
+        at_the_edge = left >= page[0] - 1 and (top <= page[1] + 8 or bottom >= page[3] - 8) and top < page[3] and bottom > page[1]  # Partly scrolled away
+        if element.CurrentName.strip() and right > left and not at_the_edge:
+            assert bottom - top > lines * 1.4, f"{element.CurrentName!r} is only {bottom - top} high, at {(left, top, right, bottom)} on {page}"
+
+
+@scenario("sizes", limit=200)
+def large_texts_in_settings(run):
+    """With a text size of 200%, everything in Settings can be reached and read, in the normal and the smallest size."""
+    app = run.app("sizes")
+    window = app.open_settings()
+    line = window.find("Text", "Paged", inside=window.find("ListItem", "Paged")).area
+    line, depth = line[3] - line[1], below_the_line(window, "Paged", "Home")
+    window.close()
+    until("a closed window", lambda: not window.open)
+    run.change_windows(text_size=200)
+    window = app.open_settings()
+    ends_in_dots(window, window.find("ListItem", id="Quit"))
+    assert below_the_line(window, "Paged", "Home") >= depth * 1.6, "The names in the sidebar are cut off at the bottom"
+    for size in ((865, 600), SETTINGS):
+        resize(window, *size)
+        for page in ("Home", "Editors Mod", "Paged", "Pair"):
+            go(window, page)
+            fits_with_large_texts(window, "SettingsScroll", line)
+            if page == "Paged":
+                window.find("Button", "Group B").press()
+                until("the section", lambda: window.find("Edit", "Text B").exists)
+                fits_with_large_texts(window, "SettingsScroll", line)
+            elif page != "Home":
+                window.find("ListItem", "Advanced").select()
+                until("Advanced", lambda: window.find("ComboBox", "Debug logging").exists)
+                fits_with_large_texts(window, "SettingsScroll", line)
+        go(window, "Editors Mod")
+        window.find("Button", "Shortcut options").press()
+        window.menu("Enter shortcut manually…")
+        window.expect_dialog("Enter shortcut")
+        dialog_fits(window, "Enter shortcut")
+        window.find("ListItem", "Advanced").select()
+        window.find("Button", "Edit as YAML…").press()
+        dialog_fits(window, "Edit settings as YAML")
+
+
+def dialog_fits(window, title):
+    """The buttons of the open dialog are inside the window, beside each other, and as high as large texts need. Cancels it."""
+    window.expect_dialog(title)
+    dialog = window.find("Window", title)
+    frame = outline(window)
+    buttons = [window.find("Button", id=id, inside=dialog).area for id in ("PrimaryButton", "CloseButton")]
+    for area in buttons:
+        assert frame[0] < area[0] < area[2] < frame[2] and frame[1] < area[1] < area[3] < frame[3], (title, area, frame)
+        assert area[3] - area[1] > 40, f"The buttons of {title} haven't grown with their texts: {area}"
+    assert buttons[0][2] <= buttons[1][0]
+    texts = [rectangle(element) for element in window.find("Text", inside=dialog).matches()]
+    assert texts and all(frame[0] < area[0] < area[2] < frame[2] for area in texts if area[2] > area[0]), (title, texts, frame)
+    window.answer(False)
+    until("a closed dialog", lambda: window.dialog() is None)
+
+
+@scenario("symbols", limit=200)
+def large_texts_in_the_bundler_and_the_progress_window(run):
+    """The same for the Bundler. The progress window grows with its contents."""
+    def height(size):
+        """Of the progress window while it loads and after a failure. Everything is inside it."""
+        run.change_windows(text_size=size)
+        found = []
+        with symbol_server() as server:
+            program = run.program(CMD, SYMBOL_TARGET)
+            app = run.app("symbols", files=OFF | {"symbol-probe/settings.json": server.settings(True)})
+            window = progress(app)
+            for failed in (False, True):
+                if failed:
+                    server.finish()
+                    until("Restart", lambda: window.find("Button", f"Restart {PROBE}").exists, 15)
+                else:
+                    until("the percentage", lambda: any("%" in text for text in window.texts()), 10)
+
+                def inside():
+                    frame, open_ = outline(window), window.find("Button", "Open settings").area
+                    areas = [element.CurrentBoundingRectangle for kind in ("Text", "Button") for element in window.find(kind).matches()]
+                    assert on_screen(window)
+                    return all(frame[0] < area.left < area.right < frame[2] and frame[1] < area.top < area.bottom < frame[3] for area in areas if area.right > area.left) and open_[3] - open_[1] >= (30 if size == 100 else 44)
+                until("everything inside the progress window", inside)
+                found.append(size_of(window))
+            assert program.poll() is None
+            app.stop()
+            program.kill()
+        return found
+    size_of = lambda window: size(window)[1]
+    small, large = height(100), height(200)
+    assert all(b > a * 1.4 for a, b in zip(small, large)), (small, large)
+
+    run.change_windows(text_size=100)
+    bundler = sized_bundler(run, tray=MENU)
+    window = bundler.window
+    line = window.find("Text", inside=window.find("Button", "Profile")).area
+    line, depth = line[3] - line[1], below_the_line(window, "App", "Gamma")
+    bundler.stop()
+    run.change_windows(text_size=200)
+    bundler = run.bundler(bundler.file)
+    window = bundler.window
+    top, bottom = window.find("Text", inside=window.find("Button", "Profile")).area[1::2]
+    assert bottom - top > line * 1.4, "The name of the profile is cut off at the top and bottom"
+    assert below_the_line(window, "App", "Gamma") >= depth * 1.6, "The names in the sidebar are cut off at the bottom"
+    for least in ((900, 620), BUNDLER):
+        if least == BUNDLER:  # Choosing Pair hid its modules.
+            bundler.stop()
+            bundler = run.bundler(bundler.file)
+            window = bundler.window
+        resize(window, *least, BUNDLER)
+        for page in ("App", "Tray icon", "Alpha", "Gamma", LONG, "Pair"):
+            if not window.find(id="MenuItemsHost").exists:
+                window.find("Button", id="TogglePaneButton").press()
+            bundler.go(page)
+            if least == BUNDLER and page == "Pair":
+                window.find("Button", id="TogglePaneButton").press()
+            if least == BUNDLER:
+                until("a hidden sidebar", lambda: not window.find(id="MenuItemsHost").exists)
+            fits_with_large_texts(window, "PageScroll", line)
 
 
 @contextlib.contextmanager
