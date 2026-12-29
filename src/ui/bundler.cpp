@@ -367,7 +367,9 @@ struct BundlerWindow {
     }
     void add_mods() {
         if (busy) return;
-        try { add_sources(pick(hwnd(window), false, true, L"*.wh.cpp")); }
+        try {
+            if (const auto paths = pick(hwnd(window), false, true, L"*.wh.cpp"); !paths.empty()) add_sources(paths);
+        }
         catch (const hresult_error& error) { notice(error.message()); }
     }
 
@@ -634,6 +636,7 @@ struct BundlerWindow {
         if (!name_was_edited && parsed_sources.size() == 1 && !default_name().empty()) use_default_name();
         if (parsed_sources.size() > before) page = project["modules"].back().at("source").get<std::string>();
         render();
+        focus_on({});
         save_project();
         if (!invalid.empty()) notice(invalid.front() + L" isn't a .wh.cpp file.");
         else if (!repeated.empty()) notice(repeated.front() + L" is already in this app.", InfoBarSeverity::Informational);
@@ -1017,7 +1020,29 @@ struct BundlerWindow {
             group["modules"] = std::move(members);
         }
         save_project();
+        const auto used = Input::FocusManager::GetFocusedElement(view.XamlRoot()).try_as<DependencyObject>();
         render();
+        focus_on(used ? Automation::AutomationProperties::GetName(used) : L"");
+    }
+    static Control find_control(const DependencyObject& tree, const hstring& name) {
+        for (int index = 0; index < Media::VisualTreeHelper::GetChildrenCount(tree); ++index) {
+            const auto child = Media::VisualTreeHelper::GetChild(tree, index);
+            if (const auto control = child.try_as<Control>(); control && Automation::AutomationProperties::GetName(control) == name) return control;
+            if (const auto found = find_control(child, name)) return found;
+        }
+        return nullptr;
+    }
+    // Drawing the page again takes the focus from the control that was used. Give it to the one with the same name or beside that,
+    // or else to the page's item in the sidebar.
+    void focus_on(const hstring& name) {
+        view.DispatcherQueue().TryEnqueue(Microsoft::UI::Dispatching::DispatcherQueuePriority::Low, [this, name] {
+            const auto page_host = named<Grid>(view, L"PageHost");
+            const auto same = name.empty() ? Control{nullptr} : find_control(page_host, name);
+            if (same && same.Focus(FocusState::Programmatic)) return;
+            if (const auto item = view.as<NavigationView>().SelectedItem().try_as<Control>(); !same && item && item.Focus(FocusState::Programmatic)) return;
+            const auto near_it = same ? Media::VisualTreeHelper::GetParent(same) : page_host;
+            if (const auto control = Input::FocusManager::FindFirstFocusableElement(near_it).try_as<Control>()) control.Focus(FocusState::Programmatic);
+        });
     }
 
     // Show a module as part of another module, or of a combined module.
