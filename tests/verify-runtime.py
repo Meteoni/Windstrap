@@ -658,14 +658,16 @@ class TimingApp(App):
         super().__init__(bundle, "Timing Test", "-tray-only")
         self.target = target
 
+    def enters(self, module):
+        return any(pathlib.Path(name).name.startswith(f"{module}_") for name in loaded(self.target.pid, self.data))
+
     def situation(self, module):
         """What is saved, reported, and told to the engine, and which halves of the module really run."""
         report, preferences = self.read(module, "controller.json"), self.data / module / "preferences.json"
         saved = not preferences.exists() or json.loads(preferences.read_text(encoding="utf-8")).get("enabled", True)
         ini = (self.data / "engine/Mods" / f"{module}.ini").read_text(encoding="utf-16")
-        inside = any(pathlib.Path(name).name.startswith(f"{module}_") for name in loaded(self.target.pid, self.data))
         return {"saved": saved, "reported": report["state"], "detail": report["detail"], "told": "Disabled=0" in ini,
-                "inside": inside, "own": bool(report["pid"])}
+                "inside": self.enters(module), "own": bool(report["pid"])}
 
     def runs(self, module):
         return self.situation(module) == {"saved": True, "reported": "running", "detail": "", "told": True,
@@ -681,10 +683,10 @@ class TimingApp(App):
             raise AssertionError(f"{error}: {self.situation(module)}") from None
 
     @contextlib.contextmanager
-    def held(self, *files):
-        """Keep the host from replacing these files, as a program that has them open does."""
+    def held(self, *files, share=3):
+        """Keep the host from replacing these files, as a program that has them open does. Without sharing, it can't read them either."""
         kernel32.CreateFileW.restype = C.c_void_p
-        handles = [C.c_void_p(kernel32.CreateFileW(str(self.data / file), 0x80000000, 3, None, 3, 0, None)) for file in files]
+        handles = [C.c_void_p(kernel32.CreateFileW(str(self.data / file), 0x80000000, share, None, 3, 0, None)) for file in files]
         assert all(handle.value != C.c_void_p(-1).value for handle in handles), C.WinError(C.get_last_error())
         try:
             yield
@@ -704,6 +706,13 @@ class TimingApp(App):
                 until("message box closed", lambda: not user32.IsWindow(C.c_void_p(box)))
             request.join(0.05)
         return answers[0], boxes
+
+    def start_again(self):
+        """After the app has ended, in the same folder."""
+        self.__init__(self.data.parent, self.target)
+
+    def quit(self):
+        assert self.ask(QUIT) == 1 and self.process.wait(15) == 0
 
     def pause(self):
         for _ in range(2):
@@ -784,6 +793,17 @@ def timing_failed_disable(app):
     passed("modules that couldn't be turned off or paused because of a file in use are unloaded once it is free")
 
 
+def timing_lost_report(app):
+    with app.held(f"{TOOL}/controller.json"):
+        assert app.ask(DISABLE, TOOL) == 1
+        time.sleep(1)  # It has stopped by now.
+        assert app.state(TOOL) == "running"
+    app.wait("the report once its file is free", app.rests, TOOL)
+    assert app.ask(ENABLE, TOOL) == 1
+    app.wait("on again", app.runs, TOOL)
+    passed("a report that couldn't be saved arrives later")
+
+
 TIMING = {name.removeprefix("timing_"): check for name, check in list(globals().items()) if name.startswith("timing_")}
 
 
@@ -797,7 +817,9 @@ def verify_timing(kit, artifacts, names):
         sources[-1].write_text(text.replace(HYBRID, module), encoding="utf-8")
     bundle = pipeline.build(kit, artifacts, {
         "version": 1, "appId": str(uuid.uuid4()), "name": "Timing Test", "output": str(artifacts / "app"),
-        "modules": [{"source": str(source)} for source in sources], "tray": {"icon": "never", "leftClick": "settings", "rightClick": "menu", "items": []}})
+        "modules": [{"source": str(source)} for source in sources],
+        "groups": [{"id": "group:pair", "name": "Pair", "description": "", "modules": [INJECTED, OTHER]}],
+        "tray": {"icon": "never", "leftClick": "settings", "rightClick": "menu", "items": [{"action": "toggle", "module": "group:pair"}]}})
     os.environ["WINDSTRAP_TIMING_OUTPUT"] = str(artifacts / "timing.txt")
     executable = artifacts / "windstrap-timing-target.exe"
     shutil.copy(pathlib.Path(os.environ["SystemRoot"]) / "System32/cmd.exe", executable)
@@ -808,7 +830,7 @@ def verify_timing(kit, artifacts, names):
             app.wait("first start", app.runs, module)
         for name in names or TIMING:
             TIMING[name](app)
-        assert app.ask(QUIT) == 1 and app.process.wait(15) == 0
+        app.quit()
     finally:
         if app.process.poll() is None:
             app.process.kill()
@@ -847,7 +869,6 @@ def main():
     }
     two_apps = concurrent.futures.ThreadPoolExecutor().submit(verify_two_apps, kit, artifacts)
     symbols = concurrent.futures.ThreadPoolExecutor().submit(verify_symbols, kit, artifacts)
-    timing = concurrent.futures.ThreadPoolExecutor().submit(verify_timing_unseen, kit, artifacts / "timing")
     bundle = pipeline.build(kit, artifacts, project)
     catalog = json.loads((bundle / "app/resources/app-catalog.json").read_text(encoding="utf-8"))
     kinds = {module["id"]: (module["ownProcess"], bool(module["targets"])) for module in catalog["modules"]}
@@ -973,7 +994,7 @@ def main():
     verify_32_bit(artifacts, bundle)
     two_apps.result()
     symbols.result()
-    timing.result()
+    verify_timing_unseen(kit, artifacts / "timing")  # Not at the same time, because only one program can read the debug output.
     print("All runtime checks passed")
 
 

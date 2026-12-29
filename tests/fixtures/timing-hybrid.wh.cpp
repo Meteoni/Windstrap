@@ -27,6 +27,7 @@
 
 // The host and the target pass the file to write to in their environment.
 static void Report(PCWSTR event) {
+    Wh_Log(L"%s", event);
     WCHAR path[1024];
     if (!GetEnvironmentVariableW(L"WINDSTRAP_TIMING_OUTPUT", path, ARRAYSIZE(path))) return;
     char line[256];

@@ -34,10 +34,21 @@ struct TrayHost {
         HANDLE wait = nullptr;
         Handle process;
         EngineSession::Target target;
-        void report(std::string_view status, std::string_view detail = {}) const {
-            // This is only what Settings shows, so go on without it, for example when the disk is full.
-            try { save_json(state / L"controller.json", {{"state", status}, {"pid", pid}, {"enabled", enabled}, {"detail", detail}}); }
-            catch (const std::exception&) {}
+        Json reported;           // The last report.
+        bool unsaved = false;    // It could not be saved.
+        void report(std::string_view status, std::string_view detail = {}) {
+            reported = {{"state", status}, {"pid", pid}, {"enabled", enabled}, {"detail", detail}};
+            save_report();
+        }
+        void save_report() {
+            // This is only what Settings shows, so go on without it and try again later, for example when the file is in use.
+            try {
+                save_json(state / L"controller.json", reported);
+                unsaved = false;
+            } catch (const std::exception&) {
+                unsaved = true;
+                SetTimer(host, report_timer, 1000, nullptr);
+            }
         }
         void read_preferences() {
             try {
@@ -95,7 +106,7 @@ struct TrayHost {
     static constexpr UINT settings_exited_message = WM_APP + 11;
     static constexpr UINT explorer_crashed_message = WM_APP + 12;
     static constexpr UINT mod_task_message = WM_APP + 13;
-    static constexpr UINT_PTR icon_timer = 0x10000, symbols_timer = 0x10001, unload_timer = 0x10002;
+    static constexpr UINT_PTR icon_timer = 0x10000, symbols_timer = 0x10001, unload_timer = 0x10002, report_timer = 0x10003;
 
     ~TrayHost() {
         if (crashes) EvtClose(crashes);
@@ -801,6 +812,11 @@ struct TrayHost {
                 return 0;
             }
             if (event == WM_TIMER && w == icon_timer) { host->update_icon(); return 0; }
+            if (event == WM_TIMER && w == report_timer) {
+                KillTimer(hwnd, w);
+                for (auto& module : host->modules) if (module.unsaved) module.save_report();
+                return 0;
+            }
             if (event == WM_TIMER && w == unload_timer) {
                 // The engine still loads these, although they are off, because their files were in use.
                 KillTimer(hwnd, w);
