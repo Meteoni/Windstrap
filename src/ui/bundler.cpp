@@ -111,9 +111,6 @@ struct BundlerWindow {
         MenuFlyout profile_menu;
         profile_menu.Opening([this](auto const& sender, auto&&) { fill_profiles(sender.template as<MenuFlyout>()); });
         profile.Flyout(profile_menu);
-        window.SizeChanged([this](auto&&, WindowSizeChangedEventArgs const& event) {
-            profile.Width(std::clamp(event.Size().Width - 470.0, 180.0, 300.0));
-        });
         profile.Height(32);
         profile.HorizontalAlignment(HorizontalAlignment::Center);
         set_accessible_name(profile, L"Profile");

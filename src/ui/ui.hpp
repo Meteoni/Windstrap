@@ -8,6 +8,7 @@
 #include <shcore.h>
 #include <microsoft.ui.xaml.window.h>
 #undef GetCurrentTime
+#include <winrt/Microsoft.UI.Input.h>
 #include <winrt/Microsoft.UI.Xaml.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.h>
@@ -74,22 +75,32 @@ inline void set_mica_content(const Window& window, const FrameworkElement& conte
     window.SetTitleBar(title_bar);
     if (title_content) {
         title_bar.Content(title_content);
-        // The title bar centers its content beside the title. Center it in the window instead where there's room.
-        title_bar.LayoutUpdated([weak_bar = weak_ref(title_bar), weak_content = weak_ref(title_content.as<FrameworkElement>())](auto&&, auto&&) {
-            auto bar = weak_bar.get();
-            auto content = weak_content.get();
+        // The title bar leaves less room than there is. It cuts off content that needs more, and shows and hides the title in turns while the window is resized.
+        window.SizeChanged([title_bar, content = title_content.as<FrameworkElement>(), title = window.Title()](auto&&, WindowSizeChangedEventArgs const& event) {
+            const bool narrow = event.Size().Width < 660;
+            title_bar.Title(narrow ? hstring() : title);
+            content.Width(std::clamp(event.Size().Width - (narrow ? 402.0 : 496.0), 150.0, 300.0));
+        });
+        // The title bar centers its content beside the title. Move it to the center of the window where there's room.
+        // A margin would do that too, but the title bar counts it as content, and hides the title for it.
+        const Media::TranslateTransform offset;
+        title_content.RenderTransform(offset);
+        const auto input = Microsoft::UI::Input::InputNonClientPointerSource::GetForWindowId(window.AppWindow().Id());
+        title_bar.LayoutUpdated([offset, input, weak_bar = weak_ref(title_bar), weak_content = weak_ref(title_content.as<FrameworkElement>())](auto&&, auto&&) {
+            const auto bar = weak_bar.get();
+            const auto content = weak_content.get();
             if (!bar || !content || !content.ActualWidth()) return;
-            const auto margin = content.Margin();
-            double left = 0;
-            try { left = content.TransformToVisual(bar).TransformPoint({0, 0}).X; }
+            Windows::Foundation::Rect place;
+            try { place = content.TransformToVisual(bar).TransformBounds({0, 0, static_cast<float>(content.ActualWidth()), static_cast<float>(content.ActualHeight())}); }
             catch (const hresult_error&) { return; } // The window is closing, and its parts are no longer connected.
-            const double shift = (bar.ActualWidth() - content.ActualWidth()) / 2 - left;
-            const auto parent = Media::VisualTreeHelper::GetParent(content);
-            if (!parent) return; // The window is closing.
-            auto space = Media::VisualTreeHelper::GetParent(parent).try_as<FrameworkElement>();
-            if (!space) return;
-            const double wanted = bar.ActualWidth() < 760 ? 0 : std::clamp(margin.Left + 2 * shift, 0.0, (std::max)(0.0, space.ActualWidth() - content.ActualWidth()));
-            if (std::abs(shift) > 1 && std::abs(wanted - margin.Left) > 1) content.Margin({wanted, 0, 0, 0});
+            const double left = place.X - offset.X(), wanted = (std::max)(left, (bar.ActualWidth() - place.Width) / 2);
+            if (std::abs(wanted - place.X) > 0.5) offset.X(wanted - left);
+            // The title bar only lets the mouse through to where its content was before.
+            using Microsoft::UI::Input::NonClientRegionKind;
+            const auto pixels = [scale = bar.XamlRoot().RasterizationScale()](double value) { return static_cast<int32_t>(std::lround(value * scale)); };
+            const Windows::Graphics::RectInt32 area{pixels(left + offset.X()), pixels(place.Y), pixels(place.Width), pixels(place.Height)};
+            const auto known = input.GetRegionRects(NonClientRegionKind::Passthrough);
+            if (known.size() != 1 || known[0] != area) input.SetRegionRects(NonClientRegionKind::Passthrough, {area});
         });
         window.AppWindow().TitleBar().PreferredHeightOption(Microsoft::UI::Windowing::TitleBarHeightOption::Tall);
     }
