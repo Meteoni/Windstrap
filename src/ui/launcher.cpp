@@ -433,7 +433,12 @@ struct SettingsWindow {
                      {L"BreadcrumbBarNormalForegroundBrush", L"TextFillColorSecondaryBrush"}, {L"BreadcrumbBarHoverForegroundBrush", L"TextFillColorPrimaryBrush"}}) {
                 own.Insert(box_value(name), all.Lookup(box_value(brush)));
             }
+            // The links are made again, and would lose the focus to a text box.
+            auto focused = Input::FocusManager::GetFocusedElement(view.XamlRoot()).try_as<DependencyObject>();
+            while (focused && focused != named<BreadcrumbBar>(view, L"Crumbs")) focused = Media::VisualTreeHelper::GetParent(focused);
             refresh_header();
+            named<BreadcrumbBar>(view, L"Crumbs").UpdateLayout();
+            if (focused) focus_on("back");
         });
         Input::KeyboardAccelerator back;
         back.Key(Windows::System::VirtualKey::Left);
