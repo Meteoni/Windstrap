@@ -34,7 +34,7 @@ if not importlib.util.find_spec("comtypes"):
                      "  python -m venv build\\venv\n  build\\venv\\Scripts\\python -m pip install comtypes")
 
 sys.path.insert(0, str(ROOT / "tests"))
-from ui import driver
+from ui import driver, windows_settings
 from ui.apps import APPS
 from ui.scenario import SCENARIOS
 
@@ -47,6 +47,7 @@ class Run:
         self.bundles, self.started = {}, []
         self.copied = None
         self.tasks = []  # Startup tasks that a scenario may create.
+        self.settings = None  # Of Windows, while a scenario changes them.
 
     def bundle(self, name):
         folder = self.folder / name
@@ -135,6 +136,22 @@ class Run:
             subprocess.run(["schtasks", "/delete", "/tn", name, "/f"], capture_output=True, timeout=20)
         self.tasks.clear()
 
+    def change_windows(self, **values):
+        """Change the theme or the text size of Windows until the scenario ends: apps_light, taskbar_light, text_size. Only the windows of the test are told.
+
+        The user's own settings come back in any case. See windows_settings.py.
+        """
+        self.settings = self.settings or windows_settings.WindowsSettings()
+        self.settings.change(**values)
+        for pid in self.processes.running():
+            for window in driver.runtime.windows(pid):
+                windows_settings.announce(window)
+
+    def restore_windows(self):
+        if self.settings:
+            settings, self.settings = self.settings, None
+            settings.restore()
+
     def evidence(self, scenario, error):
         folder = FAILURES / f"{scenario.area}-{scenario.name}"
         shutil.rmtree(folder, ignore_errors=True)
@@ -163,6 +180,7 @@ class Run:
 
     def finish(self):
         """Stop what the scenario started."""
+        self.restore_windows()
         self.remove_tasks()
         self.started.clear()
         left = self.processes.stop_all()
@@ -242,8 +260,9 @@ def main():
         print("FAIL This needs a desktop that is unlocked and in use by this session. Nothing was tested.")
         return 2
 
-    processes = driver.Processes()
     (ROOT / "build").mkdir(exist_ok=True)
+    windows_settings.recover()
+    processes = driver.Processes()
     folder = pathlib.Path(tempfile.mkdtemp(prefix="ui-", dir=ROOT / "build")).resolve()
     run = Run(kit, folder, processes)
     watchdog = threading.Timer(args.limit, give_up, (run, f"The run took more than {args.limit} s"))
@@ -264,6 +283,7 @@ def main():
             driver.deadline = None
             run.finish()
     finally:
+        run.restore_windows()
         run.remove_tasks()
         processes.stop_all()
         processes.limit(0)  # Otherwise closing the job would end this process before it returns its result.

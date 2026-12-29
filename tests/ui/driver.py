@@ -50,11 +50,12 @@ TRAY_MESSAGE, RIGHT_CLICK, LEFT_CLICK = 0x8000 + 8, 0x205, 0x202
 class Processes:
     """Everything that this process starts, and what that starts, belongs to one job. It ends with this process, however that ends."""
     KILL_ON_CLOSE = 0x2000
+    BREAKAWAY_OK = 0x800  # Only for a program that is started with CREATE_BREAKAWAY_FROM_JOB. See windows_settings.py.
     current = None
 
     def __init__(self):
         self.job = C.c_void_p(kernel32.CreateJobObjectW(None, None))
-        self.limit(self.KILL_ON_CLOSE)
+        self.limit(self.KILL_ON_CLOSE | self.BREAKAWAY_OK)
         if not kernel32.AssignProcessToJobObject(self.job, C.c_void_p(kernel32.GetCurrentProcess())):
             raise C.WinError(C.get_last_error())
         Processes.current = self
