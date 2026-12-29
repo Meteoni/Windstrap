@@ -603,11 +603,16 @@ struct TrayHost {
     void set_enabled(Module& module, bool enabled) {
         if (module.enabled == enabled) return;
         if (module.unreadable) module.read_preferences(); // Another program may only have had the file open.
-        if (module.unreadable) {
-            fs::rename(preferences_file(module.state), module.state / L"preferences-damaged.json");
+        const bool start_over = module.unreadable;
+        if (start_over) {
+            fs::copy_file(preferences_file(module.state), module.state / L"preferences-damaged.json", fs::copy_options::overwrite_existing);
             module.unreadable = false;
         }
-        module.save_preferences({{"enabled", enabled}});
+        try { module.save_preferences({{"enabled", enabled}}); }
+        catch (const std::exception&) {
+            module.unreadable = start_over; // It must not run without the options that nobody could read.
+            throw;
+        }
         module.enabled = enabled;
         follow_output(); // If they could only be read now.
         if (enabled) start(module);

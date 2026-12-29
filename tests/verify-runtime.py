@@ -819,6 +819,27 @@ def timing_locked_options(app):
     passed("a module logs again after its options were in use when the app started")
 
 
+def timing_damaged_options(app):
+    app.quit()
+    preferences = app.data / INJECTED / "preferences.json"
+    damaged = '{"enabled": true, "exclude": ["windstrap-timing-target.exe"'
+    preferences.write_text(damaged)
+    app.start_again()
+    until("damaged options", lambda: "can't be read" in app.read(INJECTED, "controller.json")["detail"])
+    blocked = preferences.with_name("preferences.json.tmp")
+    blocked.mkdir()  # Saving fails.
+    assert not app.ask(DISABLE, INJECTED)
+    app.ask(RESTART, INJECTED)
+    time.sleep(2.5)
+    assert not app.enters(INJECTED), "It entered a program that it may be kept out of"
+    assert preferences.read_text() == damaged
+    blocked.rmdir()
+    assert app.ask(DISABLE, INJECTED) == 1 and app.ask(ENABLE, INJECTED) == 1
+    app.wait("starting over", app.runs, INJECTED)
+    assert preferences.with_name("preferences-damaged.json").read_text() == damaged
+    passed("a module with damaged options stays out of programs while starting over fails")
+
+
 TIMING = {name.removeprefix("timing_"): check for name, check in list(globals().items()) if name.startswith("timing_")}
 
 
