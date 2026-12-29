@@ -33,7 +33,7 @@ user32 = C.WinDLL("user32", use_last_error=True)
 shell32 = C.WinDLL("shell32")
 kernel32 = C.WinDLL("kernel32", use_last_error=True)
 psapi = C.WinDLL("psapi", use_last_error=True)
-user32.FindWindowExW.restype = user32.SendMessageW.restype = C.c_void_p
+user32.FindWindowExW.restype = user32.SendMessageW.restype = user32.GetDlgItem.restype = C.c_void_p
 user32.FindWindowExW.argtypes = [C.c_void_p, C.c_void_p, C.c_wchar_p, C.c_wchar_p]
 user32.SendMessageW.argtypes = user32.PostMessageW.argtypes = [C.c_void_p, W.UINT, C.c_size_t, C.c_ssize_t]
 user32.GetWindowThreadProcessId.argtypes = [C.c_void_p, C.c_void_p]
@@ -67,6 +67,13 @@ def windows(pid, name=None):
         if owner.value == pid:
             found.append(window)
     return found
+
+
+def message_of(box):
+    """The text of a message box."""
+    text = C.create_unicode_buffer(2048)
+    user32.SendMessageW(user32.GetDlgItem(C.c_void_p(box), 0xFFFF), 0xD, len(text), C.addressof(text))
+    return text.value
 
 
 def until(what, check, limit=10):
@@ -909,6 +916,23 @@ def timing_host_file_at_start(app):
         app.start_again()
         app.wait("running while host.json is in use", app.runs, INJECTED)
     passed("the app starts while another program has host.json open")
+
+
+def timing_incomplete_app(app):
+    app.quit()
+    catalog = app.data.parent / "app/resources/app-catalog.json"
+    contents = catalog.read_bytes()
+    for damaged in (None, contents[:200]):
+        catalog.unlink() if damaged is None else catalog.write_bytes(damaged)
+        process = subprocess.Popen([app.data.parent / "Timing Test.exe", "-tray-only"])
+        box = until("message box", lambda: windows(process.pid, "#32770"))[0]
+        text = until("its text", lambda: message_of(box))
+        user32.PostMessageW(box, 0x10, 0, 0)
+        assert process.wait(10) == 1 and "app-catalog.json" in text and "json.exception" not in text, text
+    catalog.write_bytes(contents)
+    app.start_again()
+    app.wait("running once it is complete", app.runs, INJECTED)
+    passed("an app without its catalog says which file is the problem")
 
 
 def timing_group(app):

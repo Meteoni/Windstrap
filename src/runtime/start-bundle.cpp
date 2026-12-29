@@ -13,6 +13,13 @@
 
 using namespace kit;
 
+static Json load_catalog(const fs::path& path) {
+    try { return Json::parse(read_file(path)); }
+    catch (const std::exception&) {
+        throw std::runtime_error("This file of the app is missing or damaged, or its path is too long:\n" + utf8(path.wstring()) + "\n\nGet a new copy of the app, or move it to a folder with a shorter path.");
+    }
+}
+
 struct TrayHost {
     struct Module {
         std::string id;
@@ -80,7 +87,7 @@ struct TrayHost {
     fs::path folder = fs::canonical(executable_directory()); // The engine compares full paths.
     fs::path app = folder / L"app";
     fs::path state = folder / L"data";
-    Json catalog = load_json(app / L"resources/app-catalog.json");
+    Json catalog = load_catalog(app / L"resources/app-catalog.json");
     std::wstring instance_key = portable_host_key(folder);
     std::wstring name = wide(catalog.at("name").get<std::string>());
     Json tray = tray_definition(catalog, catalog.at("modules"));
