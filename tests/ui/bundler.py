@@ -756,6 +756,53 @@ def failed_builds(run):
 
 
 @scenario(limit=150)
+def files_in_use(run):
+    """A zip that another program has open stops the build before anything is changed. Files of the earlier build that are in use don't, and go with a later one."""
+    bundler = run.bundler(run.project("Used", modules=[{"source": str(mod(run.folder, "used", "Used Mod"))}], zip=True, appVersion="1.0"))
+    window, output = bundler.window, bundler.file.parent / "out"
+    zips = lambda: sorted(file.name for file in output.glob("*.zip"))
+    bundle(bundler)
+    first, archive = pipeline.app_folder(output), output / "Used 1.0.zip"
+    (output / "mine.zip").write_text("Mine", encoding="utf-8")
+    before = contents(output)
+    with archive.open("rb"):  # Python doesn't let others replace it meanwhile.
+        start_build(bundler)
+        window.shows(f"Cannot write {archive}. Close programs that use it", 60)
+        until("the end of the build", lambda: bundler.find("Button", id="Build").enabled)
+        assert contents(output) == before and not left_behind(bundler)
+
+    bundler.find("Edit", id="AppVersion").set("1.1")
+    library = first / "engine/1/64/windhawk.dll"
+    with library.open("rb"):
+        bundle(bundler)
+        assert library.exists() and len(list((output / "app").iterdir())) == 2 and zips() == ["Used 1.1.zip", "mine.zip"]
+        app = started_app(run, bundler)
+        until("the module", lambda: app.state("used") == "running", 10)
+        app.stop()
+    bundler.find("Button", id="CreateZip").turn(False)
+    start_build(bundler)
+    until("the build", lambda: status(bundler).startswith("Compiling "), 20)
+    window.shows("Bundle ready", 60)
+    assert not first.exists() and pipeline.app_folder(output) and zips() == ["mine.zip"]
+
+
+@scenario(limit=120)
+def damaged_icon_of_a_module(run):
+    """If the icon of a module can't be read any more, the build stops and names it, and the app from before is unchanged."""
+    folder = run.folder / "module-icons"
+    pictures(folder)
+    bundler = run.bundler(run.project("Damaged", modules=[{"source": str(TRAY), "icon": str(folder / "green.png")}]))
+    output = bundler.file.parent / "out"
+    bundle(bundler)
+    before = contents(output)
+    (folder / "green.png").write_bytes(b"not a picture")
+    start_build(bundler)
+    bundler.window.shows("Could not convert the icon green.png", 60)
+    until("the end of the build", lambda: bundler.find("Button", id="Build").enabled)
+    assert contents(output) == before and not left_behind(bundler)
+
+
+@scenario(limit=150)
 def bundle_a_running_app(run):
     """Quit app and bundle ends the app first, and respects the answer about unsaved edits."""
     bundler = run.bundler(run.project("Busy", modules=[{"source": str(mod(run.folder, "busy", "Busy Mod", EDITORS))}]))
@@ -997,15 +1044,21 @@ def drop_files(run):
     assert bundler.project()["modules"] == before
 
 
-def color_near(window, control, wanted):
-    """How many pixels of this color are in the 60 pixels to the left of a control."""
-    left, top, right, bottom = control.area
+def color_in(handle, area, wanted):
+    """How many pixels of a window have this color in an area of the screen."""
+    left, top, right, bottom = area
     frame = W.RECT()
-    user32.GetWindowRect(C.c_void_p(window.handle), C.byref(frame))
-    width, height, pixels = picture(window.handle)
+    user32.GetWindowRect(C.c_void_p(handle), C.byref(frame))
+    width, height, pixels = picture(handle)
     close = lambda at: all(abs(pixels[at + 2 - channel] - wanted[channel]) < 40 for channel in range(3))
     scale = width / (frame.right - frame.left)  # The picture is in real pixels.
-    return sum(close((int((y - frame.top) * scale) * width + int((x - frame.left) * scale)) * 4) for y in range(top - 8, bottom + 8) for x in range(left - 60, left))
+    return sum(close((int((y - frame.top) * scale) * width + int((x - frame.left) * scale)) * 4) for y in range(top, bottom) for x in range(left, right))
+
+
+def color_near(window, control, wanted):
+    """How many pixels of this color are in the 60 pixels to the left of a control."""
+    left, top, _, bottom = control.area
+    return color_in(window.handle, (left - 60, top - 8, left, bottom + 8), wanted)
 
 
 def pictures(folder):
@@ -1115,6 +1168,41 @@ def app_icon(run):
     equals("the caption", lambda: caption.name, "Default icon")
     until("the default icon", lambda: not color_near(window, caption, colors["green.png"]) and not reset.enabled)
     assert "icon" not in bundler.project()
+
+
+@scenario()
+def icons_of_projects(run):
+    """The Project button and the project menu show the icon of a project beside its name, and follow a change on the App page."""
+    folder = run.folder / "project-icons"
+    colors = pictures(folder)
+    first, second = run.saved_projects("First", "Second", modules=[{"source": str(TRAY)}])
+    pipeline.write_json(first, json.loads(first.read_text(encoding="utf-8")) | {"icon": str(folder / "red.svg")})
+    bundler = run.bundler()
+    bundler.file = first
+    window, button, reset = bundler.window, bundler.find("Button", starts="Project: "), bundler.find("Button", id="ResetIcon")
+    in_button = lambda file: color_in(window.handle, button.area, colors[file]) > 60
+
+    def in_menu(name, file):
+        area = bundler.find("MenuItem", name).area
+        middle = W.POINT((area[0] + area[2]) // 2, (area[1] + area[3]) // 2)
+        return color_in(user32.GetAncestor(user32.WindowFromPoint(middle), 2), area, colors[file]) > 60
+
+    def check(file):
+        until("the icon in the title bar", lambda: in_button(file))
+        window.front()
+        project_menu(bundler)
+        until("the icon in the menu", lambda: in_menu("First", file))
+        assert not any(in_menu("Second", other) for other in colors)
+        window.keys("escape")
+        until("a closed menu", lambda: not bundler.find("Menu").exists)
+    equals("the project", lambda: button.name, "Project: First")
+    check("red.svg")
+    bundler.find("Button", id="ChooseIcon").press_and_go_on()
+    bundler.pick(folder / "green.png")
+    check("green.png")
+    assert not in_button("red.svg")
+    reset.press()
+    until("no icon", lambda: not any(in_button(file) for file in colors))
 
 
 @scenario()
@@ -1342,7 +1430,8 @@ def compiler_from_the_environment(run):
     box, feedback, build, browse, reset = controls()
     until("the installed compiler", lambda: build.enabled, 20)
     found = pathlib.Path(box.value)
-    assert found.name == "clang++.exe" and not feedback.exists and browse.enabled and not reset.enabled
+    fixed = lambda: box.read("state", lambda element: bool(box.need(element, "Value").CurrentIsReadOnly))
+    assert found.name == "clang++.exe" and not feedback.exists and browse.enabled and not reset.enabled and not fixed()
     bundler.stop()
 
     for named, shown, reason in ((found.parents[2], found, ""), (empty, empty, f" Windhawk's compiler was not found in {empty}")):
@@ -1350,8 +1439,42 @@ def compiler_from_the_environment(run):
         box, feedback, build, browse, reset = controls()
         equals("the note", lambda: feedback.name, "Set by WINDSTRAP_COMPILER." + reason, 20)
         until("the result", lambda: build.enabled == (not reason), 20)
-        assert pathlib.Path(box.value) == shown and not browse.enabled and not reset.enabled
+        assert pathlib.Path(box.value) == shown and not browse.enabled and not reset.enabled and fixed()
         bundler.stop()
+
+
+def own_compiler(run, name, real):
+    """Build COMPILER in a new folder, with wait.txt beside it."""
+    folder = run.folder / name
+    (folder / "bin").mkdir(parents=True)
+    source, program = folder / "compiler.cpp", folder / "bin" / "clang++.exe"
+    source.write_text(COMPILER, encoding="utf-8")
+    built = subprocess.run([real, "--driver-mode=g++", "-target", "x86_64-w64-mingw32", "-std=c++23", "-stdlib=libc++", "-static", source, "-o", program], capture_output=True, text=True, timeout=60)
+    assert not built.returncode, built.stderr
+    (folder / "bin" / "wait.txt").write_text("")
+    return folder
+
+
+@scenario()
+def close_while_a_compiler_is_checked(run):
+    """X just after the start or after a new path closes the Bundler as usual, and the compiler that was asked ends too."""
+    (run.bundler_kit() / "data" / "compiler.json").unlink(missing_ok=True)
+    bundler = run.bundler(run.project("Closing", modules=[{"source": str(TRAY)}]))
+    box = bundler.find("Edit", id="CompilerPath")
+    until("a compiler", lambda: bundler.find("Button", id="Build").enabled, 20)
+    folder = own_compiler(run, "slow-compiler", box.value)
+    bundler.window.replace(box, str(folder))
+    bundler.window.keys("enter")
+    for start in range(2):
+        if start:
+            bundler = run.bundler(bundler.file, WINDSTRAP_COMPILER=str(folder))
+        equals("the status", lambda: status(bundler), "Checking compiler…")
+        until("the compiler", lambda: len(run.processes.running()) > 1)
+        bundler.window.close()
+        until("the end of the Bundler", lambda: not bundler.alive)
+        assert bundler.process.returncode == 0, f"It ended with {bundler.process.returncode:#x}"
+        until("the end of the compiler", lambda: not run.processes.running())
+    (run.bundler_kit() / "data" / "compiler.json").unlink(missing_ok=True)
 
 
 @scenario()
@@ -1361,14 +1484,8 @@ def other_compilers(run):
     window, box, feedback, build = bundler.window, bundler.find("Edit", id="CompilerPath"), bundler.find("Text", id="CompilerFeedback"), bundler.find("Button", id="Build")
     until("a compiler", lambda: build.enabled, 20)
     real = box.value
-    folder = run.folder / "own-compiler"
-    (folder / "bin").mkdir(parents=True)
-    source, program = folder / "compiler.cpp", folder / "bin" / "clang++.exe"
-    source.write_text(COMPILER, encoding="utf-8")
-    built = subprocess.run([real, "--driver-mode=g++", "-target", "x86_64-w64-mingw32", "-std=c++23", "-stdlib=libc++", "-static", source, "-o", program], capture_output=True, text=True, timeout=60)
-    assert not built.returncode, built.stderr
-    wait = folder / "bin" / "wait.txt"
-    wait.write_text("")
+    folder = own_compiler(run, "own-compiler", real)
+    program, wait = folder / "bin" / "clang++.exe", folder / "bin" / "wait.txt"
     (folder / "bin" / "version.txt").write_text("Something else 1.0")
     window.replace(box, str(folder))
     window.keys("enter")
