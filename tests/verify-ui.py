@@ -52,8 +52,8 @@ class Run:
         project = {"version": 1, "appId": str(uuid.uuid4()), "output": str(folder / "app")} | APPS[name](folder)
         self.bundles[name] = driver.pipeline.build(self.kit, folder, project), project["name"]
 
-    def app(self, name, clean=True, files=None):
-        """Start an app of apps.py. It starts with nothing saved, unless clean is False. `files` are JSON values or text to put in its data folder first."""
+    def app(self, name, *arguments, clean=True, files=None):
+        """Start an app of apps.py. It starts with nothing saved, unless clean is False. `files` are JSON values or text to put in its data folder first, and `arguments` its command line."""
         bundle, title = self.bundles[name]
         data = bundle / "data"
         if clean and data.exists():
@@ -61,7 +61,7 @@ class Run:
         for file, value in (files or {}).items():
             (data / file).parent.mkdir(parents=True, exist_ok=True)
             (data / file).write_text(value, encoding="utf-8") if isinstance(value, str) else driver.pipeline.write_json(data / file, value)
-        app = driver.App(bundle, title)
+        app = driver.App(bundle, title, *arguments)
         self.started.append(app)
         return app
 

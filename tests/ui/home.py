@@ -1,6 +1,8 @@
 """Scenarios for Home, the sidebar, the tray menu, and the progress window."""
 
-from .driver import equals, runtime, until
+import subprocess
+
+from .driver import LEFT_CLICK, TRAY_MESSAGE, equals, runtime, stays, until, user32
 from .scenario import scenario
 
 
@@ -95,3 +97,61 @@ def turn_off_and_on(run):
     equals("the status", lambda: window.find("Text", id="Status").name, "Off")
     assert app.ask(runtime.QUIT) == 1
     until("the end of the app", lambda: not app.alive and not window.open, 15)
+
+
+def left_click(app):
+    """Left-click the tray icon. Like Windows, this lets the app come to the front."""
+    user32.keybd_event(0x12, 0, 0, 0)
+    user32.keybd_event(0x12, 0, 2, 0)
+    user32.AllowSetForegroundWindow(app.process.pid)
+    user32.PostMessageW(app.host, TRAY_MESSAGE, 0, LEFT_CLICK)
+
+
+def start_again(app, *arguments):
+    """Start the app's program while it is already running, and wait until that second process has ended."""
+    return subprocess.run([app.process.args[0], *arguments], timeout=15).returncode
+
+
+@scenario("several")
+def open_and_quit_from_the_tray(run):
+    """The tray icon opens Settings or brings it back, X closes only Settings, a second start finds the first one, and Quit ends every process."""
+    app = run.app("several")
+    equals("the module's state", lambda: app.state("plain"), "running")
+    until("the tray icon", app.has_icon)
+    host = run.processes.running()
+    left_click(app)
+    handle = until("Settings", app.settings_window, 15)[0]
+    window = app.open_settings()
+    assert window.handle == handle
+    go(window, "Paged")
+    title = lambda: window.find("Text", id="ModuleTitle").name
+    equals("the title", title, "Paged")
+    window.minimize()
+    left_click(app)
+    until("Settings in front", lambda: window.in_front)
+    assert title() == "Paged" and app.settings_window() == [handle]
+
+    pid = app.pid("plain")
+    window.close()
+    until("the end of the Settings process", lambda: set(run.processes.running()) == set(host))
+    assert app.alive and app.has_icon() and app.pid("plain") == pid and app.state("plain") == "running"
+
+    assert app.tray_menu() == ["Settings", "Disable Plain", "Restart Plain", "", "Quit"]  # Escape
+    stays("nothing happened", lambda: app.alive and not app.settings_window() and app.pid("plain") == pid)
+    assert start_again(app, "-tray-only") == 0
+    stays("nothing happened", lambda: app.alive and not app.settings_window())
+    assert start_again(app) == 0
+    until("Settings in the first app", app.settings_window, 15)
+    window = app.open_settings()
+    window.close()
+    until("the end of the Settings process", lambda: set(run.processes.running()) == set(host))
+    app.tray_menu("Settings")
+    until("Settings", app.settings_window, 15)
+    app.open_settings()
+
+    app.tray_menu("Quit")
+    until("the end of every process", lambda: not run.processes.running(), 15)
+    app = run.app("several")
+    equals("the module's state", lambda: app.state("plain"), "running")
+    app.tray_menu("Quit")
+    until("the end of every process", lambda: not run.processes.running(), 15)
