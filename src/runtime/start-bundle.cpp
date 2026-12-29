@@ -223,6 +223,8 @@ struct TrayHost {
         return Json::object();
     }
 
+    void save_host_state() const { save_json(state / L"host.json", {{"enginePaused", engine_paused}}); }
+
     // The user's choice for when the app starts with Windows, which Settings saves.
     bool start_in_tray() const {
         try { return load_json(state / L"window.json").value("startInTray", true); }
@@ -299,7 +301,6 @@ struct TrayHost {
             error = failure.what();
             for (auto& module : modules) if (module.enabled) module.report("stopped", error);
         }
-        if (!quitting) save_json(state / L"host.json", {{"enginePaused", engine_paused}});
         if (changed && !error.empty()) throw std::runtime_error(error);
     }
 
@@ -323,6 +324,7 @@ struct TrayHost {
         engine_paused = true;
         apply_engine();
         open_settings();
+        save_host_state();
     }
 
     // Follow modules that load symbols, and tell when one can't load because of them.
@@ -718,6 +720,7 @@ struct TrayHost {
             for (auto& module : modules) if (module.stopping && module.process) start(module); // Once its process has ended.
             apply_engine();
             start_processes();
+            save_host_state();
             return 1;
         }
         if (!data.cbData || !data.lpData) return 0;

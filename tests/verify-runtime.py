@@ -6,6 +6,7 @@ The timing checks run on a desktop of their own, where nobody sees their windows
 
 import argparse
 import concurrent.futures
+import contextlib
 import ctypes as C
 import ctypes.wintypes as W
 import http.server
@@ -679,6 +680,31 @@ class TimingApp(App):
         except AssertionError as error:
             raise AssertionError(f"{error}: {self.situation(module)}") from None
 
+    @contextlib.contextmanager
+    def held(self, *files):
+        """Keep the host from replacing these files, as a program that has them open does."""
+        kernel32.CreateFileW.restype = C.c_void_p
+        handles = [C.c_void_p(kernel32.CreateFileW(str(self.data / file), 0x80000000, 3, None, 3, 0, None)) for file in files]
+        assert all(handle.value != C.c_void_p(-1).value for handle in handles), C.WinError(C.get_last_error())
+        try:
+            yield
+        finally:
+            for handle in handles:
+                kernel32.CloseHandle(handle)
+
+    def ask_until_answered(self, action, body=""):
+        """Like ask, but close the message boxes that the host shows about it. Returns the answer and the number of boxes."""
+        answers, boxes = [], 0
+        request = threading.Thread(target=lambda: answers.append(self.ask(action, body)), daemon=True)
+        request.start()
+        while request.is_alive():
+            for box in windows(self.process.pid, "#32770"):
+                user32.PostMessageW(box, 0x10, 0, 0)
+                boxes += 1
+                until("message box closed", lambda: not user32.IsWindow(C.c_void_p(box)))
+            request.join(0.05)
+        return answers[0], boxes
+
     def pause(self):
         for _ in range(2):
             user32.PostMessageW(self.host, EXPLORER_CRASHED, 0, 0)
@@ -694,6 +720,19 @@ def timing_resume(app):
         app.wait(f"running after resuming {delay} s after the pause", app.runs, HYBRID)
     app.apply(HYBRID, Delay=0)
     passed("a hybrid mod that was still stopping when its pause ended runs again")
+
+
+def timing_host_file(app):
+    with app.held("host.json"):
+        for module in (TOOL, INJECTED, HYBRID):
+            assert app.ask(DISABLE, module) == 1, f"{module}: {app.situation(module)}"
+            app.wait("off while host.json is in use", app.rests, module)
+            assert app.ask(ENABLE, module) == 1
+            app.wait("on while host.json is in use", app.runs, module)
+            assert app.ask_until_answered(RESTART, module) == (1, 0)
+            app.wait("restarted while host.json is in use", app.runs, module)
+            assert app.apply(module, Answer=2) == 5
+    passed("modules start, stop, and change while another program has host.json open")
 
 
 TIMING = {name.removeprefix("timing_"): check for name, check in list(globals().items()) if name.startswith("timing_")}
