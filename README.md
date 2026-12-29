@@ -113,7 +113,7 @@ The script downloads the pinned dependencies and checks their SHA-256 hashes, ap
 - `-Compiler` and `-AuthoringSupport` select the compiler and the authoring files separately.
 - `-Distribution` builds into another folder, for example while Windstrap is open.
 
-To move to another Windhawk release, run `.\update-windhawk.ps1` with its tag. It updates the pinned version everywhere if the engine patch still applies, and lists what's left to do.
+To move to another Windhawk release, run `.\update-windhawk.ps1` with its tag. It updates the pinned version everywhere if the engine patch still applies, and lists what's left to do. See [Moving to another Windhawk version](UPDATING-WINDHAWK.md).
 
 ## Test Windstrap
 

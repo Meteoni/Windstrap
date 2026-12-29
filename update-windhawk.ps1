@@ -37,7 +37,9 @@ if (!(Test-Path "$deps/windhawk-$commit/LICENSE")) { Expand-Archive -LiteralPath
 
 # Change nothing unless the engine patch still fits. It is already applied if this version was built before.
 $patch = "$root/src/engine/windhawk-engine.patch"
+$ErrorActionPreference = 'Continue' # Windows PowerShell would stop at what git says here.
 & git -C $root apply "--directory=build/deps/windhawk-$commit" --reverse --check $patch 2>$null
+$ErrorActionPreference = 'Stop'
 if ($LASTEXITCODE) {
     & git -C $root apply "--directory=build/deps/windhawk-$commit" --check $patch
     if ($LASTEXITCODE) { throw "src/engine/windhawk-engine.patch doesn't apply to Windhawk $Tag. Update the patch, then run this again." }
@@ -59,9 +61,20 @@ foreach ($file in 'build-kit.ps1','src/authoring.hpp','src/authoring.cpp','READM
 }
 Write-Host "Windstrap now uses Windhawk $Tag. The engine patch still applies."
 & python "$root/tests/verify-flags.py"
+Write-Host "`nRebuilt in Windstrap, and changed in Windhawk since $oldTag`:"
+foreach ($row in [IO.File]::ReadAllLines("$root/UPDATING-WINDHAWK.md") -match '^\|.*`windhawk') {
+    $what, $theirs, $ours = $row.Trim('| ') -split ' \| '
+    $changed = [regex]::Matches($theirs, '`([^`]+)`') | ForEach-Object { $_.Groups[1].Value } | Where-Object {
+        $before, $after = foreach ($version in $oldCommit, $commit) { Get-FileHash -LiteralPath "$deps/windhawk-$version/src/$_" -ErrorAction SilentlyContinue }
+        !$after -or $before.Hash -ne $after.Hash
+    }
+    if ($changed) { Write-Host "- $what`n    $($changed -join "`n    ")`n    -> $ours" }
+}
 Write-Host @"
-Next:
-1. Install Windhawk $Tag, and change tested_compiler in src/authoring.hpp if its Clang version is different.
-2. Run ./build-kit.ps1 -Restore
-3. Run the tests, and tests/check-mods.py with a copy of the windhawk-mods collection.
+
+Next, as described in UPDATING-WINDHAWK.md:
+1. Compare the files listed above.
+2. Install Windhawk $Tag, and change tested_compiler in src/authoring.hpp if its Clang version is different.
+3. Run ./build-kit.ps1 -Restore
+4. Run the tests, and tests/check-mods.py with a copy of the windhawk-mods collection.
 "@

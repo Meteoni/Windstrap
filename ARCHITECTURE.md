@@ -76,7 +76,7 @@ The tray host loads the engine and drives its global hook session, as Windhawk's
 - **Unloading.** Turning a module off unloads its DLL, while the engine stays in the target until the app quits.
 - **Extra DLLs.** DLLs that a mod brings are installed beside it for each architecture, where the engine looks for them.
 
-To move to another Windhawk version, run `update-windhawk.ps1` with its tag. It stops if the patch no longer applies, and reports compiler flags that differ. Then build, run the tests, and run `check-mods.py` over the mod collection.
+[Moving to another Windhawk version](UPDATING-WINDHAWK.md) lists the steps, and which parts of Windhawk were rebuilt here and have to be compared.
 
 ## Combined modules and settings entry points
 

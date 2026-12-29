@@ -1,4 +1,4 @@
-"""Compare the compiler flags in src/authoring.cpp with those in Windhawk's flags.rs."""
+"""Compare the compiler flags in src/authoring.cpp with those in Windhawk's flags.rs, and check the list of files in UPDATING-WINDHAWK.md."""
 
 import argparse
 import pathlib
@@ -62,6 +62,9 @@ def main():
     if problems:
         raise SystemExit("The compiler flags differ from Windhawk's:\n" + "\n".join(problems))
     print(f"{len(theirs)} compiler flags and the extra flags of {len(upstream_mods)} mod versions match Windhawk's")
+    listed = re.findall(r"`([^`]+)`", "\n".join(re.findall(r"^\| .*`windhawk.*$", (ROOT / "UPDATING-WINDHAWK.md").read_text(encoding="utf-8"), re.M)))
+    missing = [file for file in listed if "/" in file and not any((folder / file).is_file() for folder in (source / "src", ROOT))]
+    assert len(listed) > 40 and not missing, f"UPDATING-WINDHAWK.md names files that aren't there: {missing}"
 
 
 if __name__ == "__main__":
