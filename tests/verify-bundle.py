@@ -283,6 +283,11 @@ def main():
     collision.unlink()
     print("Rebundling kept user files and portable preferences and rolled back a filename collision")
 
+    with user_file.open("rb"):
+        build(kit, artifacts, fixture_project, "Close programs that use files in it")
+    assert user_file.is_file() and json.loads(preferences.read_text(encoding="utf-8"))["enabled"] is False
+    print("A file in use kept the last bundle in place, with the reason")
+
     invalid_tray = {"leftClick": "none", "rightClick": "menu", "items": [{"action": "toggle", "module": "missing"}]}
     build(kit, artifacts, {**fixture_project, "tray": invalid_tray}, "Select an included module")
 

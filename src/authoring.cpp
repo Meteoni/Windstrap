@@ -504,7 +504,7 @@ static void move_folder(const fs::path& from, const fs::path& to) {
     for (int attempt = 0;; ++attempt) {
         if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH)) return;
         DWORD error = GetLastError();
-        if (attempt == 60 || (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION)) win_error("Cannot replace the app's folder", error);
+        if (attempt == 60 || (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION)) win_error("Cannot replace the app's folder. Close programs that use files in it", error);
         Sleep(100);
     }
 }
