@@ -99,7 +99,7 @@ struct ModulePage : ModuleState {
         flatten_values(snapshot, flat);
         // Keep the structured editor state and the flattened values that mods read in one atomic file.
         save_json(directory / L"settings.json", {{"version", 1}, {"sparse", true},
-            {"values", flat}, {"draft", snapshot}, {"yaml", yaml_text}});
+            {"values", flat}, {"draft", snapshot}, {"yaml", yaml_text}, {"declared", declared_names(defaults)}});
         committed = std::move(snapshot);
         committed_yaml = yaml_text;
         damaged = false;
@@ -319,7 +319,12 @@ struct SettingsWindow {
                 if (stored.value("version", 0) != 1 || !stored.at("values").is_object()) throw std::runtime_error("Invalid settings snapshot");
                 page.draft = merge_defaults(page.defaults, stored.value("draft", Json::object()), stored.value("sparse", false));
                 page.committed = settings_snapshot(page.draft);
-                page.yaml_text = page.committed_yaml = stored.value("yaml", "");
+                auto written = stored.value("yaml", "");
+                try {
+                    // As in Windhawk, the text is only kept while it stands for the saved settings. Another version of the mod can have others.
+                    if (settings_snapshot(merge_defaults(page.defaults, settings_from_yaml(written, page.schema), true)) != page.committed) written.clear();
+                } catch (const std::exception&) { written.clear(); }
+                page.yaml_text = page.committed_yaml = written;
             } catch (const std::exception&) {
                 page.damaged = true;
                 page.notice = {L"Could not load saved settings. Apply to replace them with the ones shown here.", true};

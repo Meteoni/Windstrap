@@ -209,14 +209,18 @@ struct TrayHost {
             try {
                 auto stored = load_json(path, {{"version", 1}, {"values", Json::object()}});
                 if (stored.value("version", 0) != 1 || !stored.at("values").is_object()) throw std::runtime_error("Invalid settings snapshot");
-                if (!stored.value("sparse", false)) {
-                    auto defaults = merge_defaults(setting_defaults(definition.at("schema")), definition.value("defaults", Json::object()));
-                    auto draft = merge_defaults(defaults, stored.value("draft", Json::object()));
-                    Json values = Json::object();
-                    flatten_values(draft, values);
-                    if (!fs::exists(path) || values != stored["values"]) {
-                        save_json(path, {{"version", 1}, {"values", values}, {"draft", draft}, {"yaml", stored.value("yaml", "")}});
-                    }
+                const auto defaults = merge_defaults(setting_defaults(definition.at("schema")), definition.value("defaults", Json::object()));
+                const auto declared = declared_names(defaults);
+                const bool sparse = stored.value("sparse", false);
+                auto draft = stored.value("draft", Json::object());
+                if (sparse) add_new_settings(defaults, stored.value("declared", Json::array()), draft);
+                draft = merge_defaults(defaults, draft, sparse);
+                if (sparse) draft = settings_snapshot(draft);
+                Json values = Json::object();
+                flatten_values(draft, values);
+                if (!fs::exists(path) || values != stored["values"] || declared != stored.value("declared", Json())) {
+                    save_json(path, {{"version", 1}, {"sparse", sparse}, {"values", values}, {"draft", draft},
+                        {"yaml", stored.value("yaml", "")}, {"declared", declared}});
                 }
             } catch (const std::exception&) {} // Leave a damaged snapshot available for repair in Settings.
             module.own_menu = definition.value("trayMenu", false) && (shown_icon != "always" || !added_items(module).empty());

@@ -922,6 +922,44 @@ def damaged_settings(run):
     equals("Apply", lambda: window.find("Button", id="Apply").enabled, False)
 
 
+@scenario("editors")
+def settings_after_an_upgrade(run):
+    """Settings that a new version adds get their defaults. What the user changed, unset, or emptied stays, and the saved text is written anew if it doesn't fit any more."""
+    def upgrade(catalog):
+        schema = catalog["modules"][0]["schema"]
+        schema[:] = [field for field in schema if field["key"] != "Extra"] + [
+            {"key": "Added", "name": "Added", "value": "new"}, {"key": "Fresh", "name": "Fresh", "value": [{"key": "Inner", "name": "Inner", "value": 7}]}]
+    app = run.app("editors")
+    window = app.open_settings()
+    written = "# mine\nColor: blue\nExtra: old\nWords: []\n"
+    as_text(window).set(written)
+    apply(window)
+    saves(app, "editors", Color="blue", Extra="old", Size=None)
+    app.stop()
+
+    app = run.app("editors", clean=False)
+    window = app.open_settings()
+    equals("the text", lambda: as_text(window).value.replace("\r", "\n"), written)
+    app.stop()
+
+    app = run.app("editors", clean=False, catalog=upgrade)
+    saves(app, "editors", **{"Color": "blue", "Size": None, "Added": "new", "Fresh.Inner": 7})
+    assert not saved_list(app, "Words"), app.saved("editors")
+    until("the setting that the module gets", lambda: given(app, "Added=new"))
+    window = app.open_settings()
+    text = as_text(window)
+    equals("the text", lambda: sorted(text.value.split()), sorted("Color: blue Added: new Fresh: Inner: 7".split()))
+    assert not window.find("Button", id="Apply").enabled
+    text.set("Color: green\n")
+    apply(window)
+    saves(app, "editors", **{"Color": "green", "Added": None, "Fresh.Inner": None})
+    app.stop()
+
+    app = run.app("editors", clean=False, catalog=upgrade)
+    until("the setting that the module gets", lambda: given(app, "Color=green"))
+    saves(app, "editors", **{"Color": "green", "Added": None, "Fresh.Inner": None})
+
+
 @scenario("forms")
 def dependent_settings(run):
     """Settings that depend on others in groups and list items, a drop-down that the mod fills, and names in the language of Windows."""

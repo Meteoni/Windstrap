@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 #include "common.hpp"
+#include <algorithm>
 #include <tuple>
 
 namespace kit {
@@ -76,6 +77,31 @@ inline Json merge_defaults(const Json& defaults, const Json& saved, bool sparse 
     }
     if (sparse && saved.is_null()) return saved;
     return defaults.type() == saved.type() || (defaults.is_number_integer() && saved.is_number_integer()) ? saved : defaults;
+}
+
+// The names of a mod's settings. A list counts as one.
+inline Json declared_names(const Json& defaults, const std::string& path = {}) {
+    Json names = Json::array();
+    for (const auto& [key, value] : defaults.items()) {
+        const auto name = path.empty() ? key : path + '.' + key;
+        if (value.is_object()) for (const auto& child : declared_names(value, name)) names.push_back(child);
+        else names.push_back(name);
+    }
+    return names;
+}
+
+// As when Windhawk updates a mod, settings that are new get their defaults. `declared` are the names that were there before,
+// so what the user has unset or emptied since then stays that way.
+inline void add_new_settings(const Json& defaults, const Json& declared, Json& saved, const std::string& path = {}) {
+    for (const auto& [key, value] : defaults.items()) {
+        const auto name = path.empty() ? key : path + '.' + key;
+        if (value.is_object()) {
+            auto group = saved.value(key, Json::object());
+            if (!group.is_object()) group = Json::object();
+            add_new_settings(value, declared, group, name);
+            if (!group.empty()) saved[key] = std::move(group);
+        } else if (!saved.contains(key) && std::ranges::find(declared, Json(name)) == declared.end()) saved[key] = value;
+    }
 }
 
 // Discard untouched editor rows at the tail while preserving indexes of later saved values.
