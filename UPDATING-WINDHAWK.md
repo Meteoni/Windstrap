@@ -40,4 +40,5 @@ Windhawk's files are below its `src` folder.
 
 - Settings whose names a mod no longer has are dropped when the app starts. Windhawk keeps them.
 - Text that doesn't fit the settings of a new version is written anew, without its comments.
+- In settings as text, an empty line, a number, or true and false are fine for a setting that holds text. Windhawk asks for quotes.
 - When the own process of a mod ends by itself, the mod also leaves other programs until it is started again.

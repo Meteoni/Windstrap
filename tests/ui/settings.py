@@ -285,6 +285,51 @@ def values_from_before_a_format(run):
 
 
 @scenario("editors")
+def numbers_as_text(run):
+    """The text takes numbers in the ways that Windhawk does, and says which ones a setting expects. Null isn't a text."""
+    app = run.app("editors")
+    window = app.open_settings()
+    yaml = as_text(window)
+    yaml.set("Size: 0x1F\nSlide: +7\nNumbers: [5.0, 1e1, 0o17]")
+    apply(window)
+    saves(app, "editors", **{"Size": 31, "Slide": 7, "Numbers[0]": 5, "Numbers[1]": 10, "Numbers[2]": 15})
+    for text, problem in (("Size: 1.5", "Size expects an integer"), ("Size: 3000000000", "Size expects an integer"), ("Size: '5'", "Size expects an integer"),
+                          ("Slide: 101", "Slide expects an integer between 0 and 100"), ("Color: null", "Color expects text"), ("Words: [one, ~]", "Words[1] expects text")):
+        yaml.set(text)
+        apply(window)
+        window.shows(problem)
+    saves(app, "editors", **{"Size": 31, "Slide": 7, "Numbers[0]": 5, "Numbers[1]": 10, "Numbers[2]": 15})
+
+
+@scenario("editors")
+def values_from_before_a_range(run):
+    """A number that was saved before the mod gave it a range stays, and is shown as it is, until the user changes it."""
+    app = run.app("editors")
+    window = app.open_settings()
+    window.find("Edit", "Color").set("first")
+    apply(window)
+    saves(app, "editors", Color="first")
+    app.close_settings()
+    file = app.data / "editors/settings.json"
+    stored = json.loads(file.read_text(encoding="utf-8"))
+    stored["values"]["Slide"] = stored["draft"]["Slide"] = 500
+    file.write_text(json.dumps(stored), encoding="utf-8")
+    window = app.open_settings()
+    equals("the number", lambda: number(window, "Slide").value, "500")
+    assert status(window) != "Unsaved changes"
+    window.find("Edit", "Color").set("second")
+    apply(window)
+    saves(app, "editors", Color="second", Slide=500)
+    yaml = as_text(window)
+    yaml.set(yaml.value.replace("second", "third"))
+    apply(window)
+    saves(app, "editors", Color="third", Slide=500)
+    yaml.set(yaml.value.replace("500", "400"))
+    apply(window)
+    window.shows("Slide expects an integer between 0 and 100")
+
+
+@scenario("editors")
 def type_a_number(run):
     """Finding 10: a number counts as a change while it is still being typed. Real mouse and keyboard."""
     app = run.app("editors")
@@ -1044,6 +1089,12 @@ def dependent_settings(run):
     pick.choose("Key two")
     apply(window)
     saves(app, "nested", Pick="k2")
+    assert kernel32.WritePrivateProfileStringW("LocalStorage", "::wh_select_option::Pick::k2", None, str(stored))
+    pick.expand()
+    until("the choice that the mod no longer offers", lambda: window.find("ListItem", "k2", inside=pick).exists)
+    pick.choose("Key one")
+    apply(window)
+    saves(app, "nested", Pick="k1")
 
     assert shown(window, "Name in the default language", "Name in another language", "Untranslated greeting") == ["Name in the default language"]
     window.find("ComboBox", "Greeting in the language of Windows").choose("Bye in the language of Windows")

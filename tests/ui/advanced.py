@@ -494,7 +494,7 @@ def mistakes_in_json_and_yaml(run):
     box, save = window.find("Edit", "Settings of Editors Mod as JSON"), window.find("Button", "Save")
     untouched = lambda: app.saved("editors") == before and not window.find("Button", id="Apply").exists
     for text, message in (('{"Color": "blue", "Nope": 1}', "Unknown or duplicate setting Nope"), ('{"Color": "blue", "Size": "big"}', "Size expects an integer"),
-                          ('{"Color": "blue", "Slide": 500}', "Slide expects a number within its declared range"), ("[1]", "Settings must be a JSON object"),
+                          ("[1]", "Settings must be a JSON object"),
                           ('{"Color": {"a": 1}}', "Color expects a single value")):
         box.set(text)
         save.press()
@@ -506,7 +506,7 @@ def mistakes_in_json_and_yaml(run):
     yaml = as_text(window)
     whole, shown = yaml.value, lambda name: window.find("RadioButton", name).selected
     for text, message in (('Color: blue\nSize: "x', "YAML line "), ("Color: blue\nNope: 1", "Unknown or duplicate setting Nope"),
-                          ("Color: blue\nSize: big", "Size expects an integer"), ("Color: blue\nSlide: 500", "Slide expects a number within its declared range")):
+                          ("Color: blue\nSize: big", "Size expects an integer"), ("Color: blue\nSlide: 500", "Slide expects an integer between 0 and 100")):
         for leave in (lambda: apply(window), window.find("RadioButton", "Visual").select):
             yaml.set("Color: green")  # Another change takes the message away.
             equals("the status", lambda: status(window), "Unsaved changes")
@@ -523,6 +523,11 @@ def mistakes_in_json_and_yaml(run):
     window.find("RadioButton", "Visual").select()
     equals("the color", lambda: window.find("Edit", "Color").value, "red")
     assert not window.find("Button", id="Apply").enabled
+    # As in Windhawk, JSON can go beyond the range of a number.
+    advanced(window)
+    box.set('{"Slide": 500}')
+    save.press()
+    equals("the saved number", lambda: app.saved("editors").get("Slide"), 500)
 
 
 @scenario("talk")

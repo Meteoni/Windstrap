@@ -1541,9 +1541,11 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
                 }
                 return options;
             };
-            auto update_options = [&value, read_options](const ComboBox& combo) {
-                const auto options = read_options();
+            auto update_options = [&value, schema, read_options](const ComboBox& combo) {
+                auto options = read_options();
                 const auto current = value.is_string() ? value.get<std::string>() : std::string{};
+                // A choice that the mod no longer offers, such as a device that isn't connected, stays in the list.
+                if (schema.value("dynamicSelect", false) && !current.empty() && !options.contains(current)) options[current] = current;
                 combo.Items().Clear();
                 combo.PlaceholderText(label(current));
                 for (const auto& [key, name] : options.items()) {
@@ -1580,14 +1582,19 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
             }
             NumberBox control;
             control.Padding(numeric_padding);
-            control.Minimum(minimum);
-            control.Maximum(maximum);
+            // A number from before the mod gave it this range is shown as it is, until the user changes it.
+            control.Minimum((std::min)(minimum, current));
+            control.Maximum((std::max)(maximum, current));
             control.SmallChange(decimal ? 0.01 : 1);
             control.SpinButtonPlacementMode(NumberBoxSpinButtonPlacementMode::Compact);
             control.Value(current);
-            auto set_number = [commit, decimal, minimum, maximum](double next) {
+            control.ValueChanged([minimum, maximum](NumberBox const& box, auto&&) {
+                if (box.Minimum() != minimum) box.Minimum(minimum);
+                if (box.Maximum() != maximum) box.Maximum(maximum);
+            });
+            auto set_number = [commit, decimal, minimum, maximum, current](double next) {
                 if (!std::isfinite(next)) { commit(nullptr); return; }
-                next = std::clamp(next, minimum, maximum);
+                if (next != current) next = std::clamp(next, minimum, maximum);
                 if (decimal) commit(std::format("{:.15g}", next));
                 else commit(static_cast<int>(std::round(next)));
             };

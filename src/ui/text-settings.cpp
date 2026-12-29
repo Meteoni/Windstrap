@@ -5,9 +5,12 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <climits>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
+#include <regex>
 
 namespace kit {
 // Quote text only where YAML would read it differently without quotes.
@@ -42,8 +45,26 @@ std::string settings_as_yaml(const Json& value, unsigned depth) {
     return output;
 }
 
-// Parse settings with the same declaration-based types used by the form. Colors and paths are only checked if there are `accepted` values,
-// a list of flat settings. As in Windhawk, what a setting has there is fine, such as a value from before the mod asked for a color.
+// A whole number in the ways that Windhawk's YAML library reads one, such as 12, +12, 12.0, 1e3, 0x1F or 0o17.
+static std::optional<int> yaml_integer(const std::string& text) {
+    double number = 0;
+    if (text.starts_with("0x") || text.starts_with("0o")) {
+        unsigned digits = 0;
+        const auto end = text.data() + text.size();
+        const auto read = std::from_chars(text.data() + 2, end, digits, text[1] == 'x' ? 16 : 8);
+        if (read.ec != std::errc{} || read.ptr != end) return {};
+        number = digits;
+    } else {
+        char* end;
+        number = std::strtod(text.c_str(), &end);
+        if (text.empty() || text.find_first_not_of("0123456789+-.eE") != text.npos || end != text.c_str() + text.size()) return {};
+    }
+    if (number != std::trunc(number) || number < INT_MIN || number > INT_MAX) return {};
+    return static_cast<int>(number);
+}
+
+// Parse settings with the same declaration-based types used by the form. Ranges, colors and paths are only checked if there are `accepted` values,
+// a list of flat settings. As in Windhawk, what a setting or another item of its list has there is fine, such as a value from before the mod asked for a color.
 Json settings_from_yaml(std::string_view source, const Json& schema, const Json& accepted) {
     if (source.size() > 4 * 1024 * 1024) throw std::runtime_error("Settings text exceeds 4 MiB");
     yaml_parser_t parser{};
@@ -63,6 +84,14 @@ Json settings_from_yaml(std::string_view source, const Json& schema, const Json&
     auto dispose_doc = std::unique_ptr<yaml_document_t, decltype(&yaml_document_delete)>(&document, yaml_document_delete);
     auto scalar = [](const yaml_node_t* node) {
         return std::string(reinterpret_cast<const char*>(node->data.scalar.value), node->data.scalar.length);
+    };
+    auto is_accepted = [&](const std::string& path, const Json& value) {
+        static const std::regex indexes(R"(\[\d+\])");
+        const auto declared = std::regex_replace(path, indexes, "");
+        for (const auto& flat : accepted) for (const auto& [name, held] : flat.items()) {
+            if (held == value && std::regex_replace(name, indexes, "") == declared) return true;
+        }
+        return false;
     };
     unsigned visited = 0;
     auto parse_node = [&](auto&& self, const yaml_node_t* node, const Json& declaration,
@@ -137,26 +166,29 @@ Json settings_from_yaml(std::string_view source, const Json& schema, const Json&
         const auto decimal = declaration.value("float", false);
         if (prototype.is_number_integer() || decimal) {
             double numeric = 0;
+            const std::string kind = decimal ? "a decimal number" : "an integer";
             if (decimal) {
                 char* end;
                 numeric = std::strtod(text.c_str(), &end);
-                if (text.empty() || end != text.c_str() + text.size() || !std::isfinite(numeric)) return invalid("a decimal number");
+                if (text.empty() || end != text.c_str() + text.size() || !std::isfinite(numeric)) return invalid(kind);
             } else {
-                int integer;
-                auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), integer);
-                if (error != std::errc{} || end != text.data() + text.size() || node->data.scalar.style != YAML_PLAIN_SCALAR_STYLE) {
-                    return invalid("an integer");
-                }
-                numeric = integer;
+                const auto integer = yaml_integer(text);
+                if (!integer || node->data.scalar.style != YAML_PLAIN_SCALAR_STYLE) return invalid(kind);
+                numeric = *integer;
             }
-            if (numeric < declaration.value("min", -HUGE_VAL) || numeric > declaration.value("max", HUGE_VAL)) {
-                return invalid("a number within its declared range");
+            const auto result = decimal ? Json(text) : Json(static_cast<int>(numeric));
+            const bool low = declaration.contains("min"), high = declaration.contains("max");
+            if (!accepted.empty() && (numeric < declaration.value("min", -HUGE_VAL) || numeric > declaration.value("max", HUGE_VAL)) && !is_accepted(path, result)) {
+                return invalid(kind + (low && high ? " between " + declaration["min"].dump() + " and " + declaration["max"].dump()
+                    : low ? " at least " + declaration["min"].dump() : " at most " + declaration["max"].dump()));
             }
-            return decimal ? Json(text) : Json(static_cast<int>(numeric));
+            return result;
         }
+        // It would become the text "null".
+        if (node->data.scalar.style == YAML_PLAIN_SCALAR_STYLE && (text == "~" || text == "null" || text == "Null" || text == "NULL")) return invalid("text");
         const auto format = declaration.value("format", "");
         if (!accepted.empty() && !declaration.contains("options") && !declaration.value("dynamicSelect", false) && !fits_format(format, text)
-            && std::ranges::none_of(accepted, [&](const Json& flat) { return flat.contains(path) && flat[path] == text; })) {
+            && !is_accepted(path, text)) {
             return invalid(expected_text(format) + ", or nothing");
         }
         return text;
