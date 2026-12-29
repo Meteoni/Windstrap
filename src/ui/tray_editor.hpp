@@ -108,6 +108,14 @@ public:
         render();
     }
 
+    // The taskbar has a light or dark setting of its own.
+    void follow_taskbar() {
+        DWORD light = 0, size = sizeof(light);
+        RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"SystemUsesLightTheme",
+            RRF_RT_REG_DWORD, nullptr, &light, &size);
+        named(stage, L"Taskbar").RequestedTheme(light ? ElementTheme::Light : ElementTheme::Dark);
+    }
+
     // Dropping an item away from the menu removes it.
     bool drag_outside(DragEventArgs const& event) {
         if (!dragged) return false;
@@ -363,14 +371,6 @@ private:
             self.start_drag(event, {action, -1, false, action_name(action)});
         }));
         palette.DragItemsCompleted(on([](TrayEditor& self, auto&&, auto&&) { self.end_drag(); }));
-    }
-
-    // The taskbar has a light or dark setting of its own.
-    void follow_taskbar() {
-        DWORD light = 0, size = sizeof(light);
-        RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"SystemUsesLightTheme",
-            RRF_RT_REG_DWORD, nullptr, &light, &size);
-        named(stage, L"Taskbar").RequestedTheme(light ? ElementTheme::Light : ElementTheme::Dark);
     }
 
     void render_icons() {

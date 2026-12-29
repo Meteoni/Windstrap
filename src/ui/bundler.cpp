@@ -127,6 +127,7 @@ struct BundlerWindow {
                 return result;
             }
             bundler.window_layout.on_message(window, message, w);
+            if (message == WM_SETTINGCHANGE && bundler.tray) bundler.tray->follow_taskbar();
             return DefSubclassProc(window, message, w, l);
         }, 1, reinterpret_cast<DWORD_PTR>(this));
         view.Loaded([this](auto&&, auto&&) { show_icon(); });
