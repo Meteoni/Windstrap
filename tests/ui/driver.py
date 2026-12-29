@@ -660,6 +660,20 @@ def has_desktop():
     return name.value == "Default"
 
 
+# Task Scheduler
+
+# Like the one that an app creates for Startup: Normal, but for a program that does nothing.
+TASK = """<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><Triggers><LogonTrigger><UserId>{user}</UserId></LogonTrigger></Triggers>
+<Principals><Principal><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+<Actions><Exec><Command>where.exe</Command></Exec></Actions></Task>"""
+
+
+def task(name):
+    """The definition of a scheduled task as XML, or None."""
+    found = subprocess.run(["schtasks", "/query", "/tn", name, "/xml"], capture_output=True, timeout=20)
+    return None if found.returncode else found.stdout.decode("utf-16" if found.stdout.startswith(b"\xff\xfe") else "oem", "replace")
+
+
 # Evidence
 
 def picture(window):

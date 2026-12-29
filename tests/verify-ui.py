@@ -46,6 +46,7 @@ class Run:
         self.kit, self.folder, self.processes = kit, folder, processes
         self.bundles, self.started = {}, []
         self.copied = None
+        self.tasks = []  # Startup tasks that a scenario may create.
 
     def bundle(self, name):
         folder = self.folder / name
@@ -101,6 +102,23 @@ class Run:
         process = subprocess.Popen([file, "/k"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
         return process
 
+    def startup_task(self, title):
+        """The name of an app's startup task, which is removed after the scenario in any case. Fails if Windows wouldn't let the app create it without a prompt."""
+        name = f"\\Windstrap\\{title} for {os.environ['USERNAME']}"
+        assert driver.task(name) is None, f"The task {name} is there already. Turn off Startup in that app first"
+        probe = f"\\Windstrap\\verify-ui for {os.environ['USERNAME']}"
+        self.tasks += [probe, name]
+        definition = pathlib.Path(tempfile.mkdtemp(prefix="task-", dir=self.folder)) / "task.xml"
+        definition.write_text(driver.TASK.format(user=f"{os.environ['USERDOMAIN']}\\{os.environ['USERNAME']}"), encoding="utf-16")
+        created = subprocess.run(["schtasks", "/create", "/tn", probe, "/xml", definition], capture_output=True)
+        assert not created.returncode, f"Windows doesn't allow a startup task here, so the app would show a prompt: {created.stderr}"
+        return name
+
+    def remove_tasks(self):
+        for name in self.tasks:
+            subprocess.run(["schtasks", "/delete", "/tn", name, "/f"], capture_output=True, timeout=20)
+        self.tasks.clear()
+
     def evidence(self, scenario, error):
         folder = FAILURES / f"{scenario.area}-{scenario.name}"
         shutil.rmtree(folder, ignore_errors=True)
@@ -128,6 +146,7 @@ class Run:
 
     def finish(self):
         """Stop what the scenario started."""
+        self.remove_tasks()
         self.started.clear()
         left = self.processes.stop_all()
         assert not left, f"These processes can't be stopped: {left}"
@@ -138,6 +157,7 @@ def give_up(run, reason):
     """End everything, whatever the other threads are doing."""
     print(f"FAIL {reason}. What it was doing:", flush=True)
     faulthandler.dump_traceback(all_threads=True)
+    run.remove_tasks()
     run.processes.stop_all()
     shutil.rmtree(run.folder, ignore_errors=True)
     if not run.processes.stop_all():  # Another thread may have started something meanwhile.
@@ -226,6 +246,7 @@ def main():
             driver.deadline = None
             run.finish()
     finally:
+        run.remove_tasks()
         processes.stop_all()
         processes.limit(0)  # Otherwise closing the job would end this process before it returns its result.
         if not args.keep:

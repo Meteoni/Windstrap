@@ -12,7 +12,7 @@ import threading
 import time
 
 from .apps import SYMBOL_TARGET, TARGET
-from .driver import C, CLOSE, LEFT_CLICK, RIGHT_CLICK, TRAY_MESSAGE, W, Window, equals, kernel32, picture, runtime, send, stays, until, user32, write_picture
+from .driver import C, CLOSE, LEFT_CLICK, RIGHT_CLICK, TRAY_MESSAGE, W, Window, equals, kernel32, pattern, picture, runtime, send, stays, task, until, user32, write_picture
 from .scenario import scenario
 
 CMD = pathlib.Path(os.environ["SystemRoot"]) / "System32/cmd.exe"
@@ -412,14 +412,14 @@ def quit_from_the_sidebar(run):
     item = window.find(id="Quit")
     equals("the module's state", lambda: app.state("plain"), "running")
     pid = app.pid("plain")
-    item.click()
+    item.select()
     window.expect_dialog("Quit Several?")
     window.answer(False)
     until("a closed dialog", lambda: not window.dialog())
     stays("nothing happened", lambda: app.alive and window.open and app.pid("plain") == pid)
 
     with app.hanging():
-        item.click()
+        item.select()
         window.expect_dialog("Quit Several?")
         window.answer(True)
         window.expect_dialog("The app did not respond")
@@ -432,7 +432,7 @@ def quit_from_the_sidebar(run):
     stays("the app goes on", lambda: app.alive and window.open and app.pid("plain") == pid)
 
     window.find("Button", "Paged", inside=window.find(id="Crumbs")).press()
-    item.click()
+    item.select()
     window.expect_dialog("Quit Several?")
     window.answer(True)
     until("the end of every process", lambda: not run.processes.running(), 15)
@@ -506,9 +506,10 @@ def start_with_windows(run):
 def startup_menu(run):
     """Startup offers each way to start with Windows and marks the current one. Escape changes nothing. Nothing is chosen here."""
     def choices(window):
-        window.find(id="Startup").click()
+        window.find(id="Startup").select()
         items = until("the menu", lambda: window.find("MenuItem", "Off").exists and [item for item in ("Off", "On", "Normal", "Administrator") if window.find("MenuItem", item).exists])
         assert window.find("MenuItem", "Off").on and not any(window.find("MenuItem", item).on for item in items[1:])
+        window.front()
         window.keys("escape")
         until("a closed menu", lambda: not window.find("MenuItem", "Off").exists)
         assert window.find(id="Startup").name == "Run at startup: Off" and not window.find(id="StartInTray").enabled
@@ -525,9 +526,7 @@ def folder_that_cannot_be_written(run):
     """An app in a folder where it can't save says so and ends."""
     bundle, name = run.bundles["several"]
     run.app("several").stop()  # Without data of an earlier scenario
-    everyone = "*S-1-1-0"
-    subprocess.run(["icacls", bundle / "data", "/deny", f"{everyone}:(OI)(CI)(WD,AD)"], check=True, capture_output=True)
-    try:
+    with unwritable(bundle / "data"):
         process = subprocess.Popen([bundle / f"{name}.exe"])
         box = until("the message", lambda: runtime.windows(process.pid, "#32770"), 15)[0]
         text = C.create_unicode_buffer(1024)
@@ -535,8 +534,6 @@ def folder_that_cannot_be_written(run):
         assert text.value == "Several can't save changes in its folder. Move it to another one.", text.value
         user32.PostMessageW(box, CLOSE, 0, 0)
         until("the end of every process", lambda: not run.processes.running())
-    finally:
-        subprocess.run(["icacls", bundle / "data", "/remove:d", everyone], check=True, capture_output=True)
 
 
 @scenario("several")
@@ -873,3 +870,90 @@ def progress_behind_a_full_screen(run):
         until("an uncovered screen", lambda: activity() not in (1, 2, 3), 10)
         progress(app).shows("Loading symbols")
         assert program.poll() is None
+
+
+def choose(window, item, choice):
+    """Open the menu of an option at the bottom of the sidebar, and choose from it by name, without the mouse."""
+    window.find(id=item).select()
+
+    def use(element):
+        found = pattern(element, "Toggle")
+        found.Toggle() if found else pattern(element, "SelectionItem").Select() if pattern(element, "SelectionItem") else pattern(element, "Invoke").Invoke()
+    window.find("MenuItem", choice).act("choose", use)
+    until("a closed menu", lambda: not window.find("MenuItem", choice).exists)
+
+
+@contextlib.contextmanager
+def unwritable(folder):
+    """Nothing new can be written to this folder."""
+    subprocess.run(["icacls", folder, "/deny", "*S-1-1-0:(OI)(CI)(WD,AD)"], check=True, capture_output=True)
+    try:
+        yield
+    finally:
+        subprocess.run(["icacls", folder, "/remove:d", "*S-1-1-0"], check=True, capture_output=True)
+
+
+@scenario("several")
+def startup_task(run):
+    """Startup: Normal creates a task that starts this copy with -tray-only and without more rights, and Off removes it. Start in tray can be used meanwhile."""
+    name = run.startup_task("Several")
+    try:
+        app = run.app("several")
+        window = app.open_settings()
+        startup, tray = window.find(id="Startup"), window.find(id="StartInTray")
+        assert startup.name == "Run at startup: Off" and not tray.enabled
+        choose(window, "Startup", "Normal")
+        equals("the choice", lambda: startup.name, "Run at startup: Normal")
+        definition = until("the task", lambda: task(name))
+        assert f"<Command>{app.process.args[0]}</Command>" in definition and "<Arguments>-tray-only</Arguments>" in definition, definition
+        assert "HighestAvailable" not in definition and "<LogonTrigger>" in definition and "<Enabled>false</Enabled>" not in definition, definition
+        startup.select()
+        until("the menu", lambda: window.find("MenuItem", "Normal").exists and window.find("MenuItem", "Normal").on)
+        window.front()
+        window.keys("escape")
+        until("a closed menu", lambda: not window.find("MenuItem", "Normal").exists)
+        assert task(name) == definition and startup.name == "Run at startup: Normal"
+
+        layout = lambda: json.loads((app.data / "window.json").read_text())
+        equals("the option", lambda: tray.enabled and tray.name, "Start in tray: On")
+        choose(window, "StartInTray", "Off")
+        equals("the option", lambda: tray.name, "Start in tray: Off")
+        assert layout()["startInTray"] is False
+        with unwritable(app.data):
+            choose(window, "StartInTray", "On")
+            window.expect_dialog("Could not save this option")
+            window.answer(False)
+            until("a closed dialog", lambda: not window.dialog())
+            equals("the option", lambda: tray.name, "Start in tray: Off")
+        assert layout()["startInTray"] is False
+        choose(window, "StartInTray", "On")
+        equals("the option", lambda: tray.name, "Start in tray: On")
+        assert layout()["startInTray"] is True
+
+        choose(window, "Startup", "Off")
+        equals("the choice", lambda: startup.name, "Run at startup: Off")
+        assert task(name) is None and not tray.enabled
+    finally:
+        run.remove_tasks()
+
+
+@scenario("editors")
+def startup_of_a_single_module(run):
+    """On the Advanced page of an app with one module, Start in tray can be used while Run at startup is on."""
+    name = run.startup_task("Editors")
+    try:
+        app = run.app("editors")
+        window = app.open_settings()
+        window.find("ListItem", "Advanced").select()
+        startup, tray = window.find("ComboBox", "Run at startup"), window.find("Button", "Start in tray")
+        assert not tray.enabled
+        startup.choose("Normal")
+        until("the task", lambda: "<Arguments>-tray-only</Arguments>" in task(name))
+        until("Start in tray", lambda: tray.enabled and tray.on)
+        tray.turn(False)
+        equals("the saved choice", lambda: json.loads((app.data / "window.json").read_text())["startInTray"], False)
+        startup.choose("Off")
+        until("Start in tray that can't be used", lambda: not tray.enabled)
+        assert task(name) is None
+    finally:
+        run.remove_tasks()
