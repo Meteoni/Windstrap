@@ -769,22 +769,30 @@ struct BundlerWindow {
         named<Button>(view, L"Build").IsEnabled(!busy && count && missing.empty());
         named<Button>(view, L"ResetOutput").IsEnabled(output_was_edited);
         set_badge(app_item, blocked.empty() || compiler_check ? nullptr : L"CriticalIconInfoBadgeStyle", blocked);
+        struct Mark { std::wstring problem, warning; };
+        auto show_mark = [](NavigationViewItem const& item, const Mark& mark) {
+            if (!mark.problem.empty()) set_badge(item, L"CriticalIconInfoBadgeStyle", mark.problem);
+            else set_badge(item, mark.warning.empty() ? nullptr : L"CautionIconInfoBadgeStyle", mark.warning);
+        };
         std::wstring elevated;
+        std::vector<Mark> marks(count);
         for (size_t index = 0; index < count; ++index) {
             const auto process = wide(system_process(index));
             if (!process.empty()) elevated += (elevated.empty() ? L"" : L", ") + wide(module_name(index));
-            if (index >= module_items.size()) continue;
-            if (const auto problem = module_problem(index); !problem.empty()) set_badge(module_items[index], L"CriticalIconInfoBadgeStyle", problem);
-            else if (build_failed(index)) set_badge(module_items[index], L"CriticalIconInfoBadgeStyle", build_error.substr(0, build_error.find_first_of(L"\r\n")));
-            else if (!process.empty() && !project.value("administrator", false)) {
-                set_badge(module_items[index], L"CautionIconInfoBadgeStyle", L"Loading into " + process + L" requires administrator privileges");
-            } else set_badge(module_items[index], nullptr, {});
+            auto& mark = marks[index];
+            mark.problem = module_problem(index);
+            if (mark.problem.empty() && build_failed(index)) mark.problem = build_error.substr(0, build_error.find_first_of(L"\r\n"));
+            if (!process.empty() && !project.value("administrator", false)) mark.warning = L"Loading into " + process + L" requires administrator privileges";
+            if (index < module_items.size()) show_mark(module_items[index], mark);
         }
         for (const auto& [id, item] : group_items) if (const auto group = find_group(id)) {
-            auto problem = picture_missing(*group, "icon") ? group_problem(*group) : L"";
+            Mark mark{picture_missing(*group, "icon") ? group_problem(*group) : L"", L""};
             // While the group is collapsed, it stands for the modules in it.
-            for (size_t index = 0; index < count && problem.empty() && !item.IsExpanded(); ++index) if (group_of(index) == group) problem = module_problem(index);
-            set_badge(item, problem.empty() ? nullptr : L"CriticalIconInfoBadgeStyle", problem);
+            for (size_t index = 0; index < count && !item.IsExpanded(); ++index) if (group_of(index) == group) {
+                if (mark.problem.empty()) mark.problem = marks[index].problem;
+                if (mark.warning.empty()) mark.warning = marks[index].warning;
+            }
+            show_mark(item, mark);
         }
         auto note = named<TextBlock>(view, L"AdministratorNote");
         note.Text(L"Required by " + elevated);

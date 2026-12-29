@@ -1226,3 +1226,63 @@ def show_in_explorer(run):
     bundler.window.shows("Could not open Explored.json.")
     bundler.find("Button", "Show in folder").press()
     explorer_shows(bundler.file.parent, bundler.file)
+
+
+@scenario(limit=120)
+def marks(run):
+    """Every page with a problem is marked with its reason, and a closed combined module stands for its members."""
+    folder = run.folder / "marks"
+    colors = pictures(folder)
+    broken = mod(folder, "broken", "Broken")
+    working = broken.read_text(encoding="utf-8")
+    broken.write_text(working.replace("// @id              broken\n", ""), encoding="utf-8")
+    lost = folder / "lost.svg"
+    sources = [mod(folder, "plain", "Plain"), folder / "missing.wh.cpp", mod(folder, "pictured", "Pictured"), broken, mod(folder, "system", "System Mod", include="dwm.exe"), mod(folder, "failing", "Failing")]
+    ids = ["plain", "missing", "pictured", "broken", "system", "failing"]
+    modules = [{"id": id, "source": str(source)} for id, source in zip(ids, sources)]
+    modules[2]["icon"] = str(lost)
+    bundler = run.bundler(run.project("Marks", modules=modules, groups=[
+        {"id": "group:one", "name": "One", "modules": ["plain", "missing"]}, {"id": "group:two", "name": "Two", "modules": ["system", "failing"], "icon": str(lost)}]))
+    window, help = bundler.window, lambda name: page(bundler, name).help
+    missing, system = "The source file of missing.wh is missing", "Loading into dwm.exe requires administrator privileges"
+    wanted = {"Plain": "", "missing.wh": missing, "Pictured": "The icon of Pictured is missing", "broken.wh": "The source file of broken.wh can't be read",
+              "System Mod": system, "Failing": "", "One": "", "Two": "The icon of Two is missing"}
+    equals("the marks", lambda: {name: help(name) for name in wanted}, wanted)
+    page(bundler, "One").expand(False)
+    equals("the mark of the closed combined module", lambda: help("One"), missing)
+    page(bundler, "One").expand()
+    equals("no mark of the open one", lambda: help("One"), "")
+
+    bundler.go("broken.wh")
+    reason = "Mod id must be specified in the source code"
+    window.shows(reason)
+    assert not bundler.find("Button", id="Build").enabled
+    bundler.find("Button", "Try again").press()
+    stays("the reason", lambda: any(reason in text for text in window.texts()))
+    broken.write_text(working, encoding="utf-8")
+    bundler.find("Button", "Try again").press()
+    equals("the title", lambda: bundler.find("Text", id="PageTitle").name, "Broken")
+    window.shows("This module has no settings.")
+    assert help("Broken") == "" and not any(reason in text for text in window.texts())
+    broken.write_text(working.replace("// @id              broken\n", ""), encoding="utf-8")
+    reopen(window)
+    window.shows(reason)
+    broken.write_text(working, encoding="utf-8")
+    shutil.copy(folder / "red.svg", lost)
+    mod(folder, "missing", "Missing")
+    reopen(window)
+    wanted = {"Plain": "", "Missing": "", "Pictured": "", "Broken": "", "System Mod": system, "Failing": "", "One": "", "Two": ""}
+    equals("the marks", lambda: {name: help(name) for name in wanted}, wanted)
+    assert not any(reason in text for text in window.texts())
+
+    page(bundler, "Two").expand(False)
+    equals("the mark of the closed combined module", lambda: help("Two"), system)
+    with open(sources[-1], "a", encoding="utf-8") as text:
+        text.write("\nint broken = missing_name;\n")
+    reopen(window)
+    start_build(bundler)
+    failed = "failing.wh.cpp: Clang compilation failed for x64"
+    window.shows(failed, 60)
+    equals("the mark", lambda: (help("Failing"), help("Two")), (failed, ""))
+    page(bundler, "Two").expand(False)
+    equals("the mark of the closed combined module", lambda: help("Two"), failed)
