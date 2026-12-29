@@ -359,10 +359,7 @@ struct SettingsWindow {
             });
             auto add_item = [&](const hstring& name, const std::string& code, const std::string& image) {
                 NavigationViewItem item;
-                TextBlock caption;
-                caption.Text(name);
-                caption.TextTrimming(TextTrimming::CharacterEllipsis);
-                item.Content(caption);
+                item.Content(sidebar_caption(name));
                 item.Icon(sidebar_icon(code));
                 if (!image.empty()) {
                     item.Loaded([image = root / wide(image)](auto const& sender, auto&&) -> fire_and_forget {
@@ -469,7 +466,8 @@ struct SettingsWindow {
         });
         auto quit_item = named<NavigationViewItem>(view, L"Quit");
         const auto quit_caption = L"Quit " + wide(catalog.at("name").get<std::string>());
-        quit_item.Content(box_value(quit_caption));
+        quit_item.Content(sidebar_caption(hstring(quit_caption)));
+        set_accessible_name(quit_item, quit_caption);
         ToolTipService::SetToolTip(quit_item, box_value(quit_caption));
         navigation.ItemInvoked([this, quit_item](auto&&, NavigationViewItemInvokedEventArgs const& event) {
             if (event.InvokedItemContainer() == quit_item) quit();

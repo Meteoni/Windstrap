@@ -1136,10 +1136,7 @@ struct BundlerWindow {
         NavigationViewItem selected{nullptr};
         auto add_item = [&](auto const& items, const std::string& key, const hstring& name, const std::string& symbol, const fs::path& image = {}) {
             NavigationViewItem item;
-            TextBlock caption;
-            caption.Text(name);
-            caption.TextTrimming(TextTrimming::CharacterEllipsis);
-            item.Content(caption);
+            item.Content(sidebar_caption(name));
             item.Icon(sidebar_icon(symbol));
             if (!image.empty()) show_image(item, image);
             if (!key.empty()) item.Tag(box_value(label(key)));

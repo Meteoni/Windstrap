@@ -5,12 +5,13 @@
                 ExpandedModeThresholdWidth="720" IsPaneToggleButtonVisible="True" IsPaneOpen="True">
 
   <NavigationView.FooterMenuItems>
-    <NavigationViewItem x:Name="ShowLog" SelectsOnInvoked="False" Content="Show log output" ToolTipService.ToolTip="Show log output" Visibility="Collapsed">
+    <NavigationViewItem x:Name="ShowLog" SelectsOnInvoked="False" AutomationProperties.Name="Show log output" ToolTipService.ToolTip="Show log output" Visibility="Collapsed">
       <NavigationViewItem.Icon><FontIcon Glyph="&#xE8A5;"/></NavigationViewItem.Icon>
+      <TextBlock Text="Show log output" TextTrimming="CharacterEllipsis" Margin="0,3"/>
     </NavigationViewItem>
     <NavigationViewItem x:Name="StartInTray" SelectsOnInvoked="False" HorizontalContentAlignment="Stretch">
       <NavigationViewItem.Icon><FontIcon Glyph="&#xE90E;"/></NavigationViewItem.Icon>
-      <Grid ColumnSpacing="6">
+      <Grid ColumnSpacing="6" Margin="0,3">
         <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
         <TextBlock x:Name="StartInTrayTitle" TextTrimming="CharacterEllipsis"/>
         <TextBlock x:Name="StartInTrayMode" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
@@ -19,7 +20,7 @@
     </NavigationViewItem>
     <NavigationViewItem x:Name="Startup" SelectsOnInvoked="False" HorizontalContentAlignment="Stretch" ToolTipService.ToolTip="Run at startup">
       <NavigationViewItem.Icon><FontIcon Glyph="&#xE768;"/></NavigationViewItem.Icon>
-      <Grid ColumnSpacing="6">
+      <Grid ColumnSpacing="6" Margin="0,3">
         <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
         <TextBlock Text="Startup" TextTrimming="CharacterEllipsis"/>
         <TextBlock x:Name="StartupMode" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>

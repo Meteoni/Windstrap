@@ -318,6 +318,14 @@ inline IconElement sidebar_icon(const std::string& code, Media::ImageSource sour
     return icon;
 }
 
+inline TextBlock sidebar_caption(const hstring& text) {
+    TextBlock caption;
+    caption.Text(text);
+    caption.TextTrimming(TextTrimming::CharacterEllipsis);
+    caption.Margin({0, 3, 0, 3}); // Lets the item grow with a large text size, which would cut off the text otherwise.
+    return caption;
+}
+
 // Turn an icon into a picture, and free it.
 inline Media::ImageSource icon_picture(HICON icon, int size) {
     if (!icon) return nullptr;
