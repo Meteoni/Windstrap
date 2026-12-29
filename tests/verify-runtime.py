@@ -747,6 +747,23 @@ def timing_failed_restart(app):
     passed("an injected mod runs again after a restart that failed")
 
 
+def timing_other_error(app):
+    for module in (INJECTED, HYBRID):
+        app.apply(module, Label="line\nbreak")
+        assert "line breaks" in app.situation(module)["detail"]
+        assert app.ask(LOGGING, f"{OTHER} mod") == 1 and app.ask(LOGGING, f"{OTHER} off") == 1
+        assert "line breaks" in app.situation(module)["detail"], f"A change of another module hid the error: {app.situation(module)}"
+        if module == HYBRID:
+            app.pause()
+            until("paused", lambda: app.situation(module)["detail"] == "Paused")
+            assert app.ask(RESUME) == 1
+            until("its own process", lambda: app.pid(module))
+            assert "line breaks" in app.situation(module)["detail"], "Starting the module hid the error"
+        app.apply(module, Label="")
+        app.wait("running with usable settings", app.runs, module)
+    passed("a change of one module keeps the error of another")
+
+
 TIMING = {name.removeprefix("timing_"): check for name, check in list(globals().items()) if name.startswith("timing_")}
 
 

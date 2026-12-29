@@ -28,6 +28,7 @@ struct TrayHost {
         bool active = false;   // Whether the engine was last told to load it.
         bool symbols = false, failed = false; // It is loading symbols, or it couldn't load after that.
         std::string problem;   // Why it could not be installed.
+        std::string refused;   // Why the engine could not be told about its last change.
         Json preferences = Json::object(); // Only this program changes them, so it reads them once.
         bool unreadable = false; // They can't be read, so nobody knows whether and where the module may run.
         HANDLE wait = nullptr;
@@ -270,6 +271,7 @@ struct TrayHost {
             std::string detail = error.empty() ? module.problem : error;
             const bool active = module.enabled && !module.stopping && !paused(module) && module.problem.empty() && !module.unreadable;
             if (engine && detail.empty() && (!changed || changed == &module)) try {
+                module.refused.clear();
                 if (std::exchange(module.active, active) != active) {
                     if (active) engine->forget_failures(module.id);
                     module.symbols = module.failed = false;
@@ -277,7 +279,8 @@ struct TrayHost {
                 // Settings that can't be used mustn't keep a module from being turned off.
                 const auto values = active ? load_json(module.state / L"settings.json").at("values") : module.target.values;
                 engine->configure(module.id, module.target, module.preferences, values, active);
-            } catch (const std::exception& failure) { detail = failure.what(); }
+            } catch (const std::exception& failure) { module.refused = failure.what(); }
+            if (detail.empty()) detail = module.refused;
             if (module.unreadable && detail.empty()) detail = "The saved options can't be read. Turn the module off and on to start over.";
             const auto& programs = module.target.processes;
             if (active) {
@@ -546,7 +549,7 @@ struct TrayHost {
                 TerminateProcess(module.process.get(), 1);
                 win_error("Start the module's process", error);
             }
-            module.report("running");
+            module.report("running", module.refused);
         } catch (const std::exception& failure) {
             if (!module.process) module.pid = 0;
             module.log_error(failure.what());
