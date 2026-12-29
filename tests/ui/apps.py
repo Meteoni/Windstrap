@@ -1,0 +1,108 @@
+"""The apps that the scenarios of verify-ui.py use. Each is bundled once per run, when a chosen scenario names it."""
+
+from .driver import ROOT
+
+FIXTURES = ROOT / "tests" / "fixtures"
+TARGET = "windstrap-ui-target.exe"  # A program that only the test starts.
+MENU = {"leftClick": "settings", "rightClick": "menu", "items": [{"action": "settings"}, {"action": "quit"}]}
+
+
+def mod(folder, id, name, settings="", include="windhawk-mod.exe"):
+    """Write a mod that does nothing, and return its source file. Tool mods include windhawk-mod.exe, others the program they enter."""
+    tool = include == "windhawk-mod.exe"
+    block = f"// ==WindhawkModSettings==\n/*\n{settings.strip()}\n*/\n// ==/WindhawkModSettings==\n" if settings else ""
+    body = """#include <windhawk_tool_mod.h>
+void WhTool_ModEntryPoint() {
+    MSG message;
+    while (GetMessageW(&message, nullptr, 0, 0) > 0) DispatchMessageW(&message);
+}
+""" if tool else "BOOL Wh_ModInit() { return TRUE; }\nvoid Wh_ModSettingsChanged() {}\n"
+    source = folder / f"{id}.wh.cpp"
+    source.write_text(f"""// ==WindhawkMod==
+// @id              {id}
+// @name            {name}
+// @description     For verify-ui.py.
+// @version         1.0
+// @include         {include}
+// @architecture    x86-64
+// ==/WindhawkMod==
+{block}{body}""", encoding="utf-8")
+    return source
+
+
+# Every kind of setting.
+EDITORS = r"""
+- Color: red
+  $name: Color
+- Size: 12
+  $name: Size
+- Ratio: "0.5"
+  $name: Ratio
+  #! $float: true
+- Slide: 5
+  $name: Slide
+  #! $min: 0
+  #! $max: 100
+  #! $format: slider
+- On: true
+  $name: On
+- Extra: more
+  $name: Extra
+  $description: Only while On is on.
+  #! $showIf: {On: true}
+- Mode: calm
+  $name: Mode
+  $options:
+    - calm: Calm mode
+    - fast: Fast mode
+- Key: ctrl+alt+75
+  $name: Key
+  #! $format: hotkey
+- Rgb: "#4090E0"
+  $name: Rgb
+  #! $format: colorRgb
+- Argb: "#FF4090E0"
+  $name: Argb
+  #! $format: colorArgb
+- File: ""
+  $name: File
+  #! $format: filePath
+- Folder: 'C:\Windows'
+  $name: Folder
+  #! $format: folderPath
+- Face: Arial
+  $name: Face
+  #! $format: fontFamily
+- Many: ['#112233', '#445566']
+  $name: Many
+  #! $format: colorRgb
+- Words: [one, two, three]
+  $name: Words
+- Numbers: [1, 2, 3]
+  $name: Numbers
+- Fonts: [Arial, Consolas]
+  $name: Fonts
+  #! $format: fontFamily
+"""
+
+
+def groups(*names):
+    return "".join(f"- {name}:\n  - Text{name}: first\n    $name: Text {name}\n  - Switch{name}: false\n    $name: Switch {name}\n  $name: Group {name}\n" for name in names)
+
+
+def editors(folder):
+    """One module with every kind of setting. An app with one module has no Home page and no sidebar."""
+    return {"name": "Editors", "modules": [{"source": str(mod(folder, "editors", "Editors Mod", EDITORS))}], "tray": MENU}
+
+
+def several(folder):
+    """Home with four entries: a module without settings, one with a page per group, one inside another program, and two that are combined."""
+    sources = [mod(folder, "plain", "Plain"), mod(folder, "paged", "Paged", groups("A", "B", "C")), mod(folder, "inside", "Inside", "- Text: here\n  $name: Text", TARGET),
+               mod(folder, "first", "First", groups("D")), mod(folder, "second", "Second", "- Word: two\n  $name: Word")]
+    return {"name": "Several", "modules": [{"source": str(source)} | ({"settingsLayout": "pages"} if source.name.startswith("paged") else {}) for source in sources],
+            "groups": [{"id": "group:pair", "name": "Pair", "description": "Two modules as one.", "modules": ["first", "second"]}],
+            "tray": MENU | {"items": [{"action": "settings"}, {"action": "toggle", "module": "plain"}, {"action": "restart", "module": "plain"},
+                                      {"action": "separator"}, {"action": "quit"}]}}
+
+
+APPS = {recipe.__name__: recipe for recipe in (editors, several)}

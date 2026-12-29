@@ -1,0 +1,740 @@
+"""What verify-ui.py uses to see and use windows. Every wait and every call into another program has a time limit.
+
+Nothing here looks for windows by title or program name: other copies of Windstrap can be running.
+"""
+
+import contextlib
+import ctypes as C
+import ctypes.wintypes as W
+import importlib.util
+import json
+import pathlib
+import shutil
+import struct
+import subprocess
+import sys
+import threading
+import time
+import zlib
+
+sys.coinit_flags = 0  # Controls are used from more than one thread.
+import comtypes
+import comtypes.client
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+spec = importlib.util.spec_from_file_location("verify_runtime", ROOT / "tests" / "verify-runtime.py")
+runtime = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(runtime)
+pipeline = runtime.pipeline
+user32, kernel32 = runtime.user32, runtime.kernel32
+gdi32 = C.WinDLL("gdi32")
+
+for name in ("IsWindowVisible", "IsIconic", "IsWindow", "SetForegroundWindow", "GetForegroundWindow", "ShowWindowAsync", "GetDC", "GetWindowRect",
+             "PrintWindow", "ReleaseDC", "GetClassNameW", "SendMessageTimeoutW", "WindowFromPoint", "GetAncestor", "SetWindowPos"):
+    getattr(user32, name).restype = C.c_void_p
+user32.SendMessageTimeoutW.argtypes = [C.c_void_p, W.UINT, C.c_size_t, C.c_ssize_t, W.UINT, W.UINT, C.c_void_p]
+user32.WindowFromPoint.argtypes = [W.POINT]
+user32.GetAncestor.argtypes = [C.c_void_p, W.UINT]
+for name in ("CreateCompatibleDC", "CreateCompatibleBitmap", "SelectObject"):
+    getattr(gdi32, name).restype = C.c_void_p
+gdi32.GetDIBits.argtypes = [C.c_void_p, C.c_void_p, W.UINT, W.UINT, C.c_void_p, C.c_void_p, W.UINT]
+kernel32.CreateJobObjectW.restype = kernel32.GetCurrentProcess.restype = C.c_void_p
+
+CLOSE, COPY_DATA, GET_MENU = 0x10, 0x4A, 0x1E1
+TRAY_MESSAGE, RIGHT_CLICK, LEFT_CLICK = 0x8000 + 8, 0x205, 0x202
+
+
+# Processes
+
+class Processes:
+    """Everything that this process starts, and what that starts, belongs to one job. It ends with this process, however that ends."""
+    KILL_ON_CLOSE = 0x2000
+
+    def __init__(self):
+        self.job = C.c_void_p(kernel32.CreateJobObjectW(None, None))
+        self.limit(self.KILL_ON_CLOSE)
+        if not kernel32.AssignProcessToJobObject(self.job, C.c_void_p(kernel32.GetCurrentProcess())):
+            raise C.WinError(C.get_last_error())
+
+    def limit(self, flags):
+        information = (C.c_byte * 144)()  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+        struct.pack_into("<I", information, 16, flags)
+        if not kernel32.SetInformationJobObject(self.job, 9, information, C.sizeof(information)):
+            raise C.WinError(C.get_last_error())
+
+    def running(self):
+        """The IDs of the processes that the test started and that still run."""
+        found = (C.c_size_t * 1025)()  # JOBOBJECT_BASIC_PROCESS_ID_LIST
+        kernel32.QueryInformationJobObject(self.job, 3, found, C.sizeof(found), None)
+        count = found[0] >> 32
+        return [pid for pid in found[1:1 + count] if pid != kernel32.GetCurrentProcessId()]
+
+    def stop_all(self, limit=10):
+        deadline = time.monotonic() + limit
+        while (left := self.running()) and time.monotonic() < deadline:
+            for pid in left:
+                if process := kernel32.OpenProcess(1, False, pid):
+                    kernel32.TerminateProcess(C.c_void_p(process), 1)
+                    kernel32.CloseHandle(process)
+            time.sleep(0.05)
+        return left
+
+
+def send(window, message, w=0, l=0, limit=3000):
+    result = C.c_size_t()
+    if not user32.SendMessageTimeoutW(window, message, w, l, 2, limit, C.byref(result)):
+        raise OSError(f"The window did not answer message {message:#x} within {limit} ms")
+    return result.value
+
+
+# Waiting
+
+deadline = None  # Of the current scenario. The runner sets it.
+
+
+class NotYet(Exception):
+    """A control isn't there, or can't be used yet."""
+
+
+passing = (NotYet, OSError, ValueError, IndexError, KeyError, comtypes.COMError)  # Files and controls can be replaced at any instant.
+
+
+def until(what, check, limit=5):
+    """Wait until check() returns something true, and return that."""
+    end = time.monotonic() + limit
+    reason = ""
+    while True:
+        try:
+            if result := check():
+                return result
+            reason = ""
+        except passing as error:
+            reason = f" ({error})"
+        if deadline and time.monotonic() > deadline:
+            raise AssertionError(f"The scenario took too long, while waiting for: {what}{reason}")
+        if time.monotonic() > end:
+            raise AssertionError(f"Timed out after {limit} s: {what}{reason}")
+        time.sleep(0.05)
+
+
+def equals(what, read, wanted, limit=5):
+    """Wait until read() returns the wanted value."""
+    seen = []
+
+    def check():
+        seen[:] = [read()]
+        return seen[0] == wanted
+    try:
+        until(what, check, limit)
+    except AssertionError as error:
+        raise AssertionError(f"{error}\n    wanted: {wanted!r}\n    found:  {seen[0] if seen else 'nothing'!r}") from None
+
+
+def stays(what, check, seconds=0.8):
+    """Make sure that check() is true and stays true for a moment. For actions that must change nothing."""
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        assert check(), f"This must stay true: {what}"
+        time.sleep(0.05)
+
+
+def in_time(what, action, limit=5):
+    """Run something that has no time limit of its own."""
+    result = []
+
+    def run():
+        comtypes.CoInitializeEx(0)
+        try:
+            result.append((action(), None))
+        except Exception as error:
+            result.append((None, error))
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(limit)
+    if not result:
+        raise OSError(f"{what} took more than {limit} s")
+    if result[0][1]:
+        raise result[0][1]
+    return result[0][0]
+
+
+# UI Automation
+
+UIA = comtypes.client.GetModule("UIAutomationCore.dll")
+uia = comtypes.client.CreateObject("{e22ad333-b25f-460c-83d0-0581107395c9}", interface=UIA.IUIAutomation2)
+uia.ConnectionTimeout, uia.TransactionTimeout = 3000, 5000
+uia.AutoSetFocus = False  # Otherwise using a control would move the focus to it first.
+KINDS = {getattr(UIA, name): name.removeprefix("UIA_").removesuffix("ControlTypeId") for name in dir(UIA) if name.endswith("ControlTypeId")}
+KIND_IDS = {name: number for number, name in KINDS.items()}
+PATTERNS = {"press": "Invoke", "toggle": "Toggle", "set": "Value", "select": "SelectionItem", "expand": "ExpandCollapse", "range": "RangeValue"}
+
+
+def pattern(element, name):
+    found = element.GetCurrentPattern(getattr(UIA, f"UIA_{name}PatternId"))
+    return found.QueryInterface(getattr(UIA, f"IUIAutomation{name}Pattern")) if found else None
+
+
+class Control:
+    """A control that is looked up again each time it is used, so it can be kept while the page is drawn again.
+
+    Actions wait until the control is there and enabled. Properties wait until it is there. `exists` doesn't wait.
+    """
+
+    def __init__(self, window, kind=None, name=None, id=None, inside=None, nth=None, starts=None):
+        self.window, self.kind, self.wanted, self.id, self.inside, self.nth, self.starts = window, kind, name, id, inside, nth, starts
+
+    def __repr__(self):
+        what = " ".join(filter(None, [self.kind or "control", repr(self.wanted) if self.wanted is not None else "", f"id={self.id}" if self.id else "",
+                                      f"that starts with {self.starts!r}" if self.starts else "", f"number {self.nth}" if self.nth is not None else ""]))
+        return what + (f" in {self.inside!r}" if self.inside else "")
+
+    def matches(self):
+        parts = [uia.CreatePropertyCondition(UIA.UIA_IsControlElementPropertyId, True)]
+        if self.kind:
+            parts.append(uia.CreatePropertyCondition(UIA.UIA_ControlTypePropertyId, KIND_IDS[self.kind]))
+        if self.wanted is not None:
+            parts.append(uia.CreatePropertyCondition(UIA.UIA_NamePropertyId, self.wanted))
+        if self.id:
+            parts.append(uia.CreatePropertyCondition(UIA.UIA_AutomationIdPropertyId, self.id))
+        condition = parts[0]
+        for part in parts[1:]:
+            condition = uia.CreateAndCondition(condition, part)
+        found = {}
+        for root in [self.inside.element()] if self.inside else self.window.roots():
+            elements = root.FindAll(UIA.TreeScope_Descendants, condition)
+            for index in range(elements.Length):
+                element = elements.GetElement(index)
+                if self.starts is None or element.CurrentName.startswith(self.starts):
+                    found[tuple(element.GetRuntimeId())] = element  # A flyout can be found from two windows.
+        return list(found.values())
+
+    def element(self):
+        """The control as it is now. Raises NotYet if it isn't there."""
+        found = self.matches()
+        if self.nth is None and len(found) > 1:
+            raise NotYet(f"{len(found)} controls match {self!r}. Use inside= or nth=")
+        if len(found) <= (self.nth or 0):
+            raise NotYet(f"there is no {self!r}")
+        return found[self.nth or 0]
+
+    def read(self, what, get, limit=5):
+        result = []
+        until(f"{what} of {self!r}", lambda: result.append(get(self.element())) or True, limit)
+        return result[0]
+
+    @property
+    def exists(self):
+        with contextlib.suppress(comtypes.COMError):
+            return bool(self.matches())
+        return False
+
+    @property
+    def name(self):
+        return self.read("name", lambda element: element.CurrentName)
+
+    @property
+    def help(self):
+        return self.read("help text", lambda element: element.CurrentHelpText)
+
+    @property
+    def enabled(self):
+        return self.read("state", lambda element: bool(element.CurrentIsEnabled))
+
+    @property
+    def focused(self):
+        return self.read("focus", lambda element: bool(element.CurrentHasKeyboardFocus))
+
+    @property
+    def value(self):
+        """The text of a box, or the number of a slider, progress bar, or number box."""
+        def get(element):
+            if text := pattern(element, "Value"):
+                return text.CurrentValue
+            if not (number := pattern(element, "RangeValue")):
+                raise NotYet(f"{self!r} has no value")
+            return number.CurrentValue
+        return self.read("value", get)
+
+    @property
+    def on(self):
+        """Whether a switch, a check box, or a radio item in a menu is on."""
+        def get(element):
+            if toggle := pattern(element, "Toggle"):
+                return toggle.CurrentToggleState == 1
+            return bool(self.need(element, "SelectionItem").CurrentIsSelected)
+        return self.read("state", get)
+
+    @property
+    def selected(self):
+        return self.read("selection", lambda element: bool(self.need(element, "SelectionItem").CurrentIsSelected))
+
+    @property
+    def expanded(self):
+        def get(element):
+            if expand := pattern(element, "ExpandCollapse"):
+                return expand.CurrentExpandCollapseState == 1
+            return self.need(element, "Toggle").CurrentToggleState == 1
+        return self.read("state", get)
+
+    @property
+    def area(self):
+        """Left, top, right, and bottom on the screen."""
+        def get(element):
+            area = element.CurrentBoundingRectangle
+            return area.left, area.top, area.right, area.bottom
+        return self.read("place", get)
+
+    def need(self, element, name):
+        found = pattern(element, name)
+        if not found:
+            raise NotYet(f"{self!r} doesn't support {name}")
+        return found
+
+    def act(self, what, action, limit=5):
+        def attempt():
+            element = self.element()
+            if not element.CurrentIsEnabled:
+                raise NotYet(f"{self!r} is disabled")
+            action(element)
+            return True
+        until(f"{what} {self!r}", attempt, limit)
+        return self
+
+    def press(self):
+        return self.act("press", lambda element: self.need(element, "Invoke").Invoke())
+
+    def press_and_go_on(self):
+        """Press a button that opens a file picker. The call only returns once that closes."""
+        until(f"press {self!r}", lambda: self.element().CurrentIsEnabled)
+        threading.Thread(target=lambda: in_time("press", lambda: self.need(self.element(), "Invoke").Invoke(), 30), daemon=True).start()
+
+    def set(self, value):
+        """Put text in a box, without the keyboard. The app is told as if the user had typed it, but the focus doesn't move."""
+        self.act("fill in", lambda element: self.need(element, "Value").SetValue(value))
+        return self
+
+    def turn(self, on):
+        """Use a switch or a check box, unless it is in that state already."""
+        def change(element):
+            toggle = self.need(element, "Toggle")
+            if (toggle.CurrentToggleState == 1) != on:
+                toggle.Toggle()
+        return self.act("use", change)
+
+    def select(self):
+        self.act("select", lambda element: self.need(element, "SelectionItem").Select())
+        return self
+
+    def expand(self, on=True):
+        def change(element):
+            if expand := pattern(element, "ExpandCollapse"):
+                if (expand.CurrentExpandCollapseState == 1) != on:
+                    expand.Expand() if on else expand.Collapse()
+            elif (toggle := self.need(element, "Toggle")) and (toggle.CurrentToggleState == 1) != on:
+                toggle.Toggle()
+        self.act("expand" if on else "collapse", change)
+        return self
+
+    def choose(self, option):
+        """Choose an item of a combo box."""
+        self.expand()
+        Control(self.window, "ListItem", option, inside=self).select()
+        with contextlib.suppress(AssertionError):  # Choosing closes the list, and may redraw the page.
+            self.act("close", lambda element: self.need(element, "ExpandCollapse").Collapse(), 1)
+        return self
+
+    def context_menu(self):
+        """What a right-click opens, without the mouse."""
+        return self.act("right-click", lambda element: element.QueryInterface(UIA.IUIAutomationElement3).ShowContextMenu())
+
+    def focus(self):
+        return self.act("focus", lambda element: element.SetFocus())
+
+    def click(self, x=None, count=1):
+        """Really click, in the middle or x pixels from the left. Brings the window to the front, and only clicks if the window is at that place."""
+        self.window.front()
+
+        def scroll(element):
+            if shown := pattern(element, "ScrollItem"):
+                shown.ScrollIntoView()
+        self.act("scroll to", scroll)
+        place = [None]
+
+        def settled():
+            place.append(self.area)
+            return place[-1] == place[-2]
+        until(f"a fixed place for {self!r}", settled)
+        left, top, right, bottom = place[-1]
+        point = W.POINT(int(left + x if x is not None else (left + right) / 2), int((top + bottom) / 2))
+        owner = W.DWORD()
+        user32.GetWindowThreadProcessId(user32.WindowFromPoint(point), C.byref(owner))
+        assert owner.value == self.window.pid, f"Another window covers {self!r}"
+        real_input.before()
+        user32.SetCursorPos(point.x, point.y)
+        for _ in range(count):
+            user32.mouse_event(2, 0, 0, 0, 0)
+            user32.mouse_event(4, 0, 0, 0, 0)
+        return self
+
+
+class Window:
+    """A window of a process, with its menus, flyouts, and dialogs."""
+
+    def __init__(self, pid, handle):
+        self.pid, self.handle = pid, handle
+
+    def roots(self):
+        shown = [window for window in runtime.windows(self.pid) if user32.IsWindowVisible(C.c_void_p(window)) and class_name(window) != "#32770"]
+        found = []
+        for window in shown:
+            with contextlib.suppress(comtypes.COMError):  # It closed just now.
+                found.append(uia.ElementFromHandle(window))
+        return found
+
+    def find(self, kind=None, name=None, **how):
+        """A control by its kind and accessible name, or by id=. Narrow it down with inside=, nth=, or starts=."""
+        return Control(self, kind, name, **how)
+
+    def texts(self):
+        """Every text on the window, for checks such as "no error is shown"."""
+        condition = uia.CreatePropertyCondition(UIA.UIA_ControlTypePropertyId, KIND_IDS["Text"])
+        cache = uia.CreateCacheRequest()
+        cache.AddProperty(UIA.UIA_NamePropertyId)
+        found = []
+        for root in self.roots():
+            texts = root.FindAllBuildCache(UIA.TreeScope_Descendants, condition, cache)
+            found += [texts.GetElement(index).CachedName for index in range(texts.Length)]
+        return [text for text in dict.fromkeys(found) if text]
+
+    def shows(self, text, limit=5):
+        """Wait until a text on the window contains this."""
+        until(f"the text {text!r}", lambda: any(text in shown for shown in self.texts()), limit)
+
+    def dialog(self):
+        """The title of the open dialog, or None."""
+        dialogs = self.find("Window").matches()
+        names = [dialog.CurrentName for dialog in dialogs if dialog.CurrentClassName == "Popup" or dialog.CurrentAutomationId or dialog.CurrentName]
+        return next((name for name in names if name), None)
+
+    def expect_dialog(self, title):
+        equals("the open dialog", self.dialog, title)
+
+    def answer(self, yes):
+        """Press the first button of the open dialog, or the one that closes it."""
+        self.find("Button", id="PrimaryButton" if yes else "CloseButton").press()
+
+    def menu(self, item):
+        """Choose an item of an open menu."""
+        self.find("MenuItem", item).press()
+
+    @property
+    def open(self):
+        return bool(user32.IsWindow(C.c_void_p(self.handle)))
+
+    def close(self):
+        """What the window's X does."""
+        user32.PostMessageW(self.handle, CLOSE, 0, 0)
+
+    def minimize(self):
+        user32.ShowWindowAsync(C.c_void_p(self.handle), 6)
+        until("a minimized window", lambda: user32.IsIconic(C.c_void_p(self.handle)))
+
+    def restore(self):
+        user32.ShowWindowAsync(C.c_void_p(self.handle), 9)
+        until("a restored window", lambda: not user32.IsIconic(C.c_void_p(self.handle)))
+        self.front()
+
+    def resize(self, width, height):
+        user32.SetWindowPos(C.c_void_p(self.handle), None, 0, 0, width, height, 0x4016)
+
+    @property
+    def in_front(self):
+        return user32.GetForegroundWindow() == self.handle
+
+    def front(self):
+        """Make this the active window. Only for checks that need that."""
+        if self.in_front:
+            return
+        real_input.before()
+
+        def attempt():
+            user32.SetForegroundWindow(C.c_void_p(self.handle))
+            time.sleep(0.1)
+            if not self.in_front:
+                # Windows only lets the program that got the last input do this.
+                user32.keybd_event(0x12, 0, 0, 0)
+                user32.keybd_event(0x12, 0, 2, 0)
+                user32.SetForegroundWindow(C.c_void_p(self.handle))
+                time.sleep(0.1)
+            return self.in_front
+        until("the window in front. Is someone using the PC?", attempt)
+
+    def type(self, text):
+        """Really type text into the control that has the focus."""
+        for character in text:
+            data = character.encode("utf-16-le")
+            for unit in struct.unpack(f"<{len(data) // 2}H", data):
+                self._send((0, unit, 4), (0, unit, 6))
+
+    def keys(self, *keys):
+        """Really press keys, such as keys("ctrl+a", "delete")."""
+        for combination in keys:
+            codes = [KEYS.get(key) or ord(key.upper()) for key in combination.split("+")]
+            self._send(*[(code, 0, 1 if code in EXTENDED else 0) for code in codes], *[(code, 0, 3 if code in EXTENDED else 2) for code in reversed(codes)])
+
+    def _send(self, *events):
+        assert self.in_front, "The window isn't in front any more, so nothing was typed. Is someone using the PC?"
+        real_input.before()
+        inputs = (KeyInput * len(events))(*[KeyInput(1, 0, key, scan, flags) for key, scan, flags in events])
+        assert user32.SendInput(len(events), inputs, C.sizeof(KeyInput)) == len(events), "Windows refused the input"
+
+    def replace(self, control, text):
+        """Click in a box and type over what it holds."""
+        control.click(15)
+        until(f"the focus in {control!r}", lambda: control.focused)
+        self.keys("ctrl+a")
+        self.type(text)
+
+    def tree(self):
+        """All controls, as (depth, kind, name, automation ID, enabled, what it can do, value)."""
+        cache = uia.CreateCacheRequest()
+        cache.TreeScope = UIA.TreeScope_Subtree
+        for name in ("Name", "AutomationId", "ControlType", "IsEnabled", "ValueValue", "ToggleToggleState",
+                     *(f"Is{name}PatternAvailable" for name in PATTERNS.values())):
+            cache.AddProperty(getattr(UIA, f"UIA_{name}PropertyId"))
+        lines = []
+
+        def visit(element, depth):
+            can = [action for action, name in PATTERNS.items() if element.GetCachedPropertyValue(getattr(UIA, f"UIA_Is{name}PatternAvailablePropertyId"))]
+            value = element.GetCachedPropertyValue(UIA.UIA_ValueValuePropertyId) if "set" in can else \
+                element.GetCachedPropertyValue(UIA.UIA_ToggleToggleStatePropertyId) if "toggle" in can else None
+            lines.append((depth, KINDS.get(element.CachedControlType, "?"), element.CachedName, element.CachedAutomationId, bool(element.CachedIsEnabled), can, value))
+            children = element.GetCachedChildren()
+            for index in range(children.Length if children else 0):
+                visit(children.GetElement(index), depth + 1)
+        for root in self.roots():
+            visit(root.BuildUpdatedCache(cache), 0)
+        return lines
+
+    def unnamed(self):
+        """Controls that someone can use but that have neither a name nor an automation ID."""
+        usable = {"Button", "CheckBox", "ComboBox", "Edit", "Hyperlink", "ListItem", "MenuItem", "RadioButton", "Slider", "Spinner", "SplitButton", "TabItem", "TreeItem"}
+        return [line for line in self.tree() if line[1] in usable and not line[2] and not line[3]]
+
+
+class KeyInput(C.Structure):
+    _fields_ = [("type", W.DWORD), ("_", W.DWORD), ("key", W.WORD), ("scan", W.WORD), ("flags", W.DWORD), ("time", W.DWORD), ("extra", C.c_size_t), ("_union", C.c_byte * 8)]
+
+
+KEYS = {"ctrl": 0x11, "shift": 0x10, "alt": 0x12, "win": 0x5B, "enter": 13, "escape": 27, "tab": 9, "space": 32, "backspace": 8, "delete": 46, "insert": 45,
+        "home": 36, "end": 35, "pageup": 33, "pagedown": 34, "left": 37, "up": 38, "right": 39, "down": 40} | {f"f{n}": 0x6F + n for n in range(1, 13)}
+EXTENDED = {33, 34, 35, 36, 37, 38, 39, 40, 45, 46, 0x5B}
+
+
+class RealInput:
+    """Remembers where the user was before the test used the mouse, the keyboard, or the foreground."""
+    earlier = None
+
+    def before(self):
+        if not self.earlier:
+            place = W.POINT()
+            user32.GetCursorPos(C.byref(place))
+            self.earlier = user32.GetForegroundWindow(), place
+
+    def restore(self):
+        if self.earlier:
+            window, place = self.earlier
+            self.earlier = None
+            user32.SetCursorPos(place.x, place.y)
+            if window and user32.IsWindow(C.c_void_p(window)):
+                user32.SetForegroundWindow(C.c_void_p(window))
+
+
+real_input = RealInput()
+
+
+def class_name(window):
+    name = C.create_unicode_buffer(256)
+    user32.GetClassNameW(C.c_void_p(window), name, 256)
+    return name.value
+
+
+def has_desktop():
+    """Whether windows can be shown and used: not in a service, over SSH, or on a locked PC."""
+    user32.OpenInputDesktop.restype = C.c_void_p
+    desktop = user32.OpenInputDesktop(0, False, 1)
+    if not desktop:
+        return False
+    name, needed = C.create_unicode_buffer(256), W.DWORD()
+    user32.GetUserObjectInformationW(C.c_void_p(desktop), 2, name, 512, C.byref(needed))
+    user32.CloseDesktop(C.c_void_p(desktop))
+    return name.value == "Default"
+
+
+# Evidence
+
+def save_picture(window, file):
+    """Save a window as PNG, also if something covers it."""
+    area = W.RECT()
+    user32.GetWindowRect(C.c_void_p(window), C.byref(area))
+    width, height = area.right - area.left, area.bottom - area.top
+    if width <= 0 or height <= 0:
+        return
+    screen = user32.GetDC(None)
+    canvas = gdi32.CreateCompatibleDC(C.c_void_p(screen))
+    bitmap = gdi32.CreateCompatibleBitmap(C.c_void_p(screen), width, height)
+    earlier = gdi32.SelectObject(C.c_void_p(canvas), C.c_void_p(bitmap))
+    user32.PrintWindow(C.c_void_p(window), C.c_void_p(canvas), 2)
+    gdi32.SelectObject(C.c_void_p(canvas), C.c_void_p(earlier))
+    header = struct.pack("<IiiHHIIiiII", 40, width, -height, 1, 32, 0, 0, 0, 0, 0, 0)
+    pixels = C.create_string_buffer(width * height * 4)
+    gdi32.GetDIBits(canvas, bitmap, 0, height, pixels, C.create_string_buffer(header, 44), 0)
+    gdi32.DeleteObject(C.c_void_p(bitmap))
+    gdi32.DeleteDC(C.c_void_p(canvas))
+    user32.ReleaseDC(None, C.c_void_p(screen))
+    colors = bytearray(width * height * 3)
+    for channel in range(3):
+        colors[channel::3] = pixels.raw[2 - channel::4]
+    rows = b"".join(b"\0" + colors[row * width * 3:(row + 1) * width * 3] for row in range(height))
+    chunk = lambda kind, data: struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    file.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows, 6)) + chunk(b"IEND", b""))
+
+
+def describe(window):
+    lines = []
+    for depth, kind, name, id, enabled, can, value in window.tree():
+        lines.append("  " * depth + f"{kind} {name!r}" + (f" id={id}" if id else "") + ("" if enabled else " DISABLED") +
+                     (f" [{', '.join(can)}]" if can else "") + (f" = {value!r}" if value is not None else ""))
+    return "\n".join(lines)
+
+
+# The programs under test
+
+class App(runtime.App):
+    """A bundled app that is running. verify-runtime.py's App has the host's side: ask, state, read, apply, log, pid."""
+
+    def ask(self, action, body=""):
+        payload = body.encode()
+        request = runtime.CopyData(action, len(payload), payload)
+        return send(self.host, COPY_DATA, 0, C.addressof(request))
+
+    @property
+    def alive(self):
+        return self.process.poll() is None
+
+    def key(self, module):
+        """How messages name a module."""
+        hash = 2166136261
+        for character in module:
+            hash = (hash ^ ord(character)) * 16777619 & 0xFFFFFFFF
+        return hash
+
+    def request_settings(self, module=None):
+        user32.PostMessageW(self.host, user32.RegisterWindowMessageW("Windstrap.OpenSettings"), self.key(module) if module else 0, 0)
+
+    def open_settings(self, module=None):
+        """Open Settings, on the page of a module if one is given, and return its window."""
+        self.request_settings(module)
+        handle = until("the Settings window", self.settings_window, 15)[0]
+        owner = W.DWORD()
+        user32.GetWindowThreadProcessId(handle, C.byref(owner))
+        window = Window(owner.value, handle)
+        until("the page in Settings", lambda: window.find("Text", id="ModuleTitle").exists, 15)
+        return window
+
+    def saved(self, module):
+        """The settings that are saved for a module, or None."""
+        try:
+            return self.read(module, "settings.json")["values"]
+        except FileNotFoundError:
+            return None
+
+    def options(self, module):
+        """What is saved on a module's Advanced page, and whether it is on."""
+        try:
+            return self.read(module, "preferences.json")
+        except FileNotFoundError:
+            return {}
+
+    def open_menu(self):
+        """Right-click the tray icon. Returns the menu's window and its labels. A separator has an empty label."""
+        user32.PostMessageW(self.host, TRAY_MESSAGE, 0, RIGHT_CLICK)
+        popup = until("the tray menu", lambda: runtime.windows(self.process.pid, "#32768"))[0]
+        menu = until("the contents of the tray menu", lambda: send(popup, GET_MENU))
+        labels, label = [], C.create_unicode_buffer(256)
+        for index in range(user32.GetMenuItemCount(menu)):
+            user32.GetMenuStringW(menu, index, label, 256, 0x400)
+            labels.append(label.value)
+        return popup, labels
+
+    def tray_menu(self, choose=None):
+        """Right-click the tray icon, and choose the item with this label or close the menu. Returns the labels."""
+        popup, labels = self.open_menu()
+        steps = [label for label in labels if label].index(choose) + 1 if choose else 0
+        for key in [runtime.DOWN] * steps + [runtime.ENTER if choose else runtime.ESCAPE]:
+            user32.PostMessageW(popup, 0x100, key, 0)
+        until("a closed tray menu", lambda: not runtime.windows(self.process.pid, "#32768"))
+        return labels
+
+    def stop(self):
+        if self.alive:
+            self.process.kill()
+            self.process.wait(10)
+
+
+class Bundler:
+    """A Bundler window with a project file."""
+
+    def __init__(self, kit, file):
+        self.file = file
+        self.process = subprocess.Popen([kit / "app" / "ui" / "Windstrap.exe", *([file] if file else [])])
+        pid = self.process.pid
+        handle = until("the Bundler's window", lambda: [window for window in runtime.windows(pid, "WinUIDesktopWin32WindowClass")
+                                                        if user32.IsWindowVisible(C.c_void_p(window))], 20)[0]
+        self.window = Window(pid, handle)
+        until("the Bundler's page", lambda: self.find("Button", id="Build").exists, 15)
+
+    def find(self, *arguments, **how):
+        return self.window.find(*arguments, **how)
+
+    def project(self):
+        return json.loads(self.file.read_text(encoding="utf-8"))
+
+    def go(self, page):
+        """Open a page from the sidebar: "App", "Tray icon", or a module's name."""
+        self.find("ListItem", page, inside=self.find(id="MenuItemsHost")).select()
+
+    def edit_file(self, **changes):
+        """Change the project file as another program would."""
+        pipeline.write_json(self.file, self.project() | changes)
+
+    @property
+    def alive(self):
+        return self.process.poll() is None
+
+    def pick(self, path):
+        """Choose a file or folder in the open file picker."""
+        picker = until("the file picker", lambda: runtime.windows(self.process.pid, "#32770"))[0]
+
+        def fill():
+            root = uia.ElementFromHandle(picker)
+            for id in ("1148", "1152"):  # A file's name, or a folder's.
+                box = root.FindFirst(UIA.TreeScope_Descendants, uia.CreateAndCondition(
+                    uia.CreatePropertyCondition(UIA.UIA_AutomationIdPropertyId, id), uia.CreatePropertyCondition(UIA.UIA_ControlTypePropertyId, KIND_IDS["Edit"])))
+                if box:
+                    pattern(box, "Value").SetValue(str(path))
+                    return pattern(box, "Value").CurrentValue == str(path)
+        until("the box for the path", fill, 10)
+        user32.PostMessageW(picker, 0x111, 1, 0)  # Its default button
+        until("a closed file picker", lambda: not runtime.windows(self.process.pid, "#32770"), 10)
+
+    def stop(self):
+        if self.alive:
+            self.process.kill()
+            self.process.wait(10)
+
+
+def copy_kit(kit, folder):
+    """The Bundler keeps profiles and its compiler beside its app folder, so give it a folder of its own."""
+    shutil.copytree(kit / "app", folder / "app")
+    return folder

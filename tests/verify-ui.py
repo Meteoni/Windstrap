@@ -1,0 +1,204 @@
+"""Use the Bundler and the Settings window of generated apps through Windows UI Automation.
+
+This shows real windows, and some scenarios use the mouse and the keyboard. Leave the PC alone while it runs.
+"""
+
+import argparse
+import concurrent.futures
+import contextlib
+import faulthandler
+import importlib.util
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+import uuid
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+VENV = ROOT / "build" / "venv"
+FAILURES = ROOT / "build" / "ui-failures"
+AREAS = ("settings", "advanced", "home", "bundler", "window")
+
+if not importlib.util.find_spec("comtypes"):
+    python = VENV / "Scripts" / "python.exe"
+    if pathlib.Path(sys.prefix) != VENV and python.is_file() and (VENV / "Lib/site-packages/comtypes").is_dir():
+        raise SystemExit(subprocess.run([python, *sys.argv]).returncode)
+    raise SystemExit("verify-ui.py needs the Python package comtypes. Install it for this folder only:\n"
+                     "  python -m venv build\\venv\n  build\\venv\\Scripts\\python -m pip install comtypes")
+
+sys.path.insert(0, str(ROOT / "tests"))
+from ui import driver
+from ui.apps import APPS
+from ui.scenario import SCENARIOS
+
+
+class Run:
+    """One run of the script. Scenarios get it as `run`, start programs with it, and never have to stop them."""
+
+    def __init__(self, kit, folder, processes):
+        self.kit, self.folder, self.processes = kit, folder, processes
+        self.bundles, self.started = {}, []
+        self.copied = None
+
+    def bundle(self, name):
+        folder = self.folder / name
+        folder.mkdir()
+        project = {"version": 1, "appId": str(uuid.uuid4()), "output": str(folder / "app")} | APPS[name](folder)
+        self.bundles[name] = driver.pipeline.build(self.kit, folder, project), project["name"]
+
+    def app(self, name, clean=True, files=None):
+        """Start an app of apps.py. It starts with nothing saved, unless clean is False. `files` are JSON values or text to put in its data folder first."""
+        bundle, title = self.bundles[name]
+        data = bundle / "data"
+        if clean and data.exists():
+            driver.until("the earlier app's data to be free", lambda: shutil.rmtree(data) or True, 10)
+        for file, value in (files or {}).items():
+            (data / file).parent.mkdir(parents=True, exist_ok=True)
+            (data / file).write_text(value, encoding="utf-8") if isinstance(value, str) else driver.pipeline.write_json(data / file, value)
+        app = driver.App(bundle, title)
+        self.started.append(app)
+        return app
+
+    def project(self, name, **values):
+        """Write a project file for the Bundler, in a new folder."""
+        file = pathlib.Path(tempfile.mkdtemp(prefix="project-", dir=self.folder)) / f"{name}.json"
+        driver.pipeline.write_json(file, {"version": 1, "appId": str(uuid.uuid4()), "name": name, "customName": True, "customOutput": True,
+                                          "output": str(file.parent / "out"), "modules": []} | values)
+        return file
+
+    def bundler(self, file=None):
+        """Start the Bundler with a project file, or with its last profile. It is a copy with its own data folder."""
+        if not self.copied:
+            self.copied = driver.copy_kit(self.kit, self.folder / "kit")
+        bundler = driver.Bundler(self.copied, file)
+        self.started.append(bundler)
+        return bundler
+
+    def program(self, executable, name):
+        """Start a harmless program under another name, for modules to load into."""
+        file = self.folder / name
+        if not file.exists():
+            shutil.copy(executable, file)
+        process = subprocess.Popen([file, "/k"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
+        return process
+
+    def evidence(self, scenario, error):
+        folder = FAILURES / f"{scenario.area}-{scenario.name}"
+        shutil.rmtree(folder, ignore_errors=True)
+        folder.mkdir(parents=True)
+        (folder / "error.txt").write_text(error, encoding="utf-8")
+        for pid in self.processes.running():
+            for index, handle in enumerate(driver.runtime.windows(pid)):
+                if not driver.user32.IsWindowVisible(driver.C.c_void_p(handle)):
+                    continue
+                file = folder / f"{pid}-{index}"
+                with contextlib.suppress(Exception):
+                    driver.in_time("a picture", lambda: driver.save_picture(handle, file.with_suffix(".png")))
+                with contextlib.suppress(Exception):
+                    window = driver.Window(pid, handle)
+                    window.roots = lambda: [driver.uia.ElementFromHandle(handle)]
+                    file.with_suffix(".txt").write_text(driver.in_time("the UI tree", lambda: driver.describe(window), 10), encoding="utf-8")
+        for bundle, _ in self.bundles.values():
+            for file in (bundle / "data").rglob("*"):
+                if file.suffix in (".json", ".txt") and "engine" not in file.parts:
+                    with contextlib.suppress(OSError):
+                        copy = folder / "data" / bundle.parent.name / file.relative_to(bundle / "data")
+                        copy.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy(file, copy)
+        return folder
+
+    def finish(self):
+        """Stop what the scenario started."""
+        self.started.clear()
+        left = self.processes.stop_all()
+        assert not left, f"These processes can't be stopped: {left}"
+        driver.real_input.restore()
+
+
+def watch(run, limit):
+    """End everything if the run takes too long or a scenario is stuck in a call that never returns."""
+    end = time.monotonic() + limit
+
+    def check():
+        while True:
+            time.sleep(1)
+            stuck = driver.deadline and time.monotonic() > driver.deadline + 30
+            if time.monotonic() < end and not stuck:
+                continue
+            print(f"FAIL {'A scenario is stuck' if stuck else f'The run took more than {limit} s'}. What it was doing:", flush=True)
+            faulthandler.dump_traceback(all_threads=True)
+            run.processes.stop_all()
+            os._exit(3)
+    threading.Thread(target=check, daemon=True).start()
+
+
+def main():
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("kit", nargs="?", type=pathlib.Path, default=ROOT / "dist" / "Windstrap")
+    parser.add_argument("--only", action="append", metavar="AREA[/NAME]", help=f"run one area ({', '.join(AREAS)}) or scenario. Can be repeated")
+    parser.add_argument("--list", action="store_true", help="list the scenarios instead of running them")
+    parser.add_argument("--limit", type=int, default=1200, help="seconds after which the whole run is ended (default: 1200)")
+    parser.add_argument("--keep", action="store_true", help="keep the bundled apps in build\\ui-*")
+    args = parser.parse_args()
+
+    chosen = [scenario for scenario in SCENARIOS if not args.only or any(only in (scenario.area, f"{scenario.area}/{scenario.name}") for only in args.only)]
+    if args.list:
+        for scenario in chosen:
+            print(f"{scenario.area}/{scenario.name}  {(scenario.run.__doc__ or '').strip().splitlines()[0] if scenario.run.__doc__ else ''}")
+        return 0
+    if not chosen:
+        parser.error(f"no scenario matches {', '.join(args.only)}. See --list")
+    kit = args.kit.resolve()
+    if not (kit / "app" / "Bundle.exe").is_file():
+        parser.error(f"build Windstrap first; could not find {kit / 'app' / 'Bundle.exe'}")
+    if not driver.has_desktop():
+        print("FAIL This needs a desktop that is unlocked and in use by this session. Nothing was tested.")
+        return 2
+
+    processes = driver.Processes()
+    (ROOT / "build").mkdir(exist_ok=True)
+    folder = pathlib.Path(tempfile.mkdtemp(prefix="ui-", dir=ROOT / "build")).resolve()
+    run = Run(kit, folder, processes)
+    watch(run, args.limit)
+    began, failed = time.monotonic(), []
+    try:
+        needed = list(dict.fromkeys(name for scenario in chosen for name in scenario.apps))
+        with concurrent.futures.ThreadPoolExecutor(3) as pool:
+            list(pool.map(run.bundle, needed))
+        print(f"Bundled {len(needed)} apps in {time.monotonic() - began:.0f} s", flush=True)
+        for scenario in chosen:
+            label, start = f"{scenario.area}/{scenario.name}", time.monotonic()
+            driver.deadline = start + scenario.limit
+            try:
+                scenario.run(run)
+                print(f"PASS {label} ({time.monotonic() - start:.1f} s)", flush=True)
+            except Exception as error:
+                driver.deadline = time.monotonic() + 60  # For the evidence
+                failed.append(label)
+                evidence = run.evidence(scenario, traceback.format_exc())
+                steps = [frame for frame in traceback.extract_tb(error.__traceback__) if pathlib.Path(frame.filename).stem in AREAS]
+                where = f"{pathlib.Path(steps[-1].filename).name}:{steps[-1].lineno}: {steps[-1].line}" if steps else "see error.txt"
+                print(f"FAIL {label} ({time.monotonic() - start:.1f} s)\n    {where}\n    {error}\n    {evidence}", flush=True)
+            finally:
+                driver.deadline = None
+                run.finish()
+    finally:
+        processes.stop_all()
+        processes.limit(0)  # Otherwise closing the job would end this process before it returns its result.
+        if not args.keep:
+            shutil.rmtree(folder, ignore_errors=True)
+    print(f"{len(chosen) - len(failed)} of {len(chosen)} scenarios passed in {time.monotonic() - began:.0f} s")
+    if failed:
+        print("Failed: " + ", ".join(failed))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
