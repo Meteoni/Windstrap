@@ -304,14 +304,19 @@ class Control:
         return self.act("press", lambda element: self.need(element, "Invoke").Invoke())
 
     def press_and_go_on(self):
-        """Press a button that opens a file picker. The call only returns once that closes."""
-        until(f"press {self!r}", lambda: self.element().CurrentIsEnabled)
-        threading.Thread(target=lambda: in_time("press", lambda: self.need(self.element(), "Invoke").Invoke(), 30), daemon=True).start()
+        """Press a button that opens a file picker. The window doesn't answer UI Automation until the picker is closed, so use pick() next."""
+        until(f"{self!r} to be enabled", lambda: self.element().CurrentIsEnabled)
+
+        def press():
+            with contextlib.suppress(Exception):  # The call fails after a while, although the button worked.
+                self.need(self.element(), "Invoke").Invoke()
+        threading.Thread(target=press, daemon=True).start()
 
     def set(self, value):
-        """Put text in a box, without the keyboard. The app is told as if the user had typed it, but the focus doesn't move."""
-        self.act("fill in", lambda element: self.need(element, "Value").SetValue(value))
-        return self
+        """Put text in a box, or a number in a slider or number box, without the keyboard. The focus doesn't move."""
+        if isinstance(value, str):
+            return self.act("fill in", lambda element: self.need(element, "Value").SetValue(value))
+        return self.act("set", lambda element: self.need(element, "RangeValue").SetValue(value))
 
     def turn(self, on):
         """Use a switch or a check box, unless it is in that state already."""
@@ -357,18 +362,21 @@ class Control:
         def scroll(element):
             if shown := pattern(element, "ScrollItem"):
                 shown.ScrollIntoView()
+            if element.CurrentIsOffscreen:
+                element.SetFocus()  # Some parts of controls only scroll into view this way.
         self.act("scroll to", scroll)
-        place = [None]
+        places, point = [None], W.POINT()
 
         def settled():
-            place.append(self.area)
-            return place[-1] == place[-2]
-        until(f"a fixed place for {self!r}", settled)
-        left, top, right, bottom = place[-1]
-        point = W.POINT(int(left + x if x is not None else (left + right) / 2), int((top + bottom) / 2))
-        owner = W.DWORD()
-        user32.GetWindowThreadProcessId(user32.WindowFromPoint(point), C.byref(owner))
-        assert owner.value == self.window.pid, f"Another window covers {self!r}"
+            places.append(self.area)
+            left, top, right, bottom = places[-1]
+            point.x, point.y = int(left + x if x is not None else (left + right) / 2), int((top + bottom) / 2)
+            owner = W.DWORD()
+            user32.GetWindowThreadProcessId(user32.WindowFromPoint(point), C.byref(owner))
+            if owner.value != self.window.pid:
+                raise NotYet(f"another window is at {point.x}, {point.y}")
+            return places[-1] == places[-2]
+        until(f"a place to click {self!r}", settled)
         real_input.before()
         user32.SetCursorPos(point.x, point.y)
         for _ in range(count):
@@ -412,9 +420,8 @@ class Window:
 
     def dialog(self):
         """The title of the open dialog, or None."""
-        dialogs = self.find("Window").matches()
-        names = [dialog.CurrentName for dialog in dialogs if dialog.CurrentClassName == "Popup" or dialog.CurrentAutomationId or dialog.CurrentName]
-        return next((name for name in names if name), None)
+        names = [element.CurrentName for element in self.find("Window").matches()]
+        return next((name for name in names if name not in ("", "Popup")), None)
 
     def expect_dialog(self, title):
         equals("the open dialog", self.dialog, title)
@@ -712,18 +719,26 @@ class Bundler:
     def alive(self):
         return self.process.poll() is None
 
+    def wait_for_picker(self):
+        return until("the file picker", lambda: runtime.windows(self.process.pid, "#32770"))[0]
+
     def pick(self, path):
         """Choose a file or folder in the open file picker."""
-        picker = until("the file picker", lambda: runtime.windows(self.process.pid, "#32770"))[0]
+        picker = self.wait_for_picker()
 
         def fill():
-            root = uia.ElementFromHandle(picker)
-            for id in ("1148", "1152"):  # A file's name, or a folder's.
-                box = root.FindFirst(UIA.TreeScope_Descendants, uia.CreateAndCondition(
-                    uia.CreatePropertyCondition(UIA.UIA_AutomationIdPropertyId, id), uia.CreatePropertyCondition(UIA.UIA_ControlTypePropertyId, KIND_IDS["Edit"])))
-                if box:
-                    pattern(box, "Value").SetValue(str(path))
-                    return pattern(box, "Value").CurrentValue == str(path)
+            box = []
+
+            def visit(child, _):
+                # The box for a file's name, or for a folder's
+                if class_name(child) == "Edit" and user32.IsWindowVisible(C.c_void_p(child)) and user32.GetDlgCtrlID(C.c_void_p(child)) in (1148, 1152):
+                    box.append(child)
+                return True
+            user32.EnumChildWindows(C.c_void_p(picker), C.WINFUNCTYPE(W.BOOL, C.c_void_p, C.c_ssize_t)(visit), 0)
+            text, seen = C.create_unicode_buffer(str(path)), C.create_unicode_buffer(1024)
+            send(box[0], 0xC, 0, C.addressof(text))
+            send(box[0], 0xD, 1024, C.addressof(seen))
+            return seen.value == str(path)
         until("the box for the path", fill, 10)
         user32.PostMessageW(picker, 0x111, 1, 0)  # Its default button
         until("a closed file picker", lambda: not runtime.windows(self.process.pid, "#32770"), 10)

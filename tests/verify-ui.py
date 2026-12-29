@@ -121,21 +121,46 @@ class Run:
         driver.real_input.restore()
 
 
-def watch(run, limit):
-    """End everything if the run takes too long or a scenario is stuck in a call that never returns."""
-    end = time.monotonic() + limit
+def give_up(run, reason):
+    """End everything, whatever the other threads are doing."""
+    print(f"FAIL {reason}. What it was doing:", flush=True)
+    faulthandler.dump_traceback(all_threads=True)
+    run.processes.stop_all()
+    shutil.rmtree(run.folder, ignore_errors=True)
+    os._exit(3)
 
-    def check():
-        while True:
-            time.sleep(1)
-            stuck = driver.deadline and time.monotonic() > driver.deadline + 30
-            if time.monotonic() < end and not stuck:
-                continue
-            print(f"FAIL {'A scenario is stuck' if stuck else f'The run took more than {limit} s'}. What it was doing:", flush=True)
-            faulthandler.dump_traceback(all_threads=True)
-            run.processes.stop_all()
-            os._exit(3)
-    threading.Thread(target=check, daemon=True).start()
+
+def perform(run, scenario):
+    """Run a scenario. Returns what went wrong and where the evidence is, or None."""
+    result = []
+
+    def work():
+        driver.comtypes.CoInitializeEx(0)
+        try:
+            scenario.run(run)
+            result.append(None)
+        except Exception as error:
+            result.append(error)
+    driver.deadline = time.monotonic() + scenario.limit
+    thread = threading.Thread(target=work, daemon=True)
+    thread.start()
+    thread.join(scenario.limit + 15)
+    if result and not result[0]:
+        return None
+    if result:
+        error, details = result[0], "".join(traceback.format_exception(result[0]))
+        steps = traceback.extract_tb(error.__traceback__)
+    else:  # A call into another program doesn't return. It does once that program is gone.
+        steps = traceback.extract_stack(sys._current_frames()[thread.ident])
+        error, details = "This step never returned", "".join(traceback.format_list(steps))
+    evidence = run.evidence(scenario, details)
+    run.processes.stop_all()
+    thread.join(20)
+    if thread.is_alive():
+        give_up(run, f"{scenario.area}/{scenario.name} can't be ended")
+    own = [step for step in steps if pathlib.Path(step.filename).stem in AREAS]
+    where = f"{pathlib.Path(own[-1].filename).name}:{own[-1].lineno}: {own[-1].line}" if own else "see error.txt"
+    return f"    {where}\n    {error}\n    {evidence}"
 
 
 def main():
@@ -166,7 +191,9 @@ def main():
     (ROOT / "build").mkdir(exist_ok=True)
     folder = pathlib.Path(tempfile.mkdtemp(prefix="ui-", dir=ROOT / "build")).resolve()
     run = Run(kit, folder, processes)
-    watch(run, args.limit)
+    watchdog = threading.Timer(args.limit, give_up, (run, f"The run took more than {args.limit} s"))
+    watchdog.daemon = True
+    watchdog.start()
     began, failed = time.monotonic(), []
     try:
         needed = list(dict.fromkeys(name for scenario in chosen for name in scenario.apps))
@@ -175,20 +202,12 @@ def main():
         print(f"Bundled {len(needed)} apps in {time.monotonic() - began:.0f} s", flush=True)
         for scenario in chosen:
             label, start = f"{scenario.area}/{scenario.name}", time.monotonic()
-            driver.deadline = start + scenario.limit
-            try:
-                scenario.run(run)
-                print(f"PASS {label} ({time.monotonic() - start:.1f} s)", flush=True)
-            except Exception as error:
-                driver.deadline = time.monotonic() + 60  # For the evidence
+            problem = perform(run, scenario)
+            print(f"{'FAIL' if problem else 'PASS'} {label} ({time.monotonic() - start:.1f} s)", *filter(None, [problem]), sep="\n", flush=True)
+            if problem:
                 failed.append(label)
-                evidence = run.evidence(scenario, traceback.format_exc())
-                steps = [frame for frame in traceback.extract_tb(error.__traceback__) if pathlib.Path(frame.filename).stem in AREAS]
-                where = f"{pathlib.Path(steps[-1].filename).name}:{steps[-1].lineno}: {steps[-1].line}" if steps else "see error.txt"
-                print(f"FAIL {label} ({time.monotonic() - start:.1f} s)\n    {where}\n    {error}\n    {evidence}", flush=True)
-            finally:
-                driver.deadline = None
-                run.finish()
+            driver.deadline = None
+            run.finish()
     finally:
         processes.stop_all()
         processes.limit(0)  # Otherwise closing the job would end this process before it returns its result.
