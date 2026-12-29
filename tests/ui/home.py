@@ -846,6 +846,7 @@ def failed_download(run):
             stays("the title fits", lambda: window.open and failed in window.texts(), 2.5)
         window.shows(failed, 10)
         restart = window.find("Button", f"Restart {PROBE}")
+        until("Restart, once the host has reported the failure too", lambda: restart.exists)
         with app.hanging():
             restart.press()
             window.shows("Could not restart the module.")
