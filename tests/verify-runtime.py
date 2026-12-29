@@ -47,7 +47,7 @@ psapi.GetModuleFileNameExW.argtypes = [C.c_void_p, C.c_void_p, C.c_wchar_p, W.DW
 kernel32.CloseHandle.argtypes = [C.c_void_p]
 advapi32 = C.WinDLL("advapi32")
 
-ENABLE, DISABLE, APPLY, QUIT, LOGGING, RESTART, PROCESSES, RESUME = 1, 2, 3, 4, 6, 7, 8, 9
+ENABLE, DISABLE, APPLY, QUIT, SETTINGS_CLOSED, LOGGING, RESTART, PROCESSES, RESUME = 1, 2, 3, 4, 5, 6, 7, 8, 9
 EXPLORER_CRASHED = 0x8000 + 12
 
 
@@ -1169,6 +1169,49 @@ def timing_open_while_closing(app):
         until(f"Settings again at try {attempt + 1}", lambda: any(new != window for new in app.settings_window()))
     app.close_settings()
     passed("Settings opens again if it is asked for while it closes")
+
+
+def timing_hanging_settings(app):
+    """A program that hooks into Settings can keep its process from ending."""
+    open_page = user32.RegisterWindowMessageW("Windstrap.OpenSettings")
+    user32.PostMessageW(app.host, open_page, 0, 0)
+    window, owner = until("Settings", app.settings_window)[0], W.DWORD()
+    user32.GetWindowThreadProcessId(C.c_void_p(window), C.byref(owner))
+    process = C.c_void_p(kernel32.OpenProcess(0x800, False, owner.value))
+    assert not C.WinDLL("ntdll").NtSuspendProcess(process)
+    kernel32.CloseHandle(process)
+    assert app.ask(SETTINGS_CLOSED) == 1  # What Settings says right before it ends
+    user32.PostMessageW(app.host, open_page, 0, 0)
+    until("Settings again", lambda: any(new != window for new in app.settings_window()), 15)
+    app.close_settings()
+    passed("Settings opens again after its last process hung while it closed")
+
+
+def timing_half_ended(app):
+    """If the own process of a hybrid mod ends by itself, its other half goes too, until the user starts it again."""
+    def end():
+        app.wait("running", app.runs, HYBRID)
+        os.kill(app.pid(HYBRID), 15)
+        app.wait("out of the other program", ended, HYBRID)
+
+    def ended(module):
+        return app.situation(module) == {"saved": True, "reported": "stopped", "detail": "The module exited (15)", "told": False, "inside": False, "own": False}
+
+    end()
+    assert app.apply(TOOL, Answer=3) == 5 and app.apply(HYBRID, Answer=3) == 5
+    time.sleep(1)
+    assert ended(HYBRID), app.situation(HYBRID)
+    assert app.ask(RESTART, HYBRID) == 1
+    end()
+    assert app.ask(DISABLE, HYBRID) == 1
+    app.wait("off", app.rests, HYBRID)
+    assert app.ask(ENABLE, HYBRID) == 1
+    end()
+    app.pause()
+    until("paused", lambda: app.state(INJECTED) == "stopped")
+    assert app.ask(RESUME) == 1
+    app.wait("running after resuming", app.runs, HYBRID)
+    passed("a hybrid mod whose own process ended leaves other programs until it is started again")
 
 
 def timing_long_path(app):

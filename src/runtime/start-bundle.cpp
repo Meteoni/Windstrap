@@ -40,6 +40,7 @@ struct TrayHost {
         ULONGLONG applied = 0; // When its settings last changed.
         ULONGLONG unloading = 0; // When other programs were last told to unload it for a restart.
         bool active = false;   // Whether the engine was last told to load it.
+        bool ended = false;    // Its own process ended by itself, so it stays out of other programs until it is started again.
         bool symbols = false, failed = false; // It is loading symbols, or it couldn't load after that.
         std::string problem;   // Why it could not be installed.
         Json definition;       // What to install when it is started again after that.
@@ -132,7 +133,7 @@ struct TrayHost {
     static constexpr UINT settings_exited_message = WM_APP + 11;
     static constexpr UINT explorer_crashed_message = WM_APP + 12;
     static constexpr UINT mod_task_message = WM_APP + 13;
-    static constexpr UINT_PTR icon_timer = 0x10000, symbols_timer = 0x10001, unload_timer = 0x10002, report_timer = 0x10003;
+    static constexpr UINT_PTR icon_timer = 0x10000, symbols_timer = 0x10001, unload_timer = 0x10002, report_timer = 0x10003, settings_timer = 0x10004;
 
     ~TrayHost() {
         if (crashes) close_event(crashes);
@@ -329,10 +330,10 @@ struct TrayHost {
         bool critical = false;
         for (auto& module : modules) {
             std::string detail = error.empty() ? module.problem : error;
-            const bool active = module.enabled && !module.stopping && !paused(module) && module.problem.empty() && !module.unreadable;
+            const bool active = module.enabled && !module.stopping && !module.ended && !paused(module) && module.problem.empty() && !module.unreadable;
             if (engine && detail.empty() && (!changed || changed == &module)) try {
                 module.refused.clear();
-                if (std::exchange(module.active, active) != active) {
+                if (std::exchange(module.active, active) != active || !module.enabled) {
                     if (active) engine->forget_failures(module.id);
                     module.symbols = module.failed = false;
                 }
@@ -362,7 +363,7 @@ struct TrayHost {
             if (module.own_process) {
                 if (module.process && !active) expect_exit(module);
                 else if (module.process && !module.stopping) module.report("running", detail);
-                else if (!module.process && (!detail.empty() || !active)) module.report("stopped", detail);
+                else if (!module.process && (!detail.empty() || (!active && !module.ended))) module.report("stopped", detail);
             } else if (!detail.empty()) module.report("stopped", detail);
             else if (!active || !module.failed) module.report(module.stopping ? "stopping" : active ? "running" : "stopped", module.enabled && engine_paused ? "Paused" : "");
             if (changed == &module && !detail.empty()) error = detail;
@@ -588,7 +589,7 @@ struct TrayHost {
             }
             return;
         }
-        module.stopping = false;
+        module.stopping = module.ended = false;
         if (!module.problem.empty()) install(module, module.definition);
         if (!module.own_process) { apply_engine({}, &module); return; }
         try { apply_engine({}, &module); }
@@ -651,6 +652,7 @@ struct TrayHost {
 
     void stop(Module& module, bool restart) {
         if (restart && (!module.enabled || module.unreadable)) return;
+        module.ended = false;
         if (!module.process) {
             if (restart && (!module.injected || !module.problem.empty())) { start(module); return; }
             // Unload first. The timer loads the module again once its hooks are gone.
@@ -727,6 +729,11 @@ struct TrayHost {
             symbols_failed(module, detail);
             watch_symbols();
         } else module.report("stopped", detail);
+        if (module.injected && !restart && !quitting && module.enabled && module.refused.empty()) {
+            module.ended = true;
+            try { apply_engine({}, &module); }
+            catch (const std::exception&) {} // Already reported.
+        }
         module.has_icon = false;
         if (module.own_menu && !quitting) update_icon(restart);
         if (quitting && std::ranges::none_of(modules, [](const auto& item) { return bool(item.process); })) DestroyWindow(window);
@@ -822,11 +829,18 @@ struct TrayHost {
             PostMessageW(window, WM_CLOSE, 0, 0);
             return 1;
         }
-        if (action == HostAction::settings_closed) { settings_closing = true; return 1; }
+        if (action == HostAction::settings_closed) {
+            settings_closing = true;
+            SetTimer(window, settings_timer, 5000, nullptr); // End it if it hangs.
+            return 1;
+        }
         if (action == HostAction::resume_engine) {
             engine_paused = false;
             last_crash = 0;
-            for (auto& module : modules) if (module.stopping && module.process) start(module); // Once its process has ended.
+            for (auto& module : modules) {
+                module.ended = false;
+                if (module.stopping && module.process) start(module); // Once its process has ended.
+            }
             apply_engine();
             start_processes();
             save_host_state();
@@ -911,6 +925,7 @@ struct TrayHost {
             if (event == process_exited_message && w < host->modules.size()) { host->process_exited(host->modules[w], static_cast<DWORD>(l)); return 0; }
             if (event == settings_exited_message && host->settings_wait) {
                 UnregisterWaitEx(std::exchange(host->settings_wait, nullptr), INVALID_HANDLE_VALUE);
+                KillTimer(hwnd, settings_timer);
                 host->settings.reset();
                 host->settings_closing = false;
                 if (!host->quitting && std::exchange(host->reopen_settings, false)) host->open_settings(host->requested_page);
@@ -926,6 +941,11 @@ struct TrayHost {
                 return 0;
             }
             if (event == WM_TIMER && w == icon_timer) { host->update_icon(); return 0; }
+            if (event == WM_TIMER && w == settings_timer) {
+                KillTimer(hwnd, w);
+                if (host->settings && host->settings_closing) TerminateProcess(host->settings.get(), 0);
+                return 0;
+            }
             if (event == WM_TIMER && w == report_timer) {
                 KillTimer(hwnd, w);
                 for (auto& module : host->modules) if (module.unsaved) module.save_report();
