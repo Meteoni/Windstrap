@@ -869,6 +869,26 @@ def timing_library_in_use(app):
     passed("modules whose new DLL was in use run once it is free, at the latest after Restart")
 
 
+def timing_damaged_settings(app):
+    """Settings offers to start over, and applying that must be enough."""
+    app.quit()
+    saved = {module: app.data / module / "settings.json" for module in (TOOL, HYBRID, INJECTED)}
+    before = {module: file.read_bytes() for module, file in saved.items()}
+    for file in saved.values():
+        file.write_bytes(bytes(300))  # What losing power during a save can leave.
+    app.start_again()
+    for module, file in saved.items():
+        until("the reason", lambda: app.state(module) == "stopped" and "saved settings can't be read" in app.read(module, "controller.json")["detail"])
+    time.sleep(1.5)  # A process that has nothing to load ends by now.
+    for module, file in saved.items():
+        assert "saved settings can't be read" in app.read(module, "controller.json")["detail"], app.situation(module)
+        assert file.read_bytes() == bytes(300)
+        file.write_bytes(before[module])
+        assert app.ask(APPLY, module) == 5
+        app.wait("running with usable settings", app.runs, module)
+    passed("modules with damaged settings say so, and run once usable ones are applied")
+
+
 def timing_group(app):
     with app.held(f"engine/Mods/{INJECTED}.ini"):
         user32.PostMessageW(app.host, 0x8000 + 8, 0, 0x205)

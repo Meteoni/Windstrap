@@ -284,9 +284,9 @@ struct SettingsWindow {
                 page.draft = merge_defaults(page.defaults, stored.value("draft", Json::object()), stored.value("sparse", false));
                 page.committed = settings_snapshot(page.draft);
                 page.yaml_text = page.committed_yaml = stored.value("yaml", "");
-            } catch (const std::exception& error) {
+            } catch (const std::exception&) {
                 page.damaged = true;
-                page.notice = {L"Could not load saved settings. " + wide(error.what()), true};
+                page.notice = {L"Could not load saved settings. Apply to replace them with the ones shown here.", true};
             }
             page.collapsed = Json::object();
             try {

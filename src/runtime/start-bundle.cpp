@@ -65,6 +65,13 @@ struct TrayHost {
             save_json(preferences_file(state), changed);
             preferences = std::move(changed);
         }
+        Json saved_settings() const {
+            try {
+                auto values = load_json(state / L"settings.json").at("values");
+                if (values.is_object()) return values;
+            } catch (const std::exception&) {}
+            throw std::runtime_error("The saved settings can't be read. Apply them again in Settings, or restart the module.");
+        }
         void log_error(std::string_view detail) const {
             if (logging_mode(preferences) != "off") write_log(state.parent_path(), "[" + id + "] " + std::string(detail));
         }
@@ -297,7 +304,7 @@ struct TrayHost {
                     module.symbols = module.failed = false;
                 }
                 // Settings that can't be used mustn't keep a module from being turned off.
-                const auto values = active ? load_json(module.state / L"settings.json").at("values") : module.target.values;
+                const auto values = active ? module.saved_settings() : module.target.values;
                 engine->configure(module.id, module.target, module.preferences, values, active);
             } catch (const std::exception& failure) {
                 module.refused = failure.what();
@@ -637,7 +644,8 @@ struct TrayHost {
         GetExitCodeProcess(module.process.get(), &code);
         // A mod can ask to start again with new settings, which ends its process.
         if (!module.stopping && !code && module.applied && GetTickCount64() - module.applied < 5000) module.stopping = module.restart = true;
-        const std::string detail = module.stopping ? paused(module) ? "Paused" : "" : code == mod_not_loaded_code ? "The module could not be loaded"
+        const std::string detail = module.stopping ? paused(module) ? "Paused" : ""
+            : code == mod_not_loaded_code ? module.refused.empty() ? "The module could not be loaded" : module.refused
             : "The module exited (" + std::to_string(code) + ")";
         if (!module.stopping && code) module.log_error(detail);
         module.process.reset();
@@ -801,8 +809,11 @@ struct TrayHost {
         }
         if (action != HostAction::apply) return 0;
         module->applied = GetTickCount64();
+        const bool refused = !module->refused.empty();
         try { apply_engine({}, &*module); }
         catch (const std::exception&) { return 4; }
+        // It may have ended because it couldn't use the settings before.
+        if (refused && module->own_process && module->enabled && !module->process && !module->stopping) launch(*module);
         return module->enabled ? 5 : 2;
     }
 
