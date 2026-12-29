@@ -9,16 +9,16 @@ TARGET = "windstrap-ui-target.exe"  # A program that only the test starts.
 MENU = {"leftClick": "settings", "rightClick": "menu", "items": [{"action": "settings"}, {"action": "quit"}]}
 
 
-def mod(folder, id, name, settings="", include="windhawk-mod.exe"):
-    """Write a mod that does nothing, and return its source file. Tool mods include windhawk-mod.exe, others the program they enter."""
+def mod(folder, id, name, settings="", include="windhawk-mod.exe", body=None, more=""):
+    """Write a mod that does nothing without a body, and return its source file. Tool mods include windhawk-mod.exe, others the program they enter."""
     tool = include == "windhawk-mod.exe"
     block = f"// ==WindhawkModSettings==\n/*\n{settings.strip()}\n*/\n// ==/WindhawkModSettings==\n" if settings else ""
-    body = """#include <windhawk_tool_mod.h>
+    body = body or ("""#include <windhawk_tool_mod.h>
 void WhTool_ModEntryPoint() {
     MSG message;
     while (GetMessageW(&message, nullptr, 0, 0) > 0) DispatchMessageW(&message);
 }
-""" if tool else "BOOL Wh_ModInit() { return TRUE; }\nvoid Wh_ModSettingsChanged() {}\n"
+""" if tool else "BOOL Wh_ModInit() { return TRUE; }\nvoid Wh_ModSettingsChanged() {}\n")
     source = folder / f"{id}.wh.cpp"
     source.write_text(f"""// ==WindhawkMod==
 // @id              {id}
@@ -27,7 +27,7 @@ void WhTool_ModEntryPoint() {
 // @version         1.0
 // @include         {include}
 // @architecture    x86-64
-// ==/WindhawkMod==
+{more}// ==/WindhawkMod==
 {block}{body}""", encoding="utf-8")
     return source
 
@@ -188,4 +188,30 @@ def forms(folder):
         "groups": [{"id": "group:both", "name": "Both", "modules": ["left", "right"], "settingsLayout": "pages"}], "tray": MENU}
 
 
-APPS = {recipe.__name__: recipe for recipe in (editors, several, forms)}
+# Logs and stores what happens to it. The stored values show it while nothing is logged, and are written after the log.
+TALKING = r"""
+static void Tell(PCWSTR event, PCWSTR count) {
+    PCWSTR word = Wh_GetStringSetting(L"Word");
+    Wh_Log(L"%s %s", event, word);
+    Wh_SetStringValue(L"Word", word);
+    Wh_FreeStringSetting(word);
+    Wh_SetIntValue(count, Wh_GetIntValue(count, 0) + 1);
+}
+BOOL PREFIX_ModInit() { Tell(L"started", L"Starts"); return TRUE; }
+void PREFIX_ModSettingsChanged() { Tell(L"changed", L"Changes"); }
+void PREFIX_ModUninit() { Tell(L"ended", L"Ends"); }
+"""
+
+
+def talk(folder):
+    """Modules that log: one in its own process, one inside another program, and three that are combined, of which two are inside that program."""
+    def talking(id, name, include="windhawk-mod.exe"):
+        tool = include == "windhawk-mod.exe"
+        body = ("#include <windhawk_tool_mod.h>\n" if tool else "") + TALKING.replace("PREFIX", "WhTool" if tool else "Wh")
+        return {"source": str(mod(folder, id, name, "- Word: one\n  $name: Word\n- Size: 7\n  $name: Size", include, body, f"// @author          Author of {name}\n"))}
+    return {"name": "Talk", "modules": [talking("talker", "Talker"), talking("visitor", "Visitor", TARGET), talking("own", "Own"),
+                                        talking("guest", "Guest", TARGET), talking("other", "Other", TARGET)],
+            "groups": [{"id": "group:trio", "name": "Trio", "modules": ["own", "guest", "other"]}], "tray": MENU}
+
+
+APPS = {recipe.__name__: recipe for recipe in (editors, several, forms, talk)}
