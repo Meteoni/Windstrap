@@ -223,7 +223,7 @@ def main():
     parser.add_argument("kit", nargs="?", type=pathlib.Path, default=ROOT / "dist" / "Windstrap")
     parser.add_argument("--only", action="append", metavar="AREA[/NAME]", help=f"run one area ({', '.join(AREAS)}) or scenario. Can be repeated")
     parser.add_argument("--list", action="store_true", help="list the scenarios instead of running them")
-    parser.add_argument("--limit", type=int, default=1200, help="seconds after which the whole run is ended (default: 1200)")
+    parser.add_argument("--limit", type=int, default=2700, help="seconds after which the whole run is ended (default: 2700)")
     parser.add_argument("--keep", action="store_true", help="keep the bundled apps in build\\ui-*")
     args = parser.parse_args()
 

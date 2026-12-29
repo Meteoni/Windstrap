@@ -122,7 +122,7 @@ python tests/verify-ui.py
 
 The first checks bundling: both privilege modes, hashes, settings reload, combined modules, and rollback after a failed build. The second runs a generated app for about a minute, with real tray icons and windows, and checks tool mods, loading, settings, tray menus, the settings API, and unloading. Its injected test mod only enters the test's own processes. `--timing` runs only its checks of requests that overlap or fail, whose windows stay on a desktop of their own.
 
-The third uses the Bundler and the Settings window through Windows UI Automation, and checks what they show, the saved files, and the modules' state. It takes about two minutes and needs an unlocked desktop. It shows real windows and uses the mouse and the keyboard, so leave the PC alone meanwhile. It needs the Python package `comtypes`, and finds it in `build\venv`:
+The third uses the Bundler and the Settings window through Windows UI Automation, and checks what they show, the saved files, and the modules' state. It takes about 20 minutes and needs an unlocked desktop. It shows real windows and uses the mouse and the keyboard, so leave the PC alone meanwhile. It needs the Python package `comtypes`, and finds it in `build\venv`:
 
 ```powershell
 python -m venv build\venv
