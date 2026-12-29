@@ -840,6 +840,21 @@ def timing_damaged_options(app):
     passed("a module with damaged options stays out of programs while starting over fails")
 
 
+def timing_group(app):
+    with app.held(f"engine/Mods/{INJECTED}.ini"):
+        user32.PostMessageW(app.host, 0x8000 + 8, 0, 0x205)
+        popup = until("tray menu", lambda: windows(app.process.pid, "#32768"))[0]
+        for key in (DOWN, ENTER):
+            user32.PostMessageW(popup, 0x100, key, 0)
+        box = until("message box", lambda: windows(app.process.pid, "#32770"))[0]
+        user32.PostMessageW(box, 0x10, 0, 0)
+    for module in (OTHER, INJECTED):
+        app.wait("off", app.rests, module)
+        assert app.ask(ENABLE, module) == 1
+        app.wait("on again", app.runs, module)
+    passed("a module that can't be turned off from the tray menu doesn't keep the rest of its group on")
+
+
 TIMING = {name.removeprefix("timing_"): check for name, check in list(globals().items()) if name.startswith("timing_")}
 
 

@@ -702,9 +702,13 @@ struct TrayHost {
         const auto& action = item.at("action");
         if (action == "settings") open_settings();
         else if (action == "quit") ask_to_quit();
-        else for (auto module : targets(item.value("module", ""))) {
-            if (action == "restart") stop(*module, true);
-            else if (action == "toggle") set_enabled(*module, !on);
+        else {
+            std::exception_ptr failure; // One module of a group mustn't keep the others from changing.
+            for (auto module : targets(item.value("module", ""))) try {
+                if (action == "restart") stop(*module, true);
+                else if (action == "toggle") set_enabled(*module, !on);
+            } catch (const std::exception&) { failure = std::current_exception(); }
+            if (failure) std::rethrow_exception(failure);
         }
     }
 
