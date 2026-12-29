@@ -937,6 +937,27 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
         // Digit-only editors need a little more space above their visible text.
         constexpr Thickness numeric_padding{8, 5.5, 8, 4.5};
         auto string_value = [&]() { return value.is_string() ? value.get<std::string>() : std::string{}; };
+        // Say below the controls when the text isn't what the format asks for, as Windhawk does. It is still saved.
+        auto add_hint = [](const Grid& controls, const TextBox& box, std::wstring_view expected, auto valid) {
+            auto hint = paragraph(expected);
+            hint.FontSize(13);
+            hint.Margin({0, 4, 0, 0});
+            set_brushes(hint, {{L"Foreground", L"SystemFillColorCautionBrush"}});
+            for (int index = 0; index < 2; ++index) {
+                RowDefinition line;
+                line.Height({0, GridUnitType::Auto});
+                controls.RowDefinitions().Append(line);
+            }
+            Grid::SetRow(hint, 1);
+            Grid::SetColumnSpan(hint, 2);
+            controls.Children().Append(hint);
+            auto check = [hint, valid](const TextBox& box) {
+                const auto written = text(box.Text());
+                hint.Visibility(written.empty() || valid(written) ? Visibility::Collapsed : Visibility::Visible);
+            };
+            check(box);
+            box.TextChanged([check](auto const& sender, auto&&) { check(sender.template as<TextBox>()); });
+        };
         if (defaults.is_boolean()) {
             ToggleSwitch control;
             control.OnContent(nullptr);
@@ -1074,10 +1095,13 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
             flyout.Content(picker);
             control.Flyout(flyout);
             auto setting_picker_value = std::make_shared<bool>(false);
-            flyout.Opening([hex_value, picker, format, setting_picker_value](auto&&, auto&&) {
+            auto is_hex = [digits = format == "colorArgb" ? 8u : 6u](const std::string& hex) {
+                return hex.size() == digits && hex.find_first_not_of("0123456789aAbBcCdDeEfF") == hex.npos;
+            };
+            flyout.Opening([hex_value, picker, is_hex, setting_picker_value](auto&&, auto&&) {
                 auto written = text(hex_value.Text());
                 auto hex = written.starts_with('#') ? written.substr(1) : written;
-                if (hex.size() != (format == "colorArgb" ? 8 : 6) || hex.find_first_not_of("0123456789aAbBcCdDeEfF") != hex.npos) return;
+                if (!is_hex(hex)) return;
                 auto rgba = std::stoul(hex, nullptr, 16);
                 *setting_picker_value = true;
                 picker.Color({static_cast<uint8_t>(hex.size() == 8 ? rgba >> 24 : 255), static_cast<uint8_t>(rgba >> 16),
@@ -1101,6 +1125,8 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
             controls.Children().Append(hex_value);
             Grid::SetColumn(control, 1);
             controls.Children().Append(control);
+            add_hint(controls, hex_value, format == "colorArgb" ? L"Enter a color as #AARRGGBB, or leave it empty" : L"Enter a color as #RRGGBB, or leave it empty",
+                [is_hex](const std::string& written) { return written.starts_with('#') && is_hex(written.substr(1)); });
             editor = controls;
         } else if (format == "fontFamily") {
             AutoSuggestBox control;
@@ -1291,6 +1317,7 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
                 controls.Children().Append(control);
                 Grid::SetColumn(choose, 1);
                 controls.Children().Append(choose);
+                add_hint(controls, control, L"Enter an absolute path, or leave it empty", [](const std::string& written) { return fs::path(wide(written)).is_absolute(); });
                 set_accessible_name(control, title);
                 editor = controls;
             } else editor = control;
