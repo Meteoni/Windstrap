@@ -82,6 +82,44 @@ def verify_source_encoding(kit, artifacts, example, fixture):
     print("UTF-16 LE and BE inspect matched UTF-8, and the UTF-16 build exported its UTF-8 snapshot")
 
 
+def verify_list_items(kit, artifacts):
+    """As in Windhawk, each item of a list of groups has the fields of the first one, in its order. What a later item leaves out isn't set."""
+    source = artifacts / "list-items.wh.cpp"
+    source.write_text("""// ==WindhawkMod==
+// @id list-items
+// @name List items
+// @include notepad.exe
+// ==/WindhawkMod==
+// ==WindhawkModSettings==
+/*
+- Rows:
+  - - Title: first
+      $name: Row title
+    - Size: 3
+    - Bold: true
+    - Words: [a, b]
+    - Inner:
+      - Depth: 4
+    - Parts:
+      - - Part: x
+        - Count: 2
+  - - Size: 5
+      $name: Ignored
+    - Title: second
+*/
+// ==/WindhawkModSettings==
+""", encoding="utf-8")
+    settings, = json.loads(subprocess.check_output([kit / "app" / "Bundle.exe", "--inspect", source]))["initialSettings"]
+    first, second = settings["value"]
+    values = lambda fields: [(field["key"], field.get("name"), field["value"]) for field in fields]
+    assert [field[:2] for field in values(second)] == [field[:2] for field in values(first)], second
+    words, inner, parts = (field["value"] for field in second[3:])
+    assert [field["value"] for field in second[:3]] == ["second", 5, False] and words == [""], second
+    assert [field["value"] for field in inner] == [0] and [[field["value"] for field in part] for part in parts] == [["", 0]], second
+    assert [field["value"] for field in first[:4]] == ["first", 3, True, ["a", "b"]], first
+    print("Items of a list of groups had the fields of the first one")
+
+
 def verify_variants(kit, artifacts, sample_file, output_name):
     project = json.loads(sample_file.read_text(encoding="utf-8"))
     project["appId"] = str(uuid.uuid4())
@@ -319,6 +357,7 @@ def main():
     artifacts = pathlib.Path(tempfile.mkdtemp(prefix="windstrap-tests-")).resolve()
     print(f"Test output: {artifacts}")
 
+    verify_list_items(kit, artifacts)
     example = ROOT / "examples" / "settings-demo.json"
     app, catalog = verify_variants(kit, artifacts, example, "fixture")
     bundle = app.parents[1]

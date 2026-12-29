@@ -114,20 +114,33 @@ static std::string source_as_utf8(std::string_view source) {
     return std::string(source);
 }
 
-// Windhawk shows every item of a list of groups with the names, options, formats, and conditions of the first item.
+// What a mod reads for a setting that isn't set, in the shape of a declared value.
+static Json unset_value(const Json& declared) {
+    if (declared.is_string()) return "";
+    if (declared.is_boolean()) return false;
+    if (declared.is_number()) return 0;
+    if (declared.empty() || !declared.front().is_object()) return declared.empty() ? declared : Json::array({unset_value(declared.front())});
+    auto group = declared;
+    for (auto& field : group) field["value"] = unset_value(field.at("value"));
+    return group;
+}
+
+// Windhawk shows every item of a list of groups with the fields of the first item, and their names, options, formats, and conditions.
 static void follow_first_item(const Json& declared, Json& fields) {
-    for (auto& field : fields) {
-        const auto first = std::ranges::find_if(declared, [&](const Json& candidate) { return candidate.at("key") == field.at("key"); });
-        if (first == declared.end()) continue;
-        auto value = std::move(field["value"]);
-        const auto& pattern = first->at("value");
+    auto own = std::exchange(fields, Json::array());
+    for (const auto& first : declared) {
+        const auto& pattern = first.at("value");
+        const auto field = std::ranges::find_if(own, [&](const Json& candidate) { return candidate.at("key") == first.at("key"); });
+        auto value = field == own.end() ? unset_value(pattern) : std::move((*field)["value"]);
+        if (field != own.end()) own.erase(field);
         if (value.is_array() && !value.empty() && pattern.is_array() && !pattern.empty()) {
             if (value.front().is_array() && pattern.front().is_array()) for (auto& item : value) follow_first_item(pattern.front(), item);
             else if (value.front().is_object() && pattern.front().is_object()) follow_first_item(pattern, value);
         }
-        field = *first;
-        field["value"] = std::move(value);
+        fields.push_back(first);
+        fields.back()["value"] = std::move(value);
     }
+    for (auto& field : own) fields.push_back(std::move(field));
 }
 
 static Json parse_utf8_source(const fs::path& support, std::string_view source, const std::string& language = "en") {
