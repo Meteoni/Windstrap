@@ -1,6 +1,7 @@
 """Run a generated app: tool mods, injected mods, both in one, combined modules, and Settings inside a module's tray menu.
 
 This shows real tray icons and Settings windows for about a minute. Injected mods only enter the test's own process.
+The timing checks run on a desktop of their own, where nobody sees their windows. --timing runs only those.
 """
 
 import argparse
@@ -10,10 +11,12 @@ import ctypes.wintypes as W
 import http.server
 import importlib.util
 import json
+import msvcrt
 import os
 import pathlib
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -603,12 +606,148 @@ def verify_symbols(kit, artifacts):
         server.shutdown()
 
 
+class StartupInfo(C.Structure):
+    _fields_ = [("size", W.DWORD), ("reserved", W.LPWSTR), ("desktop", W.LPWSTR), ("title", W.LPWSTR), ("place", W.DWORD * 7), ("flags", W.DWORD),
+                ("show", W.WORD), ("reserved_size", W.WORD), ("reserved_data", C.c_void_p), ("handles", C.c_void_p * 3)]
+
+
+class ProcessInfo(C.Structure):
+    _fields_ = [("process", C.c_void_p), ("thread", C.c_void_p), ("pid", W.DWORD), ("thread_id", W.DWORD)]
+
+
+def run_unseen(command, log, limit):
+    """Run a command on a desktop of its own, so that nothing it opens shows or takes the focus. Whatever it starts ends with it."""
+    user32.CreateDesktopW.restype = kernel32.CreateJobObjectW.restype = C.c_void_p
+    name = f"windstrap-test-{os.getpid()}"
+    desktop = C.c_void_p(user32.CreateDesktopW(name, None, None, 0, 0x10000000, None))
+    job = C.c_void_p(kernel32.CreateJobObjectW(None, None))
+    limits = (C.c_byte * 144)()  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+    C.c_uint32.from_buffer(limits, 16).value = 0x2000  # End everything in the job when its handle is closed.
+    assert desktop and job and kernel32.SetInformationJobObject(job, 9, limits, len(limits)), C.WinError(C.get_last_error())
+    with open(log, "w+b") as output, open(os.devnull, "rb") as nothing:
+        handles = [msvcrt.get_osfhandle(file.fileno()) for file in (nothing, output, output)]
+        for handle in handles:
+            os.set_handle_inheritable(handle, True)
+        startup = StartupInfo(size=C.sizeof(StartupInfo), desktop=name, flags=0x100, handles=(C.c_void_p * 3)(*handles))
+        child, line = ProcessInfo(), C.create_unicode_buffer(subprocess.list2cmdline(map(str, command)))
+        try:
+            # Suspended until it is in the job, and without a console window.
+            assert kernel32.CreateProcessW(None, line, None, None, True, 0x08000004, None, None, C.byref(startup), C.byref(child)), C.WinError(C.get_last_error())
+            process, code = C.c_void_p(child.process), W.DWORD(1)
+            assert kernel32.AssignProcessToJobObject(job, process), C.WinError(C.get_last_error())
+            kernel32.ResumeThread(C.c_void_p(child.thread))
+            if not kernel32.WaitForSingleObject(process, limit * 1000):
+                kernel32.GetExitCodeProcess(process, C.byref(code))
+            else:
+                output.write(b"\nStopped, because it took too long\n")
+        finally:
+            kernel32.CloseHandle(job)
+            user32.CloseDesktop(desktop)
+        output.seek(0)
+        return code.value, output.read().decode("utf-8", "replace")
+
+
+HYBRID, TOOL, INJECTED, OTHER = "timing-hybrid", "timing-tool", "timing-injected", "timing-other"
+
+
+class TimingApp(App):
+    """An app with a module of each kind, and the program that they enter."""
+
+    def __init__(self, bundle, target):
+        super().__init__(bundle, "Timing Test", "-tray-only")
+        self.target = target
+
+    def situation(self, module):
+        """What is saved, reported, and told to the engine, and which halves of the module really run."""
+        report, preferences = self.read(module, "controller.json"), self.data / module / "preferences.json"
+        saved = not preferences.exists() or json.loads(preferences.read_text(encoding="utf-8")).get("enabled", True)
+        ini = (self.data / "engine/Mods" / f"{module}.ini").read_text(encoding="utf-16")
+        inside = any(pathlib.Path(name).name.startswith(f"{module}_") for name in loaded(self.target.pid, self.data))
+        return {"saved": saved, "reported": report["state"], "detail": report["detail"], "told": "Disabled=0" in ini,
+                "inside": inside, "own": bool(report["pid"])}
+
+    def runs(self, module):
+        return self.situation(module) == {"saved": True, "reported": "running", "detail": "", "told": True,
+                                          "inside": module != TOOL, "own": module in (HYBRID, TOOL)}
+
+    def rests(self, module):
+        return self.situation(module) == {"saved": False, "reported": "stopped", "detail": "", "told": False, "inside": False, "own": False}
+
+    def wait(self, what, check, module, limit=12):
+        try:
+            until(what, lambda: check(module), limit)
+        except AssertionError as error:
+            raise AssertionError(f"{error}: {self.situation(module)}") from None
+
+    def pause(self):
+        for _ in range(2):
+            user32.PostMessageW(self.host, EXPLORER_CRASHED, 0, 0)
+
+
+def timing_resume(app):
+    app.apply(HYBRID, Delay=2000)
+    for delay in (0, 0.1, 1):
+        app.pause()
+        until("stopping", lambda: app.state(HYBRID) == "stopping")
+        time.sleep(delay)
+        assert app.ask(RESUME) == 1
+        app.wait(f"running after resuming {delay} s after the pause", app.runs, HYBRID)
+    app.apply(HYBRID, Delay=0)
+    passed("a hybrid mod that was still stopping when its pause ended runs again")
+
+
+TIMING = {name.removeprefix("timing_"): check for name, check in list(globals().items()) if name.startswith("timing_")}
+
+
+def verify_timing(kit, artifacts, names):
+    """Requests that overlap, or that come while something else goes wrong."""
+    fixture = (ROOT / "tests/fixtures/timing-hybrid.wh.cpp").read_text(encoding="utf-8")
+    sources = []
+    for module, unwanted in ((HYBRID, None), (TOOL, "windstrap-timing-target.exe"), (INJECTED, "windhawk-mod.exe"), (OTHER, "windhawk-mod.exe")):
+        text = "\n".join(line for line in fixture.split("\n") if not (unwanted and line.startswith("// @include") and line.endswith(unwanted)))
+        sources.append(artifacts / f"{module}.wh.cpp")
+        sources[-1].write_text(text.replace(HYBRID, module), encoding="utf-8")
+    bundle = pipeline.build(kit, artifacts, {
+        "version": 1, "appId": str(uuid.uuid4()), "name": "Timing Test", "output": str(artifacts / "app"),
+        "modules": [{"source": str(source)} for source in sources], "tray": {"icon": "never", "leftClick": "settings", "rightClick": "menu", "items": []}})
+    os.environ["WINDSTRAP_TIMING_OUTPUT"] = str(artifacts / "timing.txt")
+    executable = artifacts / "windstrap-timing-target.exe"
+    shutil.copy(pathlib.Path(os.environ["SystemRoot"]) / "System32/cmd.exe", executable)
+    target = subprocess.Popen([executable, "/k"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
+    app = TimingApp(bundle, target)
+    try:
+        for module in (HYBRID, TOOL, INJECTED, OTHER):
+            app.wait("first start", app.runs, module)
+        for name in names or TIMING:
+            TIMING[name](app)
+        assert app.ask(QUIT) == 1 and app.process.wait(15) == 0
+    finally:
+        if app.process.poll() is None:
+            app.process.kill()
+        target.kill()
+
+
+def verify_timing_unseen(kit, artifacts, names=()):
+    command = [sys.executable, "-X", "utf8", __file__, kit, "--on-this-desktop", artifacts, "--timing", *names]
+    code, output = run_unseen(command, artifacts / "timing.log", 300)
+    print(output, end="", flush=True)
+    assert code == 0, "The timing checks failed"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kit", nargs="?", type=pathlib.Path, default=ROOT / "dist" / "Windstrap")
-    kit = parser.parse_args().kit.resolve()
+    parser.add_argument("--timing", nargs="*", choices=TIMING, metavar="CHECK", help=f"run only the timing checks, or only some: {', '.join(TIMING)}")
+    parser.add_argument("--on-this-desktop", type=pathlib.Path, help=argparse.SUPPRESS)  # How the test starts itself.
+    options = parser.parse_args()
+    kit = options.kit.resolve()
+    if options.on_this_desktop:
+        return verify_timing(kit, options.on_this_desktop, options.timing)
     artifacts = pathlib.Path(tempfile.mkdtemp(prefix="windstrap-runtime-")).resolve()
     print(f"Test output: {artifacts}")
+    (artifacts / "timing").mkdir()
+    if options.timing is not None:
+        return verify_timing_unseen(kit, artifacts / "timing", options.timing)
     fixtures = ROOT / "tests" / "fixtures"
     project = {
         "version": 1, "appId": str(uuid.uuid4()), "name": "Runtime Test", "output": str(artifacts / "app"), "exportWindhawk": True,
@@ -620,6 +759,7 @@ def main():
     }
     two_apps = concurrent.futures.ThreadPoolExecutor().submit(verify_two_apps, kit, artifacts)
     symbols = concurrent.futures.ThreadPoolExecutor().submit(verify_symbols, kit, artifacts)
+    timing = concurrent.futures.ThreadPoolExecutor().submit(verify_timing_unseen, kit, artifacts / "timing")
     bundle = pipeline.build(kit, artifacts, project)
     catalog = json.loads((bundle / "app/resources/app-catalog.json").read_text(encoding="utf-8"))
     kinds = {module["id"]: (module["ownProcess"], bool(module["targets"])) for module in catalog["modules"]}
@@ -745,6 +885,7 @@ def main():
     verify_32_bit(artifacts, bundle)
     two_apps.result()
     symbols.result()
+    timing.result()
     print("All runtime checks passed")
 
 

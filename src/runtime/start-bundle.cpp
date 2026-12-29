@@ -715,6 +715,7 @@ struct TrayHost {
         if (action == HostAction::resume_engine) {
             engine_paused = false;
             last_crash = 0;
+            for (auto& module : modules) if (module.stopping && module.process) start(module); // Once its process has ended.
             apply_engine();
             start_processes();
             return 1;
