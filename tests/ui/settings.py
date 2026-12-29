@@ -3,7 +3,7 @@
 import json
 
 from .apps import MANY
-from .driver import equals, kernel32, runtime, stays, until, user32
+from .driver import C, equals, kernel32, pattern, runtime, stays, until, user32
 from .scenario import scenario
 
 
@@ -590,15 +590,16 @@ def step_numbers(run):
 
 @scenario("editors")
 def pick_a_color(run):
-    """The color picker starts with the color in the box, and Escape keeps what the box says."""
+    """The color picker starts with the color in the box, offers opacity only if the setting has it, and Escape keeps what the box says."""
     app = run.app("editors")
     window = app.open_settings()
-    picked = window.find("Edit", id="HexTextBox")
+    picked, opacity = window.find("Edit", id="HexTextBox"), window.find("Slider", id="AlphaSlider")
     for name, text, color in (("Rgb", "#123456", "#ABCDEF"), ("Argb", "#80123456", "#40ABCDEF")):
         box, choose = window.find("Edit", name), window.find("Button", "Choose color", inside=window.find("Group", name))
         box.set(text)
         choose.press()
         equals("the color in the picker", lambda: picked.value.upper(), text)
+        assert opacity.exists == (name == "Argb"), name
         window.front()
         window.keys("escape")
         until("a closed picker", lambda: not picked.exists)
@@ -1247,6 +1248,11 @@ def search(run):
     window.find("ListItem", "Settings").select()
     cleared()
     search_again()
+    text = as_text(window)
+    until("the whole text without a search box", lambda: not box.exists and "TextA:" in text.value and "TextK:" in text.value)
+    window.find("RadioButton", "Visual").select()
+    cleared()
+    search_again()
     app.request_settings("many")
     cleared()
     link.press()
@@ -1257,6 +1263,41 @@ def search(run):
         assert not box.exists
     go(window, "Home")
     until("no search box", lambda: not box.exists)
+
+
+@scenario("talk", "several")
+def text_of_a_combined_module(run):
+    """Each member's settings are a text of their own. The texts share the height of the page, and each only changes its member."""
+    app = run.app("talk")
+    window = app.open_settings("own")
+    window.find("RadioButton", "Text").select()
+    texts = {id: window.find("Edit", f"Settings of {id.title()} as YAML") for id in ("own", "guest", "other")}
+    until("a text for each member", lambda: all("Word: one" in text.value for text in texts.values()))
+    before = {id: app.saved(id) for id in texts}
+    texts["guest"].set("Word: mine\nSize: 8")
+    apply(window)
+    saves(app, "guest", Word="mine", Size=8)
+    equals("the status", lambda: status(window), "Guest: Settings saved.")
+    assert [app.saved(id) for id in ("own", "other")] == [before["own"], before["other"]]
+    texts["other"].set("Word: theirs")
+    window.find("RadioButton", "Visual").select()
+    words = window.find("Edit", "Word")
+    equals("the words", lambda: [box.CurrentName and pattern(box, "Value").CurrentValue for box in words.matches()], ["one", "mine", "theirs"])
+    assert app.saved("other") == before["other"]
+    app.stop()
+
+    # Two texts fit on the page of a maximized window. Its height is what the texts leave between them and above.
+    window = run.app("several").open_settings("second")
+    window.find("RadioButton", "Text").select()
+    first, second = (window.find("Edit", f"Settings of {name} as YAML") for name in ("First", "Second"))
+    place = lambda control: control.area[1::2]
+    height = lambda control: place(control)[1] - place(control)[0]
+    until("the texts", lambda: first.exists and second.exists)
+    small = height(first)
+    user32.ShowWindowAsync(C.c_void_p(window.handle), 3)
+    until("texts that have grown", lambda: height(first) > small)
+    page = window.find(id="SettingsScroll")
+    until("two texts of the same height that end where the page ends", lambda: abs(height(first) - height(second)) <= 1 and abs(place(second)[1] - place(page)[1]) <= 12)
 
 
 @scenario("forms")

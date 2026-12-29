@@ -505,6 +505,7 @@ def mistakes_in_json_and_yaml(run):
     window.find("ListItem", "Settings").select()
     yaml = as_text(window)
     whole, shown = yaml.value, lambda name: window.find("RadioButton", name).selected
+    marked = lambda: yaml.read("selection", lambda element: yaml.need(element, "Text").GetSelection().GetElement(0).GetText(-1))
     for text, message in (('Color: blue\nSize: "x', "YAML line "), ("Color: blue\nNope: 1", "Unknown or duplicate setting Nope"),
                           ("Color: blue\nSize: big", "Size expects an integer"), ("Color: blue\nSlide: 500", "Slide expects an integer between 0 and 100")):
         for leave in (lambda: apply(window), window.find("RadioButton", "Visual").select):
@@ -515,6 +516,7 @@ def mistakes_in_json_and_yaml(run):
             until(f"the message {message!r}", lambda: status(window).startswith(message))
             until("the settings as text", lambda: shown("Text") and not shown("Visual"))
             assert yaml.value.splitlines() == text.splitlines() and app.saved("editors") == before
+            equals("the selected line", marked, text.splitlines()[1])
     # The text is also kept on the way to Advanced and back.
     advanced(window)
     window.find("ListItem", "Settings").select()
