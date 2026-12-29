@@ -1286,3 +1286,132 @@ def marks(run):
     equals("the mark", lambda: (help("Failing"), help("Two")), (failed, ""))
     page(bundler, "Two").expand(False)
     equals("the mark of the closed combined module", lambda: help("Two"), failed)
+
+
+@scenario()
+def names(run):
+    """The title and the sidebar follow a module's name while it is typed. Without one, it has the mod's name."""
+    bundler = run.bundler(three_mods(run, "Naming", groups=[{"id": "group:pair", "name": "Pair", "modules": ["first", "second"]}]))
+    window, box, title = bundler.window, bundler.find("Edit", "Name"), lambda: bundler.find("Text", id="PageTitle").name
+    third = lambda: bundler.project()["modules"][2].get("name")
+    pair = lambda: bundler.project()["groups"][0].get("name")
+    for start, saved, others, default, emptied in (("Third", third, ["Pair", "First", "Second", None], "Third", None), ("Pair", pair, [None, "First", "Second", "Third"], "Combined module", "")):
+        shown = lambda name: [entry or name for entry in others]
+        bundler.go(start)
+        page(bundler, "Pair").expand()  # Opening its page can close it.
+        window.replace(box, "New")
+        for text in ("New", "New name"):
+            equals("the title", title, text)
+            equals("the sidebar", lambda: entries(bundler), shown(text))
+            equals("the name in the project", saved, text)
+            if text == "New":
+                window.type(" name")
+        assert box.focused
+        window.keys("ctrl+a", "delete")
+        equals("the title", title, default)
+        equals("the sidebar", lambda: entries(bundler), shown(default))
+        equals("the name in the project", saved, emptied)
+
+
+@scenario()
+def settings_preview(run):
+    """The preview shows the defaults and can be opened and closed, but not edited."""
+    settings = groups("A") + "- Color: red\n  $name: Color\n- On: true\n  $name: On\n- Words: [one, two]\n  $name: Words\n"
+    bundler = run.bundler(run.project("Preview", modules=[{"source": str(mod(run.folder, "previewed", "Previewed", settings))}]))
+    window, before = bundler.window, bundler.file.read_bytes()
+    bundler.go("Previewed")
+    color, on, inner = bundler.find("Edit", "Color"), bundler.find("Button", "On"), bundler.find("Edit", "Text A")
+    assert color.value == "red" and on.on and not color.enabled and not on.enabled
+    group = bundler.find("Button", "Group A")
+    opened = group.expanded
+    for state in (not opened, opened, True):
+        group.expand(state)
+        equals("the group", lambda: inner.exists, state)
+    assert inner.value == "first" and not inner.enabled and not bundler.find("Button", "Switch A").enabled
+    words = bundler.find("Button", "Words")
+    words.expand()
+    until("the list", lambda: bundler.find("Edit", "Item 2").exists)
+    assert [bundler.find("Edit", f"Item {number}").value for number in (1, 2)] == ["one", "two"] and not bundler.find("Edit", "Item 1").enabled
+    assert not bundler.find("Button", "Add item").exists and not bundler.find("Button", "Clear list").exists
+    data = run.copied / "data"
+    assert bundler.file.read_bytes() == before and not list(data.rglob("sections.json")) and not list(data.rglob("settings.json"))
+
+
+def look(window, left, top, right, bottom):
+    """The pixels of a part of a window. Each has blue, green, and red."""
+    frame = W.RECT()
+    user32.GetWindowRect(C.c_void_p(window.handle), C.byref(frame))
+    width, height, pixels = picture(window.handle)
+    scale = width / (frame.right - frame.left)  # The picture is in real pixels.
+    at = lambda x, y: (int((y - frame.top) * scale) * width + int((x - frame.left) * scale)) * 4
+    return [tuple(pixels[at(x, y):at(x, y) + 3]) for y in range(int(top), int(bottom)) for x in range(int(left), int(right))]
+
+
+@scenario()
+def icon_picker(run):
+    """Icons are found by name, other words, and code, and the chosen one or an imported image is shown everywhere and saved."""
+    folder = run.folder / "module-icons"
+    pictures(folder)
+    bundler = run.bundler(three_mods(run, "Icons", groups=[{"id": "group:pair", "name": "Pair", "modules": ["first", "second"]}]))
+    window, search = bundler.window, bundler.find("Edit", "Search icons")
+    icon = lambda name: bundler.find("ListItem", name, inside=bundler.find("List", "Fluent icons"))
+    red = lambda pixels: sum(p[2] > 200 and p[0] < 60 and p[1] < 60 for p in pixels)
+
+    def picker():
+        if not search.exists:
+            bundler.find("Button", "Choose module icon").press()
+        until("the picker", lambda: search.exists)
+
+    def samples():
+        """The icon in the picker, and its light and dark samples."""
+        left, _, right, top = search.area
+        return look(window, left, top + 6, left + 20, top + 40), look(window, right - 65, top + 6, right - 35, top + 40), look(window, right - 30, top + 6, right, top + 40)
+
+    def places(name):
+        """The icon in the sidebar and on the page."""
+        left, top, _, bottom = page(bundler, name).area
+        x, y, _, end = bundler.find("Button", "Choose module icon").area
+        return look(window, left, top, left + 40, bottom), look(window, x - 220, y, x, end)
+
+    entry = lambda name: bundler.project()["groups"][0] if name == "Pair" else bundler.project()["modules"][2]
+    for name in ("Third", "Pair"):
+        bundler.go(name)
+        picker()
+        window.shows("36 common icons")
+        original, before = places(name), samples()
+        for text, count, wanted in (("volume", None, "Volume"), ("gear options", None, "Settings"), ("E74F", 1, "Mute"), ("U+E74F", 1, "Mute")):
+            search.set(text)
+            until(f"{wanted} for {text}", lambda: icon(wanted).exists and any(shown.endswith(" results") for shown in window.texts()))
+            assert not count or f"{count} results" in window.texts(), window.texts()
+        search.set("no such icon")
+        window.shows("No icons match your search.")
+        window.shows("0 results")
+        bundler.find("Hyperlink", "Browse all").press()
+        bundler.find("Hyperlink", "Show common").press()
+        window.shows("36 common icons")
+        assert bundler.find("Hyperlink", "Browse all").exists and search.value == ""
+
+        icon("Volume").select()
+        equals("the icon in the project", lambda: entry(name).get("glyph"), "\ue767")
+        until("the icon in the picker", lambda: all(now != then for now, then in zip(samples(), before)))
+        until("the icon in the window", lambda: all(now != then for now, then in zip(places(name), original)))
+        window.shows("Volume")
+        bundler.find("Button", "Import module image").press_and_go_on()
+        bundler.pick(folder / "red.svg")
+        window.front()
+        equals("the image in the project", lambda: (entry(name).get("icon"), "glyph" in entry(name)), (str(folder / "red.svg"), False))
+        until("the image in the window", lambda: all(red(part) > 100 for part in places(name)))
+        picker()
+        until("the image in the picker", lambda: all(red(part) > 100 for part in samples()))
+        bundler.find("Button", "Import module image").press_and_go_on()
+        bundler.pick(folder / "damaged.png")
+        window.front()
+        window.shows("Could not open damaged.png.")
+        assert entry(name)["icon"] == str(folder / "red.svg")
+        picker()
+        bundler.find("Button", "Reset module icon").press()
+        until("no icon in the project", lambda: not {"icon", "glyph"} & set(entry(name)))
+        until("the default icon", lambda: not any(red(part) for part in places(name)))
+        window.shows("Default")
+        window.keys("escape")
+        until("a closed picker", lambda: not search.exists)
