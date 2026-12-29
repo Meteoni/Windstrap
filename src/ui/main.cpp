@@ -10,7 +10,7 @@ void show_application();
 void startup_trace(std::string_view message) {
     if (!GetEnvironmentVariableW(L"WINDHAWK_KIT_STARTUP_LOG", nullptr, 0)) return;
     try {
-        auto data = executable_directory().parent_path().parent_path() / L"data";
+        auto data = app_folder() / L"data";
         fs::create_directories(data);
         std::ofstream stream(data / L"winui-startup.log", std::ios::app | std::ios::binary);
         stream << message << '\n';

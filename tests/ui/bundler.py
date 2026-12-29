@@ -753,7 +753,7 @@ def bundle_a_running_app(run):
     bundle(bundler)
     app = started_app(run, bundler)
     until("the module", lambda: app.state("busy") == "running", 10)
-    executable = lambda: (output / "app/resources/app-catalog.json").stat().st_mtime_ns
+    executable = lambda: pipeline.app_folder(output).name
     first = executable()
     start_build(bundler)
     window.shows("The app is running.", 20)

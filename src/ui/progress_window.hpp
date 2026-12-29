@@ -18,7 +18,7 @@ class ProgressWindow {
         bool refused = false; // The last attempt to restart it failed.
     };
     Window window;
-    fs::path root = executable_directory().parent_path(), state = root.parent_path() / L"data";
+    fs::path root = executable_directory().parent_path(), state = app_folder() / L"data";
     Json catalog = load_json(root / L"resources/app-catalog.json");
     HWND handle{}, host{};
     std::vector<Row> rows;
@@ -99,7 +99,7 @@ class ProgressWindow {
 
 public:
     ProgressWindow() {
-        host = FindWindowW(host_window_class, portable_host_key(root.parent_path()).c_str());
+        host = FindWindowW(host_window_class, portable_host_key(app_folder()).c_str());
         const auto name = label(catalog.at("name").get<std::string>());
         window.Title(name);
         handle = hwnd(window);

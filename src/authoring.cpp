@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "authoring.hpp"
+#include "builds.hpp"
 #include "host_ipc.hpp"
 #include "process.hpp"
 #include "settings_model.hpp"
@@ -409,8 +410,8 @@ static std::wstring icon_type(const fs::path& icon) {
     throw std::runtime_error("Icons must be SVG, PNG, or ICO files");
 }
 
-// Write an Explorer icon into the selected launcher template.
-static void brand_icon(const fs::path& application, const fs::path& icon, std::string_view manifest = {}, int retries = 40) {
+// Write an Explorer icon into the selected launcher template, and into the app's program also which build it belongs to.
+static void brand_icon(const fs::path& application, const fs::path& icon, std::string_view manifest = {}, std::string_view build = {}, int retries = 40) {
     const auto bytes = read_file(icon);
     auto word = [&](size_t offset) { WORD value; memcpy(&value, &bytes[offset], 2); return value; };
     auto dword = [&](size_t offset) { DWORD value; memcpy(&value, &bytes[offset], 4); return value; };
@@ -436,6 +437,8 @@ static void brand_icon(const fs::path& application, const fs::path& icon, std::s
         }
         if (!manifest.empty() && !UpdateResourceW(update, MAKEINTRESOURCEW(24), MAKEINTRESOURCEW(1), 0,
                 const_cast<char*>(manifest.data()), static_cast<DWORD>(manifest.size()))) win_error("Write tray host privilege manifest");
+        if (!build.empty() && !UpdateResourceW(update, MAKEINTRESOURCEW(10), MAKEINTRESOURCEW(build_resource), 0,
+                const_cast<char*>(build.data()), static_cast<DWORD>(build.size()))) win_error("Write the app's build");
     } catch (...) {
         EndUpdateResourceW(update, TRUE);
         throw;
@@ -445,7 +448,7 @@ static void brand_icon(const fs::path& application, const fs::path& icon, std::s
     // Another program, such as an antivirus, can still be reading the copied file.
     if (!retries || (error != ERROR_OPEN_FAILED && error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED)) win_error("Cannot write the app's icon", error);
     Sleep(50);
-    brand_icon(application, icon, manifest, retries - 1);
+    brand_icon(application, icon, manifest, build, retries - 1);
 }
 
 bool kit::valid_app_name(const std::string& name) {
@@ -462,41 +465,73 @@ static fs::path output_folder(const Json& project, const fs::path& project_direc
     auto output = fs::absolute(project_directory / wide(project.at("output").get<std::string>())).lexically_normal();
     if (output != output.root_path() && !output.has_filename()) output = output.parent_path();
     if (output == output.root_path()) throw std::runtime_error("Choose a folder below the drive root.");
-    // The linker replaces each % in the folder that it works in with a random character. From about 215 characters on, nothing in the app works.
+    // The linker replaces each % in the folder that it works in with a random character. From about 200 characters on, nothing in the app works.
     if (output.parent_path().native().find(L'%') != std::wstring::npos) throw std::runtime_error("Choose a folder that isn't inside one with % in its name. The compiler can't write there.");
-    if (output.native().size() > 214) throw std::runtime_error("Choose a folder with a shorter path. The app wouldn't work there.");
+    if (output.native().size() > 198) throw std::runtime_error("Choose a folder with a shorter path. The app wouldn't work there.");
     return output;
 }
 static fs::path export_folder(const fs::path& output) { return output.parent_path() / (output.filename().wstring() + L" Windhawk"); }
 
-// The names only depend on the app and its output, so a later build finds what an interrupted one left behind.
+// The name only depends on the app and its output, so a later build finds what an interrupted one left behind.
 static fs::path work_folder(const fs::path& output, const std::string& app_id) { return output.parent_path() / (L".windstrap-" + wide(app_id)); }
-static fs::path backup_folder(const fs::path& folder, const std::string& app_id) {
-    return work_folder(folder, app_id).wstring() + L"-old-" + folder.filename().wstring();
-}
 
-static constexpr auto app_catalog = L"app/resources/app-catalog.json", export_catalog = L"build-identity.json";
+static constexpr auto export_catalog = L"build-identity.json";
 
-// The identity of the app's earlier build in a folder, or nothing if the folder is empty. Anything else in it is an error.
-static Json previous_build(const fs::path& folder, const fs::path& catalog, const std::string& app_id) {
-    if (!fs::exists(folder)) return Json::object();
+static bool has_files(const fs::path& folder) {
+    if (!fs::exists(folder)) return false;
     if ((GetFileAttributesW(folder.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT) || !fs::is_directory(folder)) {
         throw std::runtime_error("Choose a regular folder: " + utf8(folder.wstring()));
     }
-    if (fs::is_empty(folder)) return Json::object();
-    Json previous;
-    try { previous = load_json(folder / catalog); } catch (const Json::exception&) {}
-    if (!previous.is_object() || previous.value("appId", "") != app_id) {
-        throw std::runtime_error("This folder already has other files: " + utf8(folder.wstring()));
-    }
-    return previous;
+    return !fs::is_empty(folder);
+}
+// What is in a folder from before. Anything that isn't from this app is an error.
+static std::vector<Build> earlier_builds(const fs::path& output, const std::string& app_id) {
+    if (!has_files(output)) return {};
+    auto found = builds(output, app_id);
+    if (found.empty()) throw std::runtime_error("This folder already has other files: " + utf8(output.wstring()));
+    return found;
+}
+static Json earlier_export(const fs::path& folder, const std::string& app_id) {
+    if (!has_files(folder)) return Json::array();
+    Json identity;
+    try { identity = load_json(folder / export_catalog); } catch (const Json::exception&) {}
+    if (!identity.is_object() || identity.value("appId", "") != app_id) throw std::runtime_error("This folder already has other files: " + utf8(folder.wstring()));
+    return identity.at("inventory");
 }
 
-static void move_folder(const fs::path& from, const fs::path& to) {
+// The time in UTC, so that builds from anywhere sort. A clock that is behind doesn't make a build older than one that is there.
+static std::wstring next_build(const std::vector<Build>& earlier) {
+    SYSTEMTIME now;
+    GetSystemTime(&now);
+    wchar_t name[16];
+    swprintf(name, ARRAYSIZE(name), L"%04d%02d%02d-%02d%02d%02d", now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond);
+    if (earlier.empty() || earlier.back().name < name) return name;
+    auto digits = earlier.back().name;
+    digits.erase(8, 1);
+    return std::to_wstring(std::stoull(digits) + 1).insert(8, L"-");
+}
+
+// The files in a folder by the names that they get in the output, beginning with the catalog, which will list them.
+static Json inventory(const fs::path& from, const fs::path& to, const fs::path& catalog) {
+    auto files = Json::array({utf8((to / catalog).generic_wstring())});
+    for (const auto& entry : fs::recursive_directory_iterator(from)) {
+        if (entry.is_regular_file()) files.push_back(utf8((to / entry.path().lexically_relative(from)).generic_wstring()));
+    }
+    return files;
+}
+static void check_overwriting(const fs::path& folder, const Json& files, const Json& earlier) {
+    for (const auto& file : files) if (fs::exists(folder / wide(file.get<std::string>())) && std::ranges::find(earlier, file) == earlier.end()) {
+        throw std::runtime_error("Bundle would overwrite your file: " + file.get<std::string>());
+    }
+}
+
+static void move_into_place(const fs::path& from, const fs::path& to, DWORD flags = 0) {
     for (int attempt = 0;; ++attempt) {
-        if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH)) return;
+        if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH | flags)) return;
         DWORD error = GetLastError();
-        if (attempt == 60 || (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION)) win_error("Cannot replace the app's folder. Close programs that use files in it", error);
+        if (attempt == 60 || (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION)) {
+            win_error(("Cannot write " + utf8(to.wstring()) + ". Close programs that use it").c_str(), error);
+        }
         Sleep(100);
     }
 }
@@ -524,25 +559,16 @@ static bool output_running(const fs::path& output) {
 }
 
 std::string kit::output_problem(const Json& project, const fs::path& project_directory) {
-    try { previous_build(output_folder(project, project_directory), app_catalog, project.value("appId", "")); }
+    try { earlier_builds(output_folder(project, project_directory), project.value("appId", "")); }
     catch (const std::exception& error) { return error.what(); }
     return {};
 }
 
-void kit::recover_output(const Json& project, const fs::path& project_directory) {
+void kit::remove_leftovers(const Json& project, const fs::path& project_directory) {
     const auto app_id = checked_app_id(project);
-    const auto output = output_folder(project, project_directory);
     BuildLock lock(app_id);
     if (!lock.held) return;
-    for (const auto& [folder, catalog] : {std::pair{output, app_catalog}, std::pair{export_folder(output), export_catalog}}) {
-        const auto backup = backup_folder(folder, app_id);
-        if (!fs::exists(backup)) continue;
-        // The new build only takes the folder's name once it holds everything, so the old one is no longer needed then.
-        if (!previous_build(folder, catalog, app_id).empty()) { remove_folder(backup); continue; }
-        if (fs::exists(folder)) fs::remove(folder);
-        move_folder(backup, folder);
-    }
-    if (const auto work = work_folder(output, app_id); fs::exists(work)) remove_folder(work);
+    if (const auto work = work_folder(output_folder(project, project_directory), app_id); fs::exists(work)) remove_folder(work);
 }
 
 void kit::quit_output(const Json& project, const fs::path& project_directory, HANDLE cancel) {
@@ -575,19 +601,13 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
     auto diagnostics = data / L"build-logs" / wide(app_id);
     BuildLock lock(app_id);
     if (!lock.held) throw std::runtime_error("A build for this app is already running");
-    recover_output(project, project_directory);
+    remove_leftovers(project, project_directory);
     if (output_running(output)) throw AppRunning();
     fs::create_directories(diagnostics);
-    struct Publication {
-        fs::path from, to, backup, catalog;
-        bool backed_up = false, published = false;
-    };
-    std::vector<Publication> publications{{stage, output, backup_folder(output, app_id), app_catalog}};
-    if (export_windhawk) {
-        const auto folder = export_folder(output);
-        publications.push_back({export_stage, folder, backup_folder(folder, app_id), export_catalog});
-    }
-    for (const auto& publication : publications) previous_build(publication.to, publication.catalog, app_id);
+    const auto earlier = earlier_builds(output, app_id);
+    const auto build = next_build(earlier);
+    const auto exported = export_folder(output);
+    const auto earlier_exported = export_windhawk ? earlier_export(exported, app_id) : Json::array();
 
     // Read every source and check what refers to the mods first, so mistakes show up before anything is compiled.
     struct Source { fs::path input, log; std::string filename, text; Json parsed; std::vector<Architecture> targets; };
@@ -661,7 +681,7 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
             + privilege + R"(" uiAccess="false"/></requestedPrivileges></security></trustInfo>)"
             R"(<compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1"><application><supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/></application></compatibility>)"
             R"(<application xmlns="urn:schemas-microsoft-com:asm.v3"><windowsSettings><dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness></windowsSettings></application></assembly>)";
-        brand_icon(stage / filename, app_icon, host_manifest);
+        brand_icon(stage / filename, app_icon, host_manifest, utf8(build));
         if (!icon.empty()) brand_icon(ui / filename, app_icon);
         fs::create_directories(payload / L"runtime");
         fs::create_directories(payload / L"modules");
@@ -831,66 +851,51 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
         }
         fs::copy_file(kit_directory / L"engine/1/engine.ini", payload / L"engine/1/engine.ini");
         if (fs::is_directory(kit_directory / L"licenses")) fs::copy(kit_directory / L"licenses", payload / L"licenses", fs::copy_options::recursive);
-        for (const auto& publication : publications) {
-            auto identity = catalog;
-            auto& inventory = identity["inventory"] = Json::array({utf8(publication.catalog.generic_wstring())});
-            for (const auto& entry : fs::recursive_directory_iterator(publication.from)) {
-                if (entry.is_regular_file()) inventory.push_back(utf8(entry.path().lexically_relative(publication.from).generic_wstring()));
-            }
-            save_json(publication.from / publication.catalog, identity);
-        }
+        auto identity = catalog;
+        catalog["inventory"] = inventory(payload, fs::path(L"app") / build, app_catalog);
+        catalog["inventory"].push_back(utf8(filename));
+        save_json(payload / app_catalog, catalog);
         checkpoint();
         progress(L"Publishing bundle…");
-        // Keep the app closed while its portable data is being carried forward.
+        // Keep the app closed while its program is replaced.
         Handle publish_guard(CreateMutexW(nullptr, FALSE, (L"Local\\" + portable_host_key(output)).c_str()));
         auto publish_error = GetLastError();
         if (publish_error == ERROR_ALREADY_EXISTS || (!publish_guard && publish_error == ERROR_ACCESS_DENIED)) throw AppRunning();
         if (!publish_guard) win_error("Protect the output while publishing", publish_error);
+        Json known = Json::array();
+        for (const auto& before : earlier) for (const auto& file : before.catalog.at("inventory")) known.push_back(file);
+        check_overwriting(output, catalog["inventory"], known);
+        if (export_windhawk) {
+            const auto files = inventory(export_stage, {}, export_catalog);
+            check_overwriting(exported, files, earlier_exported);
+            fs::create_directories(exported);
+            // List the earlier files as well until all is done, so that the next build knows them if this one is interrupted.
+            identity["inventory"] = files;
+            for (const auto& file : earlier_exported) identity["inventory"].push_back(file);
+            save_json(exported / export_catalog, identity);
+            for (size_t index = 1; index < files.size(); ++index) {
+                const auto file = wide(files[index].get<std::string>());
+                fs::create_directories((exported / file).parent_path());
+                move_into_place(export_stage / file, exported / file, MOVEFILE_REPLACE_EXISTING);
+            }
+            if (remove_files(exported, earlier_exported, files)) {
+                identity["inventory"] = files;
+                save_json(exported / export_catalog, identity);
+            }
+        }
+        // The app stays the earlier build until its program is replaced.
+        const auto internal = output / L"app";
         try {
-            for (auto& publication : publications) {
-                if (!fs::exists(publication.to)) continue;
-                move_folder(publication.to, publication.backup);
-                publication.backed_up = true;
-                const auto prior = previous_build(publication.backup, publication.catalog, app_id);
-                if (prior.empty()) continue;
-                std::set<std::wstring> owned;
-                for (const auto& file : prior.at("inventory")) owned.insert(wide(file.get<std::string>()));
-                std::set<std::wstring> owned_directories;
-                for (const auto& file : owned) {
-                    for (auto parent = fs::path(file).parent_path(); !parent.empty() && parent != parent.root_path(); parent = parent.parent_path()) {
-                        owned_directories.insert(parent.generic_wstring());
-                    }
-                }
-                for (const auto& entry : fs::recursive_directory_iterator(publication.backup)) {
-                    const auto relative = entry.path().lexically_relative(publication.backup);
-                    const auto destination = publication.from / relative;
-                    auto attributes = GetFileAttributesW(entry.path().c_str());
-                    if (attributes == INVALID_FILE_ATTRIBUTES) win_error("Read existing output file attributes");
-                    if (attributes & FILE_ATTRIBUTE_REPARSE_POINT) {
-                        throw std::runtime_error("Cannot safely republish with a link in the output folder: " + utf8(relative.wstring()));
-                    }
-                    if (entry.is_directory()) {
-                        if (!owned_directories.contains(relative.generic_wstring())) fs::create_directories(destination);
-                    }
-                    else if (!owned.contains(relative.generic_wstring())) {
-                        if (fs::exists(destination)) throw std::runtime_error("Bundle would overwrite your file: " + utf8(relative.wstring()));
-                        fs::create_directories(destination.parent_path());
-                        fs::copy_file(entry.path(), destination);
-                    }
-                }
-            }
-            for (auto& publication : publications) {
-                move_folder(publication.from, publication.to);
-                publication.published = true;
-            }
+            fs::create_directories(internal);
+            move_into_place(payload, internal / build);
+            move_into_place(stage / filename, output / filename, MOVEFILE_REPLACE_EXISTING);
         } catch (...) {
-            for (auto publication = publications.rbegin(); publication != publications.rend(); ++publication) {
-                if (publication->published) move_folder(publication->to, publication->from);
-                if (publication->backed_up) move_folder(publication->backup, publication->to);
-            }
+            std::error_code ignored;
+            remove_folder(internal / build);
+            for (const auto& empty : {internal, output}) fs::remove(empty, ignored); // Fails if there is anything else.
             throw;
         }
-        for (const auto& publication : publications) if (publication.backed_up) remove_folder(publication.backup);
+        for (const auto& before : earlier) remove_files(output, before.catalog.at("inventory"), catalog["inventory"]);
         remove_folder(scratch);
     } catch (...) {
         remove_folder(scratch);

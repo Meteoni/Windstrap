@@ -133,6 +133,8 @@ public:
                 for (int attempt = 0; !MoveFileExW(temporary.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING); ++attempt) {
                     DWORD error = GetLastError();
                     if (attempt == 40 || (error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED)) win_error("Install the module", error);
+                    // A DLL that a program still has loaded can't be replaced, but it can be renamed. `clean` removes it once it's free.
+                    if (attempt == 4) MoveFileExW(destination.c_str(), (destination.wstring() + L'.' + std::to_wstring(GetTickCount64())).c_str(), 0);
                     Sleep(50); // An antivirus may be reading the new file.
                 }
             };

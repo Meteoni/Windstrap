@@ -62,7 +62,7 @@ class Run:
         """
         bundle, title = self.bundles[name]
         data = bundle / "data"
-        resources = bundle / "app" / "resources"
+        resources = driver.pipeline.app_folder(bundle) / "resources"
         written = resources / "app-catalog.json"
         original = resources / "app-catalog.original.json"
         if not original.exists():

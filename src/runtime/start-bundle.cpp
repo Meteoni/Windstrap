@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+#include "../builds.hpp"
 #include "../host_ipc.hpp"
 #include "../process.hpp"
 #include "../settings_model.hpp"
@@ -12,6 +13,11 @@
 #include <utility>
 
 using namespace kit;
+
+static std::wstring build_name() {
+    const auto found = FindResourceW(nullptr, MAKEINTRESOURCEW(build_resource), MAKEINTRESOURCEW(10));
+    return found ? wide({static_cast<const char*>(LockResource(LoadResource(nullptr, found))), SizeofResource(nullptr, found)}) : L"";
+}
 
 static Json load_catalog(const fs::path& path) {
     try { return Json::parse(read_file(path)); }
@@ -87,9 +93,10 @@ struct TrayHost {
     };
 
     fs::path folder = fs::canonical(executable_directory()); // The engine compares full paths.
-    fs::path app = folder / L"app";
+    const std::wstring build = build_name();
+    fs::path app = folder / L"app" / build;
     fs::path state = folder / L"data";
-    Json catalog = load_catalog(app / L"resources/app-catalog.json");
+    Json catalog = load_catalog(app / app_catalog);
     std::wstring instance_key = portable_host_key(folder);
     std::wstring name = wide(catalog.at("name").get<std::string>());
     Json tray = tray_definition(catalog, catalog.at("modules"));
@@ -227,6 +234,7 @@ struct TrayHost {
             engine_files.merge(std::set(module.target.files));
         }
         groups = catalog.value("groups", Json::array());
+        remove_earlier_builds(catalog.value("appId", ""));
         catalog = Json();
         if (engine) {
             engine->clean(engine_files);
@@ -243,6 +251,19 @@ struct TrayHost {
             DispatchMessageW(&event);
         }
         return 0;
+    }
+
+    // What an update has replaced. Files that another program still uses go at a later start.
+    void remove_earlier_builds(const std::string& app_id) const {
+        std::thread([folder = folder, build = build, app_id] {
+            try {
+                const auto all = builds(folder, app_id);
+                const auto current = std::ranges::find(all, build, &Build::name);
+                if (current != all.end()) for (auto earlier = all.begin(); earlier != current; ++earlier) {
+                    remove_files(folder, earlier->catalog.at("inventory"), current->catalog.at("inventory"));
+                }
+            } catch (const std::exception&) {}
+        }).detach();
     }
 
     void install(Module& module, Json definition) {

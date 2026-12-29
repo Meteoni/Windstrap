@@ -267,8 +267,8 @@ struct SettingsWindow {
     SettingsWindow() : window(), catalog(load_json(root / L"resources/app-catalog.json")) {
         if (catalog.value("version", 0) != 1 || catalog.at("modules").empty()) throw std::runtime_error("Invalid app catalog");
         entries = app_entries(catalog);
-        auto key = portable_host_key(root.parent_path());
-        state = root.parent_path() / L"data";
+        auto key = portable_host_key(app_folder());
+        state = app_folder() / L"data";
         window_layout = WindowState(state / L"window.json");
         host = FindWindowW(host_window_class, key.c_str());
         if (!host) throw std::runtime_error("Open this app from the executable beside the app folder.");
@@ -811,7 +811,7 @@ struct SettingsWindow {
     void render();
     void render_home(StackPanel panel);
     struct StartupMode { Startup mode; std::wstring title; };
-    StartupTask startup_task() const { return {root.parent_path() / (wide(catalog.at("name").get<std::string>()) + L".exe"), state}; }
+    StartupTask startup_task() const { return {app_folder() / (wide(catalog.at("name").get<std::string>()) + L".exe"), state}; }
     std::vector<StartupMode> startup_modes() const;
     int32_t startup_mode() const;
     void set_startup(Startup mode);

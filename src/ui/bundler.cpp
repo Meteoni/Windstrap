@@ -334,7 +334,7 @@ struct BundlerWindow {
     void open_project(const fs::path& path) {
         auto loaded = load_json(path, new_project());
         for (const auto& module : loaded.at("modules")) module.at("source").get_ref<const std::string&>();
-        try { recover_output(loaded, path.parent_path()); } catch (const std::exception&) {} // Bundling reports what is wrong.
+        try { remove_leftovers(loaded, path.parent_path()); } catch (const std::exception&) {} // Bundling reports what is wrong.
         clear_notice();
         project = saved_project = std::move(loaded);
         project_path = path;

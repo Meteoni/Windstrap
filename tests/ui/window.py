@@ -1896,7 +1896,7 @@ def settings_program_by_itself(run):
     bundle, title = run.bundles["several"]
     run.app("several").stop()  # With its data
     until("the end of the app", lambda: not run.processes.running())
-    says_and_ends(run, bundle / "app" / "ui" / f"{title}.exe", "Open this app from the executable beside the app folder.")
+    says_and_ends(run, runtime.pipeline.app_folder(bundle) / "ui" / f"{title}.exe", "Open this app from the executable beside the app folder.")
 
 
 @scenario()

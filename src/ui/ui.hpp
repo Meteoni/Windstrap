@@ -32,6 +32,16 @@
 #include <memory>
 
 namespace kit::ui {
+// The folder with the app's program and `data`. The libraries of Windstrap itself aren't in a folder for each build.
+inline fs::path app_folder() {
+    const auto internal = executable_directory().parent_path().parent_path();
+#ifdef WINDSTRAP_BUNDLER
+    return internal;
+#else
+    return internal.parent_path();
+#endif
+}
+
 using namespace winrt;
 using namespace Microsoft::UI::Xaml;
 using namespace Microsoft::UI::Xaml::Controls;

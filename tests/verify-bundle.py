@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import pathlib
+import shutil
 import struct
 import subprocess
 import sys
@@ -43,6 +44,12 @@ def build(kit, artifacts, project, expected_failure=None, **environment):
     return pathlib.Path(project["output"])
 
 
+def app_folder(bundle):
+    """The folder of the app's only build."""
+    folder, = (bundle / "app").iterdir()
+    return folder
+
+
 def verify_source_encoding(kit, artifacts, example, fixture):
     cli = kit / "app" / "Bundle.exe"
     source_bytes = fixture.read_bytes()
@@ -58,7 +65,7 @@ def verify_source_encoding(kit, artifacts, example, fixture):
             project["modules"][0]["source"] = str(source)
             bundle = build(kit, artifacts, project)
             export = bundle.with_name(bundle.name + " Windhawk")
-            module = json.loads((bundle / "app/resources/app-catalog.json").read_text(encoding="utf-8"))["modules"][0]
+            module = json.loads((app_folder(bundle) / "resources/app-catalog.json").read_text(encoding="utf-8"))["modules"][0]
             exported_source = export / f'{module["id"]}.wh.cpp'
             assert exported_source.read_bytes() == source_bytes
             assert digest(exported_source) == module["sourceSha256"]
@@ -89,7 +96,7 @@ def verify_variants(kit, artifacts, sample_file, output_name):
         folder = f"{output_name}-administrator" if admin else output_name
         bundle = build(kit, artifacts, {**project, "administrator": admin, "exportWindhawk": True,
                                        "output": str(artifacts / folder)})
-        app = bundle / "app"
+        app = app_folder(bundle)
         export = bundle.with_name(bundle.name + " Windhawk")
         catalog = json.loads((app / "resources" / "app-catalog.json").read_text(encoding="utf-8"))
         variants.append((app, catalog))
@@ -126,10 +133,10 @@ def verify_combined(kit, artifacts):
         module["source"] = str((example.parent / module["source"]).resolve())
     project["modules"][0]["settingsLayout"], project["groups"][0]["settingsLayout"] = "single", "pages"
     bundle = build(kit, artifacts, project)
-    catalog_file = bundle / "app" / "resources" / "app-catalog.json"
-    catalog = json.loads(catalog_file.read_text(encoding="utf-8"))
+    read_catalog = lambda: json.loads((app_folder(bundle) / "resources/app-catalog.json").read_text(encoding="utf-8"))
+    catalog = read_catalog()
     assert catalog["groups"] == project["groups"] and catalog["tray"] == project["tray"]
-    assert {entry.name for entry in (bundle / "app/engine/1").iterdir()} == {"64", "engine.ini"}, "Tool mods only need the x64 engine"
+    assert {entry.name for entry in (app_folder(bundle) / "engine/1").iterdir()} == {"64", "engine.ini"}, "Tool mods only need the x64 engine"
     # A mod that uses Windstrap's API is built again without it for Windhawk.
     modules = {module["id"]: module for module in catalog["modules"]}
     assert [module.get("settingsLayout") for module in catalog["modules"]] == ["single"] + [None] * (len(modules) - 1)
@@ -139,7 +146,7 @@ def verify_combined(kit, artifacts):
 
     group = project["groups"][0]
     build(kit, artifacts, {**project, "groups": [{**group, "name": ""}], "backdrop": "missing.png"})
-    catalog = json.loads(catalog_file.read_text(encoding="utf-8"))
+    catalog = read_catalog()
     assert catalog["groups"][0]["name"] == "Combined module"
     assert "backdrop" not in catalog, "An app with a single entry has no Home page"
 
@@ -155,13 +162,13 @@ def verify_combined(kit, artifacts):
     before = digest(bundle / f'{project["name"]}.exe')
     # A project can't name the program that compiles it.
     build(kit, artifacts, {**separate, "backdrop": str(picture), "icon": str(red), "modules": with_icon, "compiler": sys.executable})
-    catalog = json.loads(catalog_file.read_text(encoding="utf-8"))
-    assert (bundle / "app" / catalog["backdrop"]).read_bytes() == picture.read_bytes()
-    assert (bundle / "app" / catalog["modules"][0]["icon"]).read_bytes() == module_icon.read_bytes()
+    catalog = read_catalog()
+    assert (app_folder(bundle) / catalog["backdrop"]).read_bytes() == picture.read_bytes()
+    assert (app_folder(bundle) / catalog["modules"][0]["icon"]).read_bytes() == module_icon.read_bytes()
     program = bundle / f'{project["name"]}.exe'
     assert digest(program) != before and ctypes.windll.shell32.ExtractIconExW(str(program), -1, None, None, 0) == 1
 
-    published = digest(catalog_file)
+    published = read_catalog()  # With the names of its files, which contain the build
     for change, expected in (
         ({"groups": [{**group, "modules": ["tray-menu"]}]}, "Combine at least two modules"),
         ({"groups": [{**group, "modules": ["tray-menu", "missing"]}]}, "Combined module is not included"),
@@ -182,22 +189,37 @@ def verify_combined(kit, artifacts):
         ({"output": str(artifacts / "100% mine" / "app")}, "with % in its name"),
     ):
         build(kit, artifacts, {**project, **change}, expected)
-        assert digest(catalog_file) == published
+        assert read_catalog() == published
     for compiler in (artifacts, sys.executable):
         build(kit, artifacts, project, "compiler was not found", WINDSTRAP_COMPILER=str(compiler))
-        assert digest(catalog_file) == published
+        assert read_catalog() == published
     print("Combined modules, Settings in a module's tray menu, and the Windhawk build of an API user passed")
 
-    # A build that ends abruptly while publishing leaves the earlier app under another name. The next one puts it back.
-    exported = bundle.with_name("combined Windhawk")
-    work = bundle.with_name(f'.windstrap-{project["appId"]}')
+    # A build that ends abruptly while publishing has at most added a folder, and the app doesn't use that yet.
+    work, unused = bundle.with_name(f'.windstrap-{project["appId"]}'), bundle / "app" / "29990101-000000"
     (work / "portable").mkdir(parents=True)
-    for folder in (bundle, exported):
-        folder.rename(bundle.with_name(f"{work.name}-old-{folder.name}"))
-    build(kit, artifacts, {**project, "icon": "missing.ico"}, "File not found")
-    assert digest(catalog_file) == published and (exported / "build-identity.json").is_file()
+    earlier = app_folder(bundle)
+    shutil.copytree(earlier, unused)
+    catalog = json.loads((unused / "resources/app-catalog.json").read_text(encoding="utf-8"))
+    catalog["inventory"] = [file.replace(earlier.name, unused.name) for file in catalog["inventory"]]
+    write_json(unused / "resources/app-catalog.json", catalog)
+    build(kit, artifacts, project)
+    assert app_folder(bundle).name == "29990101-000001", "A new build must be higher than any other"
     assert not list(artifacts.glob(".windstrap-*")), "Leftovers must be cleaned up"
-    print("An interrupted build was recovered")
+    print("An interrupted build was cleaned up")
+
+    # An app from before each build had its own folder.
+    current = app_folder(bundle)
+    for file in current.iterdir():
+        file.rename(bundle / "app" / file.name)
+    current.rmdir()
+    catalog_file = bundle / "app/resources/app-catalog.json"
+    catalog = json.loads(catalog_file.read_text(encoding="utf-8"))
+    catalog["inventory"] = [file.replace(f"{current.name}/", "") for file in catalog["inventory"]]
+    write_json(catalog_file, catalog)
+    build(kit, artifacts, project)
+    assert app_folder(bundle).name < current.name and program.is_file()
+    print("An app with the earlier layout was replaced")
 
 
 def verify_architectures(kit, artifacts):
@@ -218,17 +240,17 @@ def verify_architectures(kit, artifacts):
         source.write_text(probe.replace(header, header + f"// @architecture    {declared}\n") if declared else probe, encoding="utf-8")
         bundle = build(kit, folder, {"version": 1, "appId": str(uuid.uuid4()), "name": "Architectures", "output": str(folder / "app"),
                                      "arm64": arm64, "exportWindhawk": True, "modules": [{"source": str(source)}]})
-        module = json.loads((bundle / "app/resources/app-catalog.json").read_text(encoding="utf-8"))["modules"][0]
+        module = json.loads((app_folder(bundle) / "resources/app-catalog.json").read_text(encoding="utf-8"))["modules"][0]
         assert sorted(module["libraries"]) == sorted(expected), module["libraries"]
         assert module["ownProcess"] == (probe is hybrid) and module["targets"] == ([] if probe is unnamed else ["windstrap-probe-target.exe"]), module
         for name, expected_hash in module["libraries"].items():
-            files = [bundle / "app/modules" / ("" if name == "64" else name) / f"{module['id']}.dll", bundle / "app/engine/1" / name / "windhawk.dll"]
+            files = [app_folder(bundle) / "modules" / ("" if name == "64" else name) / f"{module['id']}.dll", app_folder(bundle) / "engine/1" / name / "windhawk.dll"]
             assert digest(files[0]) == expected_hash
             assert (folder / "app Windhawk" / {"32": "x86", "64": "x64", "arm64": "arm64"}[name] / f"{module['id']}.dll").is_file()
             for file in files:
                 data = file.read_bytes()
                 assert int.from_bytes(data[(pe := int.from_bytes(data[60:64], "little")) + 4:pe + 6], "little") == machines[name], file
-        engines = {entry.name for entry in (bundle / "app/engine/1").iterdir() if entry.is_dir()}
+        engines = {entry.name for entry in (app_folder(bundle) / "engine/1").iterdir() if entry.is_dir()}
         assert engines == {"64", *expected}, engines
 
     with concurrent.futures.ThreadPoolExecutor(3) as pool:
@@ -250,22 +272,23 @@ def main():
 
     example = ROOT / "examples" / "settings-demo.json"
     app, catalog = verify_variants(kit, artifacts, example, "fixture")
-    bundle = app.parent
+    bundle = app.parents[1]
     fixture_project = json.loads(example.read_text(encoding="utf-8"))
     fixture_project["appId"] = catalog["appId"]
     fixture_project["output"] = str(bundle)
     fixture = (example.parent / fixture_project["modules"][0]["source"]).resolve()
     fixture_project["modules"][0]["source"] = str(fixture)
-    catalog_file = app / "resources" / "app-catalog.json"
     module = catalog["modules"][0]
     assert module["ownProcess"] and not module["targets"] and "fr" in module["translations"]
 
-    user_file = bundle / "app" / "resources" / "user-notes.txt"
+    user_file = bundle / "notes" / "user-notes.txt"
+    user_file.parent.mkdir()
     user_file.write_text("Keep this file when rebuilding.", encoding="utf-8")
     preferences = bundle / "data" / module["id"] / "preferences.json"
     preferences.parent.mkdir(parents=True)
     write_json(preferences, {"enabled": False, "logging": "errors"})
     build(kit, artifacts, fixture_project)
+    assert app_folder(bundle).name > app.name
     assert user_file.read_text(encoding="utf-8") == "Keep this file when rebuilding."
     assert json.loads(preferences.read_text(encoding="utf-8")) == {"enabled": False, "logging": "errors"}
     collision = bundle / "Unrelated.exe"
@@ -276,16 +299,26 @@ def main():
     collision.unlink()
     print("Rebundling kept user files and portable preferences and rolled back a filename collision")
 
-    with user_file.open("rb"):
-        build(kit, artifacts, fixture_project, "Close programs that use files in it")
-    assert user_file.is_file() and json.loads(preferences.read_text(encoding="utf-8"))["enabled"] is False
-    print("A file in use kept the last bundle in place, with the reason")
+    # Python opens files so that they can't be deleted meanwhile, as if a program still had them loaded.
+    current = app_folder(bundle)
+    with (bundle / "Settings Fixture.exe").open("rb"):
+        build(kit, artifacts, fixture_project, "Close programs that use it")
+        assert app_folder(bundle) == current
+    print("A program in use kept the last bundle in place, with the reason")
+    library = current / "engine/1/64/windhawk.dll"
+    with library.open("rb"):
+        build(kit, artifacts, fixture_project)
+        assert {file for file in current.rglob("*") if file.is_file()} == {library, current / "resources/app-catalog.json"}
+    build(kit, artifacts, fixture_project)
+    assert not current.exists() and app_folder(bundle)
+    print("A library in use didn't stop the next build, and went with the one after it")
 
     invalid_tray = {"leftClick": "none", "rightClick": "menu", "items": [{"action": "toggle", "module": "missing"}]}
     build(kit, artifacts, {**fixture_project, "tray": invalid_tray}, "Select an included module")
 
     fixture_bytes = fixture.read_text(encoding="utf-8")
-    good_catalog = digest(catalog_file)
+    good_catalog = app_folder(bundle) / "resources/app-catalog.json"
+    good_digest = digest(good_catalog)
     bad_source = artifacts / "invalid.wh.cpp"
     fixture_project["modules"][0]["source"] = str(bad_source)
     for changed, expected in (
@@ -295,7 +328,7 @@ def main():
     ):
         bad_source.write_text(changed, encoding="utf-8")
         build(kit, artifacts, fixture_project, expected)
-        assert digest(catalog_file) == good_catalog
+        assert digest(good_catalog) == good_digest and app_folder(bundle) in good_catalog.parents
     print("Malformed settings, an incompatible architecture, and code that doesn't compile were rejected; last bundle stayed usable")
     verify_source_encoding(kit, artifacts, example, fixture)
     verify_combined(kit, artifacts)

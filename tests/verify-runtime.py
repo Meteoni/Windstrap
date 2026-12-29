@@ -481,6 +481,52 @@ def verify_32_bit(artifacts, bundle):
         target.kill()
 
 
+def verify_upgrade(kit, artifacts):
+    """Copying a new version over an app replaces it, whatever is still in use, and keeps what was saved."""
+    folder, module = artifacts / "upgrade", "upgrade-probe"
+    folder.mkdir()
+    source = folder / f"{module}.wh.cpp"
+    source.write_text((ROOT / "tests/fixtures/header-lifecycle.wh.cpp").read_text(encoding="utf-8").replace("header-lifecycle", module), encoding="utf-8")
+    project = {"version": 1, "appId": str(uuid.uuid4()), "name": "Upgrade Test", "modules": [{"source": str(source)}]}
+    bundle, update, before = (folder / name for name in ("app", "update", "before"))
+    pipeline.build(kit, folder, project | {"output": str(bundle)})
+    shutil.copytree(bundle, before)
+    first = pipeline.app_folder(bundle)
+    pipeline.build(kit, folder, project | {"output": str(update)})
+    second = bundle / "app" / pipeline.app_folder(update).name
+    assert second.name > first.name
+
+    def run(check):
+        app = App(bundle, "Upgrade Test", "-tray-only")
+        try:
+            until("the module", lambda: app.state(module) == "running" and app.reported() == {module})
+            check(app)
+            assert app.ask(QUIT) == 1 and app.process.wait(15) == 0
+        finally:
+            if app.process.poll() is None:
+                app.process.kill()
+
+    def change(app):
+        settings = app.read(module, "settings.json")
+        settings["values"]["General.Strength"] = settings["draft"]["General"]["Strength"] = "0.75"
+        pipeline.write_json(app.data / module / "settings.json", settings)
+        assert app.ask(APPLY, module) == 5
+    run(change)
+    library = first / "engine/1/64/windhawk.dll"
+    with library.open("rb"):  # As if a program still had it loaded
+        shutil.copytree(update, bundle, dirs_exist_ok=True)
+        run(lambda app: until("only what is in use to be left", lambda: {file for file in first.rglob("*") if file.is_file()} == {library, first / "resources/app-catalog.json"}))
+    saved = json.loads((bundle / "data" / module / "settings.json").read_text(encoding="utf-8"))
+    assert saved["values"]["General.Strength"] == "0.75", saved
+    run(lambda app: until("the earlier build to be gone", lambda: not first.exists()))
+    assert pipeline.app_folder(bundle) == second, "Nothing else belongs in this folder"
+
+    shutil.copytree(before, bundle, dirs_exist_ok=True)
+    run(lambda app: time.sleep(1))
+    assert {entry.name for entry in (bundle / "app").iterdir()} == {first.name, second.name}, "An earlier build must not remove a later one"
+    passed("a new version copied over the app replaced it, with a library of the old one in use")
+
+
 def verify_two_apps(kit, artifacts):
     """Two apps hook the same function of one program, and the first to start also quits first."""
     executable = artifacts / "windstrap-shared-target.exe"  # The other checks run at the same time.
@@ -1050,7 +1096,7 @@ def timing_host_file_at_start(app):
 
 def timing_incomplete_app(app):
     app.quit()
-    catalog = app.data.parent / "app/resources/app-catalog.json"
+    catalog = pipeline.app_folder(app.data.parent) / "resources/app-catalog.json"
     contents = catalog.read_bytes()
     for damaged in (None, contents[:200]):
         catalog.unlink() if damaged is None else catalog.write_bytes(damaged)
@@ -1076,14 +1122,14 @@ def timing_cost_of_waiting(app):
     """Settings looks for the programs of modules that wait for one. Listing them is slow, so it must not depend on the number of modules."""
     app.quit()
     bundle = app.data.parent
-    file = bundle / "app/resources/app-catalog.json"
+    file = pipeline.app_folder(bundle) / "resources/app-catalog.json"
     contents = file.read_bytes()
     catalog = json.loads(contents)
     module = next(module for module in catalog["modules"] if module["id"] == OTHER)
     added = [f"timing-waiting-{index}" for index in range(12)]
     for name in added:
         catalog["modules"].append(module | {"id": name, "name": name, "targets": ["windstrap-nowhere.exe"]})
-        shutil.copy(bundle / f"app/modules/{OTHER}.dll", bundle / f"app/modules/{name}.dll")
+        shutil.copy(pipeline.app_folder(bundle) / f"modules/{OTHER}.dll", pipeline.app_folder(bundle) / f"modules/{name}.dll")
     pipeline.write_json(file, catalog)
     app.start_again()
     until("modules without a program", lambda: all(app.state(name) == "running" for name in added), 20)
@@ -1128,7 +1174,8 @@ def timing_open_while_closing(app):
 def timing_long_path(app):
     app.quit()
     bundle, target = app.data.parent, app.target
-    distant = bundle.with_name("app".ljust(212 - len(str(bundle.parent)), "-"))
+    # Too long for the DLL of a module, but not for the files that the app itself needs
+    distant = bundle.with_name("app".ljust(209 - len(str(bundle.parent)), "-"))
     until("the DLLs unloaded", lambda: bundle.rename(distant))
     app.__init__(distant, target)
     until("the reason", lambda: "path of the app's folder is too long" in app.read(INJECTED, "controller.json")["detail"])
@@ -1180,7 +1227,7 @@ class Taskbar:
 def timing_refused_icon(app):
     """The taskbar may not take icons yet right after signing in, or after Explorer has restarted."""
     app.quit()
-    file = app.data.parent / "app/resources/app-catalog.json"
+    file = pipeline.app_folder(app.data.parent) / "resources/app-catalog.json"
     contents = file.read_bytes()
     catalog = json.loads(contents)
     catalog["tray"]["icon"] = "always"
@@ -1295,8 +1342,9 @@ def main():
     }
     two_apps = concurrent.futures.ThreadPoolExecutor().submit(verify_two_apps, kit, artifacts)
     symbols = concurrent.futures.ThreadPoolExecutor().submit(verify_symbols, kit, artifacts)
+    upgrade = concurrent.futures.ThreadPoolExecutor().submit(verify_upgrade, kit, artifacts)
     bundle = pipeline.build(kit, artifacts, project)
-    catalog = json.loads((bundle / "app/resources/app-catalog.json").read_text(encoding="utf-8"))
+    catalog = json.loads((pipeline.app_folder(bundle) / "resources/app-catalog.json").read_text(encoding="utf-8"))
     kinds = {module["id"]: (module["ownProcess"], bool(module["targets"])) for module in catalog["modules"]}
     assert kinds == {"tray-menu": (True, False), "injected-probe": (False, True), "header-lifecycle": (True, False),
                      "legacy-tool": (True, False), "hybrid-probe": (True, True)}, kinds
@@ -1341,19 +1389,29 @@ def main():
         for module in catalog["modules"]:
             if module["id"] in ("injected-probe", "hybrid-probe"):
                 module["metadata"]["exclude"] = ["windhawk.exe", "Windhawk-Mod.exe", "windhawk-ui.exe", "other.exe"]
-        pipeline.write_json(bundle / "app/resources/app-catalog.json", catalog)
+        pipeline.write_json(pipeline.app_folder(bundle) / "resources/app-catalog.json", catalog)
         # Off at launch, and the only module that names this program.
         pipeline.write_json(bundle / "data" / "header-lifecycle" / "preferences.json",
                             {"enabled": False, "logging": "mod", "include": ["windstrap-other.exe"]})
         installed = next((bundle / "data/engine/Mods/64").glob("legacy-tool_*.dll"))
         installed.write_bytes(b"damaged")
+        # Another version of a DLL that the mod brings, which a program still has loaded. It can't be replaced then.
+        brought = next(module for module in catalog["modules"] if module["id"] == "legacy-tool")["dependencies"][0]
+        library = installed.with_name(brought)
+        original = library.read_bytes()
+        library.write_bytes(original + b"other")
+        kernel32.LoadLibraryExW.restype = C.c_void_p
+        in_use = C.c_void_p(kernel32.LoadLibraryExW(str(library), None, 1))  # Without what it needs itself
+        assert in_use, C.WinError(C.get_last_error())
         app = App(bundle, "Runtime Test")
+        until("the module with its own version", lambda: app.state("legacy-tool") == "running" and library.read_bytes() == original)
+        kernel32.FreeLibrary(in_use)
         until("second start", lambda: output.read_text(encoding="utf-8").splitlines()[-1].startswith("loaded"))
         until("module icon", lambda: "icon 1: 1" in app.log("tray-menu") and not app.has_icon())
         running = {"tray-menu", "injected-probe", "legacy-tool", "hybrid-probe"}
         until("status", lambda: app.reported() == running)
-        own = {"windhawk.exe", "Windhawk-Mod.exe", "windhawk-ui.exe", "other.exe", str(bundle / "Runtime Test.exe"), str(bundle / "app/ui/Runtime Test.exe")}
-        for module, programs in (("injected-probe", own | {str(bundle / "app/runtime/ModHost.exe")}), ("hybrid-probe", own)):
+        own = {"windhawk.exe", "Windhawk-Mod.exe", "windhawk-ui.exe", "other.exe", str(bundle / "Runtime Test.exe"), str(pipeline.app_folder(bundle) / "ui/Runtime Test.exe")}
+        for module, programs in (("injected-probe", own | {str(pipeline.app_folder(bundle) / "runtime/ModHost.exe")}), ("hybrid-probe", own)):
             ini = (bundle / "data/engine/Mods" / f"{module}.ini").read_text(encoding="utf-16")
             excluded = next(line for line in ini.splitlines() if line.startswith("Exclude=")).removeprefix("Exclude=")
             assert set(excluded.split("|")) == programs, excluded
@@ -1392,6 +1450,7 @@ def main():
         user32.PostMessageW(app.host, user32.RegisterWindowMessageW("Windstrap.OpenSettings"), 0, 0)
         until("Settings again", app.settings_window)
         assert app.ask(QUIT) == 1 and app.process.wait(15) == 0, "Settings without unsaved changes must not hold up quitting"
+        assert not list(library.parent.glob(f"{brought}.*")), "The DLL that was moved aside must go once it is free"
         passed("starting with Windows opens Settings only if the user wants that")
 
         # Without any icon, starting the app opens Settings, and closing Settings leaves the app running.
@@ -1419,6 +1478,7 @@ def main():
     verify_32_bit(artifacts, bundle)
     two_apps.result()
     symbols.result()
+    upgrade.result()
     verify_timing_unseen(kit, artifacts / "timing")  # Not at the same time, because only one program can read the debug output.
     print("All runtime checks passed")
 

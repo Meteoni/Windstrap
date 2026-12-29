@@ -568,7 +568,7 @@ def program_of_an_administrator(run):
 def picture_behind_home(run):
     """The picture is only on Home. If it can't be opened, Home looks as it does without one."""
     bundle, _ = run.bundles["several"]
-    folder = bundle / "app" / "resources"
+    folder = runtime.pipeline.app_folder(bundle) / "resources"
     write_picture(folder / "red.png", 64, 64, b"\0\0\xff\0" * 64 * 64)
     (folder / "broken.png").write_bytes(b"not a picture")
 

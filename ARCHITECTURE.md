@@ -14,37 +14,40 @@ Windhawk's own engine, built from the pinned source with [a small patch](src/eng
 ## Authoring and build pipeline
 
 1. **Select input.** Accept one or more original `.wh.cpp` files from drag and drop or file picker. Keep the simple default flow source-first. An authoring project definition can carry app identity, ordered modules, source paths, presentation overrides and privilege choice so a GUI build can be reproduced from CI. Make it possible to use the same packaging implementation from a CLI.
-2. **Select a compiler.** Find Windhawk's compiler or let the author select the folder it's in. It is LLVM-MinGW with a renamed C++ runtime and added C++/WinRT and WinUI headers, so a stock LLVM-MinGW can't compile mods that use WinRT. A compiler named by the project or environment is never replaced by another one. Windstrap supplies the pinned Windhawk headers and import library and probes the selected compiler with an x64 build. Only a file named like Windhawk's compiler is ever run, and a probe that hangs is stopped. The authoring parser can inspect settings before this step.
+2. **Select a compiler.** Find Windhawk's compiler or let the author select the folder it's in. It is LLVM-MinGW with a renamed C++ runtime and added C++/WinRT and WinUI headers, so a stock LLVM-MinGW can't compile mods that use WinRT. A compiler named by the environment is never replaced by another one. Windstrap supplies the pinned Windhawk headers and import library and probes the selected compiler with an x64 build. Only a file named like Windhawk's compiler is ever run, and a probe that hangs is stopped. The authoring parser can inspect settings before this step.
 3. **Compile from a snapshot.** Read each source once at build start and convert BOM-marked UTF-16 to UTF-8. Parse metadata and settings and compile the same UTF-8 snapshot. Reuse Windhawk's target, standard and build defines, compiler options, applicable headers and compatibility flags. Preserve compiler diagnostics by module and source location. Capture the snapshot hash, DLL hash, compiler and SDK versions, architecture, and compatibility/catalog version. Keep the mod binaries intact for both channels.
 4. **Preflight.** Check duplicate IDs, source validity, target architecture, actual PE imports and exports, required callbacks or markers, and additional DLL dependencies. Make failures actionable and scoped to the relevant module. Detect both stock pasted launchers and modern header-based tool mods.
-5. **Publish.** Assemble into a staging directory, then promote a successful output so a failed build keeps the prior output usable. The staging and backup folders are named after the app ID, so a later build can restore or remove what an interrupted one left. Sources, combined modules, tray targets, pictures, and the output folder are checked before anything is compiled. The final app needs no SDK, installed Windhawk, or source parser. Keep the app definition and generated settings schemas in one versioned catalog in the app's internal files. A matching source/DLL identity should remain traceable even if the files are packaged separately for Windhawk.
+5. **Publish.** Assemble into a staging directory named after the app ID, then move the new build's folder beside the earlier one and replace the app's program last. The program names its build, so until then the app stays the earlier one, and whatever an interrupted build left is removed by the next. Sources, combined modules, tray targets, pictures, and the output folder are checked before anything is compiled. The final app needs no SDK, installed Windhawk, or source parser. Keep the app definition and generated settings schemas in one versioned catalog in the app's internal files. A matching source/DLL identity should remain traceable even if the files are packaged separately for Windhawk.
 
 The generated portable bundle places the Win32 tray host beside its self-contained Settings app.
 
 ```text
-Desktop Tools.exe
+Desktop Tools.exe              [names its build]
 app/
-  ui/
-    Desktop Tools.exe
-    Desktop Tools.pri
-    [app-local Windows App Runtime and language resources]
-  runtime/
-    ModHost.exe
-    ModHost.dll
-  modules/
-    multiwm.dll
-    virtual-desktop-helper.dll
-    32/[mod].dll             [x86 build, for mods that load into other programs]
-    [DLLs that the mods bring]
-  engine/
-    1/engine.ini
-    1/64/windhawk.dll
-    1/64/mod-imports.manifest
-    1/64/[symbol DLLs]
-    1/32/, 1/arm64/          [same files, when a mod is built for them]
-  resources/
-    app-catalog.json
+  20261229-153012/             [the build: its time in UTC]
+    ui/
+      Desktop Tools.exe
+      Desktop Tools.pri
+      [app-local Windows App Runtime and language resources]
+    runtime/
+      ModHost.exe
+      ModHost.dll
+    modules/
+      multiwm.dll
+      virtual-desktop-helper.dll
+      32/[mod].dll             [x86 build, for mods that load into other programs]
+      [DLLs that the mods bring]
+    engine/
+      1/engine.ini
+      1/64/windhawk.dll
+      1/64/mod-imports.manifest
+      1/64/[symbol DLLs]
+      1/32/, 1/arm64/          [same files, when a mod is built for them]
+    resources/
+      app-catalog.json
 ```
+
+Each build has a folder of its own because an update can't replace files that are in use, and a program that a mod has loaded into can keep the engine's DLL after the app has quit. The app and the Bundler remove the files of lower builds, as their catalogs list them. What is still in use goes at a later start. The Bundler always gives a build a higher name than the ones in the output folder. The app's program keeps its path, which Windows uses to remember its tray icon and the startup task to start it.
 
 Use the project’s immutable app ID to identify its published files when rebundling. Keep mutable state in `data/` beside the EXE and scope each module’s files by its source ID. The launcher’s single-instance identity follows the bundle directory so copies can run independently. Author overrides and packaged defaults stay in the catalog. The output's EXE name, Explorer icon, window title, and tray branding are intended features. Validate executable renaming and resource changes against the chosen self-contained WinUI template. If signing is used, finish branding and manifest selection before signing; prebuilt Standard and Administrator variants are suitable templates. Package the actual non-system runtime dependencies found during preflight.
 

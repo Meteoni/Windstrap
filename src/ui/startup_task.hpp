@@ -2,7 +2,6 @@
 #pragma once
 #include "ui.hpp"
 #include <comdef.h>
-#include <shlobj.h>
 #include <taskschd.h>
 
 namespace kit::ui {

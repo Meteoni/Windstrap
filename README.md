@@ -53,7 +53,9 @@ It opens that mod's settings page and works from both kinds of mods. See [windst
 
 ## Use a bundled app
 
-Run the `.exe` in the output folder and keep the `app` folder beside it. The app creates `data` there for settings and logs. Keep `data` when you move or update the app.
+Run the `.exe` in the output folder and keep the `app` folder beside it. The app creates `data` there for settings and logs. Keep `data` when you move the app.
+
+To update an app, quit it and copy the new version's `.exe` and `app` folder over the old ones. Settings stay. The app removes the files of the old version when it starts.
 
 - **Home** turns modules on and off, shows how each one is doing, and opens their settings. An app with a single module opens straight to its settings.
 - Modules with many groups of settings show each group on its own page, with a search box for all of them.
@@ -93,7 +95,7 @@ A project is a JSON file, and the command-line bundler builds the same files. Th
 - `groups` combines modules, `tray.menus` lists items to add to the tray menu of a module by its ID, at the bottom unless an item's `at` is `top`, and `tray.icon` is `always`, `fallback`, or `never`. See [combined-demo.json](examples/combined-demo.json).
 - `presentation.sections` and `presentation.fields` arrange and label settings by their original key, and `defaults` changes their defaults. See [desktop-tools.json](examples/desktop-tools.json).
 
-Windstrap keeps its projects, compiler choice, and build logs in `data` beside `Windstrap.exe`. Bundles go to `Documents\Windstrap Bundles` by default. Bundling again keeps `data` and any files you added, and stops if a file it needs to write would replace one of yours. A failed or canceled build leaves the previous app usable. If Windstrap is closed abruptly while it replaces the app, it puts the previous one back the next time you open the project or bundle it.
+Windstrap keeps its projects, compiler choice, and build logs in `data` beside `Windstrap.exe`. Bundles go to `Documents\Windstrap Bundles` by default. Bundling again keeps `data` and any files you added, and stops if a file it needs to write would replace one of yours. A failed, canceled, or interrupted build leaves the previous app usable.
 
 Set `WINDHAWK_KIT_STARTUP_LOG=1` to write a startup trace to `data/winui-startup.log`.
 

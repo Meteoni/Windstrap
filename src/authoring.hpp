@@ -37,8 +37,8 @@ struct AppRunning : std::runtime_error { AppRunning() : std::runtime_error("The 
 bool valid_app_name(const std::string& name);
 // Why the project's output folder can't be used, or nothing if it can.
 std::string output_problem(const Json& project, const fs::path& project_directory);
-// Put back or clean up what a build that ended abruptly left beside the output.
-void recover_output(const Json& project, const fs::path& project_directory);
+// Clean up what a build that ended abruptly left beside the output.
+void remove_leftovers(const Json& project, const fs::path& project_directory);
 // Ask the app in the output folder to quit. Throws if it keeps running.
 void quit_output(const Json& project, const fs::path& project_directory, HANDLE cancel);
 
