@@ -2,6 +2,7 @@
 #include "tray_editor.hpp"
 #include "window_state.hpp"
 #include "../authoring.hpp"
+#include "../builds.hpp"
 #include "../tray_model.hpp"
 #include <cmath>
 #include <cwctype>
@@ -178,6 +179,21 @@ struct BundlerWindow {
         named<ToggleSwitch>(view, L"ExportWindhawk").Toggled([this](auto const& sender, auto&&) {
             set_option("exportWindhawk", sender.template as<ToggleSwitch>().IsOn());
         });
+        named<ToggleSwitch>(view, L"CreateZip").Toggled([this](auto const& sender, auto&&) {
+            set_option("zip", sender.template as<ToggleSwitch>().IsOn());
+        });
+        auto app_version = named<TextBox>(view, L"AppVersion");
+        app_version.TextChanged([this](auto const& sender, auto&&) {
+            auto version = text(sender.template as<TextBox>().Text());
+            version.erase(version.find_last_not_of(' ') + 1);
+            version.erase(0, version.find_first_not_of(' '));
+            if (project.value("appVersion", "") == version) return;
+            if (version.empty()) project.erase("appVersion");
+            else project["appVersion"] = std::move(version);
+            save_project();
+            refresh_footer();
+        });
+        app_version.LostFocus([this](auto&&, auto&&) { refresh_footer(); });
         app_name.TextChanged([this](auto const& sender, auto&&) {
             auto name = text(sender.template as<TextBox>().Text());
             if (project.value("name", "") == name) return;
@@ -350,6 +366,8 @@ struct BundlerWindow {
         named<ToggleSwitch>(view, L"Administrator").IsOn(project.value("administrator", false));
         named<ToggleSwitch>(view, L"Arm64").IsOn(project.value("arm64", false));
         named<ToggleSwitch>(view, L"ExportWindhawk").IsOn(project.value("exportWindhawk", false));
+        named<ToggleSwitch>(view, L"CreateZip").IsOn(project.value("zip", false));
+        named<TextBox>(view, L"AppVersion").Text(label(project.value("appVersion", "")));
         check_output();
         if (in_data_folder()) {
             window_layout.values["profile"] = utf8(project_path.filename().wstring());
@@ -738,6 +756,7 @@ struct BundlerWindow {
         const auto name = project.value("name", "");
         if (name.empty()) return L"Enter an app name";
         if (!valid_app_name(name)) return L"Enter a valid app name";
+        if (const auto version = project.value("appVersion", ""); !version.empty() && !valid_app_name(version)) return L"Enter a valid version";
         if (icon_missing) return L"The app icon is missing";
         if (backdrop_missing && blocks().size() > 1) return L"The Home page background is missing";
         if (project.value("output", "").empty()) return L"Choose an output folder";
@@ -783,10 +802,12 @@ struct BundlerWindow {
         const auto count = parsed_sources.size();
         const auto blocked = count ? blocker() : L"";
         const auto missing = count && blocked.empty() ? module_blocker() : blocked;
-        const auto name = project.value("name", "");
-        const bool typing = named<TextBox>(view, L"AppName").FocusState() != FocusState::Unfocused; // A space can be on its way to the next word.
-        named<UIElement>(view, L"NameFeedback").Visibility(!name.empty() && !valid_app_name(name) && (!typing || name.find_first_of("\\/:*?\"<>|") != name.npos)
-            ? Visibility::Visible : Visibility::Collapsed);
+        for (const auto& [key, box, feedback] : {std::tuple{"name", L"AppName", L"NameFeedback"}, std::tuple{"appVersion", L"AppVersion", L"VersionFeedback"}}) {
+            const auto value = project.value(key, "");
+            const bool typing = named<TextBox>(view, box).FocusState() != FocusState::Unfocused; // A space can be on its way to the next word.
+            named<UIElement>(view, feedback).Visibility(!value.empty() && !valid_app_name(value) && (!typing || value.find_first_of("\\/:*?\"<>|") != value.npos)
+                ? Visibility::Visible : Visibility::Collapsed);
+        }
         const auto text = busy ? progress : !missing.empty() ? missing : !count ? L"" : std::to_wstring(count) + (count == 1 ? L" module" : L" modules");
         auto control = named<TextBlock>(view, L"Status");
         control.Text(text);
@@ -1772,7 +1793,15 @@ struct BundlerWindow {
         auto dispatcher = window.DispatcherQueue();
         auto settings = project;
         auto output = fs::absolute(project_path.parent_path() / wide(settings.at("output").get<std::string>())).lexically_normal();
-        std::thread([this, dispatcher, settings = std::move(settings), compiler = compiler, output, quit_app, cancel = build_cancel] {
+        // People who get the zip couldn't tell it from the last one.
+        std::wstring unchanged;
+        if (const auto version = settings.value("appVersion", ""); !version.empty() && settings.value("zip", false)) {
+            const auto earlier = builds(output, settings.value("appId", ""));
+            if (!earlier.empty() && earlier.back().catalog.value("appVersion", "") == version && earlier.back().catalog["inventory"].back().get<std::string>().ends_with(".zip")) {
+                unchanged = L" The version is still " + wide(version) + L".";
+            }
+        }
+        std::thread([this, dispatcher, settings = std::move(settings), compiler = compiler, output, quit_app, unchanged, cancel = build_cancel] {
             std::wstring error;
             fs::path failed, log;
             bool canceled = false, running = false;
@@ -1792,7 +1821,7 @@ struct BundlerWindow {
                 failed = failure.source.lexically_normal();
                 log = failure.log;
             } catch (const std::exception& failure) { error = wide(failure.what()); }
-            dispatcher.TryEnqueue([this, error, failed, log, output, canceled, running] {
+            dispatcher.TryEnqueue([this, error, failed, log, output, unchanged, canceled, running] {
                 set_busy(false);
                 if (closing) return window.Close();
                 reload_changed();
@@ -1813,7 +1842,7 @@ struct BundlerWindow {
                     for (size_t index = 0; index < parsed_sources.size() && !project.value("administrator", false); ++index) {
                         if (elevated.empty() && !system_process(index).empty()) elevated = wide(module_name(index));
                     }
-                    notice(elevated.empty() ? L"Bundle ready" : L"Bundle ready, but " + elevated + L" requires administrator privileges.",
+                    notice((elevated.empty() ? unchanged.empty() ? L"Bundle ready" : L"Bundle ready." : L"Bundle ready, but " + elevated + L" requires administrator privileges.") + unchanged,
                         elevated.empty() ? InfoBarSeverity::Success : InfoBarSeverity::Warning, L"Open folder", [this, output] { open(output); });
                 }
             });

@@ -605,6 +605,13 @@ def bundle_with_options(run):
     bundler.go("App")
     bundler.find("Button", id="ExportWindhawk").turn(True)
     equals("the export in the project", lambda: bundler.project().get("exportWindhawk"), True)
+    bundler.find("Button", id="CreateZip").turn(True)
+    version = bundler.find("Edit", id="AppVersion")
+    version.set("1:4")
+    until("what is wrong with the version", lambda: status(bundler) == "Enter a valid version" and bundler.find("Text", id="VersionFeedback").exists)
+    version.set(" 1.4 ")
+    equals("the options in the project", lambda: [bundler.project().get(key) for key in ("zip", "appVersion")], [True, "1.4"])
+    assert not bundler.find("Text", id="VersionFeedback").exists
 
     start_build(bundler)
     until("the name of the step", lambda: status(bundler) == "Preparing bundle…" or status(bundler).startswith("Compiling "))
@@ -626,6 +633,9 @@ def bundle_with_options(run):
     exported = {file.name for file in contents(output.parent / "out Windhawk")}
     assert {f"{id}.wh.cpp" for id in mods} | {f"{id}.dll" for id in mods} <= exported, exported
     assert sorted(file.name for file in output.parent.iterdir()) == ["Options.json", "out", "out Windhawk"]
+    assert [file.name for file in output.glob("*.zip")] == [f"{bundler.project()['name']} 1.4.zip"]
+    start_build(bundler)
+    window.shows("Bundle ready. The version is still 1.4.", 60)
     app = started_app(run, bundler)
     settings = app.open_settings()
     names = [item.CurrentName for item in settings.find("ListItem", inside=settings.find(id="MenuItemsHost")).matches()]

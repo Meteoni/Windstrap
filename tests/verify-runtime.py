@@ -492,7 +492,7 @@ def verify_upgrade(kit, artifacts):
     pipeline.build(kit, folder, project | {"output": str(bundle)})
     shutil.copytree(bundle, before)
     first = pipeline.app_folder(bundle)
-    pipeline.build(kit, folder, project | {"output": str(update)})
+    pipeline.build(kit, folder, project | {"output": str(update), "appVersion": "2", "zip": True})
     second = bundle / "app" / pipeline.app_folder(update).name
     assert second.name > first.name
 
@@ -514,7 +514,7 @@ def verify_upgrade(kit, artifacts):
     run(change)
     library = first / "engine/1/64/windhawk.dll"
     with library.open("rb"):  # As if a program still had it loaded
-        shutil.copytree(update, bundle, dirs_exist_ok=True)
+        shutil.unpack_archive(update / "Upgrade Test 2.zip", bundle)
         run(lambda app: until("only what is in use to be left", lambda: {file for file in first.rglob("*") if file.is_file()} == {library, first / "resources/app-catalog.json"}))
     saved = json.loads((bundle / "data" / module / "settings.json").read_text(encoding="utf-8"))
     assert saved["values"]["General.Strength"] == "0.75", saved

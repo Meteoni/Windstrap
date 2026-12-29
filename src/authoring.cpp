@@ -410,8 +410,42 @@ static std::wstring icon_type(const fs::path& icon) {
     throw std::runtime_error("Icons must be SVG, PNG, or ICO files");
 }
 
-// Write an Explorer icon into the selected launcher template, and into the app's program also which build it belongs to.
-static void brand_icon(const fs::path& application, const fs::path& icon, std::string_view manifest = {}, std::string_view build = {}, int retries = 40) {
+// What Explorer shows on the Details page of the app's program. See VS_VERSIONINFO.
+static std::string version_info(const std::string& name, const std::string& version) {
+    auto node = [](std::wstring_view key, std::string_view value, WORD value_length, WORD type, std::initializer_list<std::string> children) {
+        std::string data(6, '\0');
+        auto align = [&] { data.resize((data.size() + 3) / 4 * 4); };
+        data.append(reinterpret_cast<const char*>(key.data()), key.size() * 2).append(2, '\0');
+        align();
+        data += value;
+        for (const auto& child : children) { align(); data += child; }
+        const WORD header[]{static_cast<WORD>(data.size()), value_length, type};
+        memcpy(data.data(), header, sizeof(header));
+        return data;
+    };
+    auto text = [&](std::wstring_view key, const std::string& value) {
+        const auto wide_value = wide(value);
+        return node(key, {reinterpret_cast<const char*>(wide_value.c_str()), wide_value.size() * 2 + 2}, static_cast<WORD>(wide_value.size() + 1), 1, {});
+    };
+    WORD parts[4]{};
+    sscanf_s(version.c_str(), "%hu.%hu.%hu.%hu", &parts[0], &parts[1], &parts[2], &parts[3]);
+    VS_FIXEDFILEINFO fixed{VS_FFI_SIGNATURE, VS_FFI_STRUCVERSION};
+    fixed.dwFileVersionMS = fixed.dwProductVersionMS = MAKELONG(parts[1], parts[0]);
+    fixed.dwFileVersionLS = fixed.dwProductVersionLS = MAKELONG(parts[3], parts[2]);
+    fixed.dwFileFlagsMask = VS_FFI_FILEFLAGSMASK;
+    fixed.dwFileOS = VOS_NT_WINDOWS32;
+    fixed.dwFileType = VFT_APP;
+    const WORD language[]{0x0409, 1200};
+    return node(L"VS_VERSION_INFO", {reinterpret_cast<const char*>(&fixed), sizeof(fixed)}, sizeof(fixed), 0, {
+        node(L"StringFileInfo", {}, 0, 1, {node(L"040904B0", {}, 0, 1, {
+            text(L"FileDescription", name), text(L"FileVersion", version), text(L"ProductName", name), text(L"ProductVersion", version)})}),
+        node(L"VarFileInfo", {}, 0, 1, {node(L"Translation", {reinterpret_cast<const char*>(language), sizeof(language)}, sizeof(language), 0, {})})});
+}
+
+struct Resource { WORD type, id; std::string data; };
+
+// Write an Explorer icon and other resources into the selected launcher template.
+static void brand_icon(const fs::path& application, const fs::path& icon, const std::vector<Resource>& others = {}, int retries = 40) {
     const auto bytes = read_file(icon);
     auto word = [&](size_t offset) { WORD value; memcpy(&value, &bytes[offset], 2); return value; };
     auto dword = [&](size_t offset) { DWORD value; memcpy(&value, &bytes[offset], 4); return value; };
@@ -435,10 +469,8 @@ static void brand_icon(const fs::path& application, const fs::path& icon, std::s
         if (!UpdateResourceW(update, MAKEINTRESOURCEW(14), MAKEINTRESOURCEW(101), 0, group.data(), static_cast<DWORD>(group.size()))) {
             win_error("Write launcher icon group");
         }
-        if (!manifest.empty() && !UpdateResourceW(update, MAKEINTRESOURCEW(24), MAKEINTRESOURCEW(1), 0,
-                const_cast<char*>(manifest.data()), static_cast<DWORD>(manifest.size()))) win_error("Write tray host privilege manifest");
-        if (!build.empty() && !UpdateResourceW(update, MAKEINTRESOURCEW(10), MAKEINTRESOURCEW(build_resource), 0,
-                const_cast<char*>(build.data()), static_cast<DWORD>(build.size()))) win_error("Write the app's build");
+        for (const auto& [type, id, data] : others) if (!UpdateResourceW(update, MAKEINTRESOURCEW(type), MAKEINTRESOURCEW(id), 0,
+                const_cast<char*>(data.data()), static_cast<DWORD>(data.size()))) win_error("Write the app's resources");
     } catch (...) {
         EndUpdateResourceW(update, TRUE);
         throw;
@@ -448,7 +480,7 @@ static void brand_icon(const fs::path& application, const fs::path& icon, std::s
     // Another program, such as an antivirus, can still be reading the copied file.
     if (!retries || (error != ERROR_OPEN_FAILED && error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED)) win_error("Cannot write the app's icon", error);
     Sleep(50);
-    brand_icon(application, icon, manifest, build, retries - 1);
+    brand_icon(application, icon, others, retries - 1);
 }
 
 bool kit::valid_app_name(const std::string& name) {
@@ -589,6 +621,8 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
     auto name = project.at("name").get<std::string>();
     const auto app_id = checked_app_id(project);
     if (!valid_app_name(name)) throw std::runtime_error("Enter an app name that can be used as a Windows filename");
+    const auto app_version = project.value("appVersion", "");
+    if (!app_version.empty() && !valid_app_name(app_version)) throw std::runtime_error("Enter a version that can be used in a Windows filename");
     const auto output = output_folder(project, project_directory);
     const auto data = kit_directory.parent_path() / L"data";
     const auto support = kit_directory / L"authoring";
@@ -659,6 +693,7 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
     const bool admin = project.value("administrator", false);
     Json catalog = {{"version", 1}, {"appId", app_id}, {"name", name}, {"architecture", "x64"},
         {"administrator", admin}, {"upstream", upstream_commit}, {"modules", Json::array()}};
+    if (!app_version.empty()) catalog["appVersion"] = app_version;
     try {
         fs::create_directories(payload);
         fs::copy(kit_directory / L"templates" / (admin ? L"administrator" : L"standard"), ui, fs::copy_options::recursive);
@@ -681,7 +716,9 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
             + privilege + R"(" uiAccess="false"/></requestedPrivileges></security></trustInfo>)"
             R"(<compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1"><application><supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/></application></compatibility>)"
             R"(<application xmlns="urn:schemas-microsoft-com:asm.v3"><windowsSettings><dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness></windowsSettings></application></assembly>)";
-        brand_icon(stage / filename, app_icon, host_manifest, utf8(build));
+        std::vector<Resource> resources{{24, 1, host_manifest}, {10, build_resource, utf8(build)}};
+        if (!app_version.empty()) resources.push_back({16, 1, version_info(name, app_version)});
+        brand_icon(stage / filename, app_icon, resources);
         if (!icon.empty()) brand_icon(ui / filename, app_icon);
         fs::create_directories(payload / L"runtime");
         fs::create_directories(payload / L"modules");
@@ -855,6 +892,29 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
         catalog["inventory"] = inventory(payload, fs::path(L"app") / build, app_catalog);
         catalog["inventory"].push_back(utf8(filename));
         save_json(payload / app_catalog, catalog);
+        auto built = payload, program = stage / filename;
+        const auto archive = scratch / L"app.zip";
+        const auto archive_name = wide(name + (app_version.empty() ? "" : " " + app_version)) + L".zip";
+        if (project.value("zip", false)) {
+            checkpoint();
+            progress(L"Creating zip…");
+            // Pack what was built, not the output, which also has the settings and logs of this PC.
+            const auto packed = scratch / L"zip";
+            fs::create_directories(packed / L"app");
+            move_into_place(built, packed / L"app" / build);
+            move_into_place(program, packed / filename);
+            built = packed / L"app" / build;
+            program = packed / filename;
+            wchar_t system[MAX_PATH];
+            GetSystemDirectoryW(system, ARRAYSIZE(system));
+            const auto log = diagnostics / L"zip.log";
+            // A pattern for the program, because tar gives names that begin with @ another meaning.
+            if (run_logged(fs::path(system) / L"tar.exe", {L"-c", L"--format", L"zip", L"--options", L"zip:hdrcharset=UTF-8", L"-f", archive.wstring(), L"--", L"app", L"*.exe"},
+                    packed, log, cancel)) throw ModuleBuildError("Could not create the zip: " + read_file(log), {}, log);
+            // Only the app here has the zip beside it.
+            catalog["inventory"].push_back(utf8(archive_name));
+            save_json(built / app_catalog, catalog);
+        }
         checkpoint();
         progress(L"Publishing bundle…");
         // Keep the app closed while its program is replaced.
@@ -887,8 +947,8 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
         const auto internal = output / L"app";
         try {
             fs::create_directories(internal);
-            move_into_place(payload, internal / build);
-            move_into_place(stage / filename, output / filename, MOVEFILE_REPLACE_EXISTING);
+            move_into_place(built, internal / build);
+            move_into_place(program, output / filename, MOVEFILE_REPLACE_EXISTING);
         } catch (...) {
             std::error_code ignored;
             remove_folder(internal / build);
@@ -896,6 +956,7 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
             throw;
         }
         for (const auto& before : earlier) remove_files(output, before.catalog.at("inventory"), catalog["inventory"]);
+        if (fs::exists(archive)) move_into_place(archive, output / archive_name, MOVEFILE_REPLACE_EXISTING);
         remove_folder(scratch);
     } catch (...) {
         remove_folder(scratch);

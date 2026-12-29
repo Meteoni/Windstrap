@@ -55,7 +55,7 @@ It opens that mod's settings page and works from both kinds of mods. See [windst
 
 Run the `.exe` in the output folder and keep the `app` folder beside it. The app creates `data` there for settings and logs. Keep `data` when you move the app.
 
-To update an app, quit it and copy the new version's `.exe` and `app` folder over the old ones. Settings stay. The app removes the files of the old version when it starts.
+To update an app, quit it and copy the new version's `.exe` and `app` folder over the old ones, for example by extracting its zip there. Settings stay. The app removes the files of the old version when it starts.
 
 - **Home** turns modules on and off, shows how each one is doing, and opens their settings. An app with a single module opens straight to its settings.
 - Modules with many groups of settings show each group on its own page, with a search box for all of them.
@@ -90,7 +90,7 @@ A project is a JSON file, and the command-line bundler builds the same files. Th
 
 - Paths are relative to the project file unless absolute.
 - The `WINDSTRAP_COMPILER` environment variable selects the compiler, as a Windhawk folder or a path to `clang++.exe`. It counts before the one chosen in Windstrap.
-- `administrator`, `arm64`, and `exportWindhawk` match the options on the **App** page. `backdrop` is `wallpaper` or the path to a `.jpg` or `.png`. **Export Windhawk files** writes the matching source and DLLs to a separate folder for use in Windhawk, with a subfolder for each architecture.
+- `appVersion`, `administrator`, `arm64`, `zip`, and `exportWindhawk` match the options on the **App** page. **Create a zip for sharing** puts a zip of the app in the output folder, without `data` or files you added. The next build replaces or removes it. `backdrop` is `wallpaper` or the path to a `.jpg` or `.png`. **Export Windhawk files** writes the matching source and DLLs to a separate folder for use in Windhawk, with a subfolder for each architecture.
 - `settingsLayout`, on a module or a combined module, is `single` for one page of settings or `pages` for a page per group. Without it, an entry with at least three groups and more than 20 settings gets separate pages.
 - `groups` combines modules, `tray.menus` lists items to add to the tray menu of a module by its ID, at the bottom unless an item's `at` is `top`, and `tray.icon` is `always`, `fallback`, or `never`. See [combined-demo.json](examples/combined-demo.json).
 - `presentation.sections` and `presentation.fields` arrange and label settings by their original key, and `defaults` changes their defaults. See [desktop-tools.json](examples/desktop-tools.json).

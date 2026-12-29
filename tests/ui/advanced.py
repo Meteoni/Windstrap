@@ -222,6 +222,8 @@ def restart_modules(run):
     counts = lambda module: [int(noted(app, module).get(name, 0)) for name in ("Starts", "Ends")]
     advanced(window)
     window.shows("talker · version 1.0 · by Author of Talker")
+    build = runtime.pipeline.app_folder(app.data.parent).name
+    assert [text for text in window.texts() if text.endswith(f" · build {build}")], window.texts()
     restart, pid = window.find("Button", "Restart Talker"), app.pid("talker")
     equals("starts and ends", lambda: counts("talker"), [1, 0])
     restart.press()

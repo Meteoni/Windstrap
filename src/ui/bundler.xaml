@@ -52,6 +52,15 @@
             </StackPanel>
           </Grid>
           <Grid Style="{StaticResource Card}">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="2*"/><ColumnDefinition Width="3*"/></Grid.ColumnDefinitions>
+            <TextBlock Style="{StaticResource Label}" Text="Version"/>
+            <StackPanel Grid.Column="1" Spacing="4">
+              <TextBox x:Name="AppVersion" PlaceholderText="Optional" AutomationProperties.Name="App version"/>
+              <TextBlock x:Name="VersionFeedback" FontSize="13" Visibility="Collapsed" TextWrapping="Wrap" Foreground="{ThemeResource SystemFillColorCriticalBrush}"
+                         Text="A version can't contain \ / : * ? &quot; &lt; &gt; | or end with a period."/>
+            </StackPanel>
+          </Grid>
+          <Grid Style="{StaticResource Card}">
             <Grid.ColumnDefinitions>
               <ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/>
             </Grid.ColumnDefinitions>
@@ -126,6 +135,14 @@
               <TextBlock x:Name="CompilerFeedback" FontSize="13" Visibility="Collapsed" TextWrapping="Wrap" MaxLines="3" TextTrimming="CharacterEllipsis"/>
               <HyperlinkButton x:Name="GetWindhawk" Content="Get Windhawk" NavigateUri="https://windhawk.net/" Padding="0,2" Visibility="Collapsed"/>
             </StackPanel>
+          </Grid>
+          <Grid Style="{StaticResource Card}">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+            <StackPanel Spacing="2">
+              <TextBlock Style="{StaticResource Label}" Text="Create a zip for sharing"/>
+              <TextBlock FontSize="13" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="Leaves out your own settings and logs."/>
+            </StackPanel>
+            <ToggleSwitch x:Name="CreateZip" Grid.Column="1" MinWidth="0" OnContent="" OffContent="" Margin="0,-4,-12,-4" AutomationProperties.Name="Create a zip for sharing"/>
           </Grid>
           <Grid Style="{StaticResource Card}">
             <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>

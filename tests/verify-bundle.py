@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import uuid
+import zipfile
 import zlib
 
 
@@ -258,6 +259,54 @@ def verify_architectures(kit, artifacts):
     print("Injected and hybrid mods were built for x64, x86, and ARM64 as their metadata and the project ask")
 
 
+def verify_zip(kit, artifacts, fixture):
+    """The zip for sharing has the app and nothing else, under names that Explorer shows."""
+    folder = artifacts / "zip"
+    folder.mkdir()
+    # tar gives names that begin with @ or - another meaning, and needs to be told to write others as UTF-8.
+    name, version = "@\u00dcberblick \u65e5\u672c", "1.4.0-beta 2"
+    project = {"version": 1, "appId": str(uuid.uuid4()), "name": name, "output": str(folder / "app"), "modules": [{"source": str(fixture)}]}
+    bundle = build(kit, folder, project | {"zip": True})
+    assert (bundle / f"{name}.zip").is_file()
+    for private in ("data/log.txt", "Mine.exe", "app/mine.txt"):
+        (bundle / private).parent.mkdir(exist_ok=True)
+        (bundle / private).write_text("private", encoding="utf-8")
+    mine = bundle / f"{name} {version}.zip"
+    mine.write_bytes(b"user-owned contents")
+    build(kit, folder, project | {"zip": True, "appVersion": version}, "Bundle would overwrite your file")
+    assert mine.read_bytes() == b"user-owned contents"
+    mine.unlink()
+    for attempt in range(2):  # The second one replaces the first.
+        build(kit, folder, project | {"zip": True, "appVersion": version})
+    (bundle / "app/mine.txt").unlink()
+    assert {file.name for file in bundle.glob("*.zip")} == {mine.name}
+    app = app_folder(bundle)
+    with zipfile.ZipFile(mine) as archive:
+        files = {entry.filename: archive.read(entry) for entry in archive.infolist() if not entry.is_dir()}
+    catalog_name = f"app/{app.name}/resources/app-catalog.json"
+    catalog, shared = json.loads((bundle / catalog_name).read_text(encoding="utf-8")), json.loads(files.pop(catalog_name))
+    assert catalog["appVersion"] == version and catalog["inventory"] == [*shared["inventory"], mine.name], "The zip itself isn't in the zip"
+    assert {*files, catalog_name} == {*shared["inventory"]}, files.keys() ^ {*shared["inventory"]}
+    assert all((bundle / file).read_bytes() == data for file, data in files.items())
+
+    program = str(bundle / f"{name}.exe")
+    api = ctypes.WinDLL("version")
+    info = ctypes.create_string_buffer(api.GetFileVersionInfoSizeW(program, None))
+    assert api.GetFileVersionInfoW(program, 0, len(info), info)
+    value, size = ctypes.c_void_p(), ctypes.c_uint()
+
+    def query(path):
+        assert api.VerQueryValueW(info, path, ctypes.byref(value), ctypes.byref(size)), path
+        return value.value
+    details = {key: ctypes.wstring_at(query(f"\\StringFileInfo\\040904B0\\{key}")) for key in ("FileDescription", "FileVersion", "ProductName", "ProductVersion")}
+    assert details == {"FileDescription": name, "FileVersion": version, "ProductName": name, "ProductVersion": version}, details
+    assert struct.unpack_from("<2I", ctypes.string_at(query("\\"), 16), 8) == (0x10004, 0)
+    build(kit, folder, project | {"appVersion": "1:0"}, "Enter a version")
+    build(kit, folder, project)
+    assert not mine.exists() and (bundle / "Mine.exe").exists() and (bundle / "data/log.txt").exists()
+    return "The zip for sharing had the whole app, and no settings, logs, or other files"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kit", nargs="?", type=pathlib.Path, default=ROOT / "dist" / "Windstrap")
@@ -330,9 +379,12 @@ def main():
         build(kit, artifacts, fixture_project, expected)
         assert digest(good_catalog) == good_digest and app_folder(bundle) in good_catalog.parents
     print("Malformed settings, an incompatible architecture, and code that doesn't compile were rejected; last bundle stayed usable")
-    verify_source_encoding(kit, artifacts, example, fixture)
-    verify_combined(kit, artifacts)
-    verify_architectures(kit, artifacts)
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        zipped = pool.submit(verify_zip, kit, artifacts, fixture)
+        verify_source_encoding(kit, artifacts, example, fixture)
+        verify_combined(kit, artifacts)
+        verify_architectures(kit, artifacts)
+        print(zipped.result())
     if args.reference_mods:
         verify_variants(kit, artifacts, ROOT / "examples" / "desktop-tools.json", "desktop-tools")
 

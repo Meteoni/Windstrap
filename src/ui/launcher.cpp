@@ -2391,6 +2391,12 @@ void SettingsWindow::render_advanced(const Entry& entry, StackPanel panel) {
         identity.Margin({3, 2, 0, 0});
         panel.Children().Append(identity);
     }
+    const auto version = catalog.value("appVersion", "");
+    auto build = secondary(wide(catalog.at("name").get<std::string>() + (version.empty() ? "" : " " + version)) + L" · build " + root.filename().wstring());
+    build.FontSize(12);
+    build.IsTextSelectionEnabled(true);
+    build.Margin({3, 2, 0, 0});
+    panel.Children().Append(build);
 }
 // A card that opens a section on a page of its own.
 Button SettingsWindow::section_link(ModulePage& page, SettingsSection& item) {
