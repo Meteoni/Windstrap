@@ -8,6 +8,7 @@
 #include <winrt/Microsoft.UI.Composition.h>
 #include <winrt/Microsoft.UI.Input.h>
 #include <winrt/Microsoft.UI.Xaml.Hosting.h>
+#include <winrt/Windows.Globalization.NumberFormatting.h>
 #include <winrt/Windows.UI.Core.h>
 #include <algorithm>
 #include <array>
@@ -1035,6 +1036,26 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
                 if (decimal) commit(std::format("{:.15g}", next));
                 else commit(static_cast<int>(std::round(next)));
             };
+            // The box takes over what is typed when it loses the focus. Follow the text, because Apply or closing the window can come first.
+            control.GotFocus([set_number, followed = false](auto const& sender, RoutedEventArgs const& event) mutable {
+                auto input = event.OriginalSource().try_as<TextBox>();
+                if (!input || std::exchange(followed, true)) return;
+                input.TextChanged([set_number, box = weak_ref(sender.template as<NumberBox>()), typed = false](auto const& sender, auto&&) mutable {
+                    auto control = box.get();
+                    if (!control) return;
+                    const auto written = text(sender.template as<TextBox>().Text());
+                    if (written == text(control.Text())) { // The text that belongs to the box's value.
+                        if (std::exchange(typed, false)) set_number(control.Value());
+                        return;
+                    }
+                    typed = true;
+                    const auto start = written.find_first_not_of(' ');
+                    if (start == written.npos) return set_number(std::numeric_limits<double>::quiet_NaN());
+                    const auto number = control.NumberFormatter().template as<Windows::Globalization::NumberFormatting::INumberParser>()
+                        .ParseDouble(label(written.substr(start, written.find_last_not_of(' ') - start + 1)));
+                    set_number(number ? number.Value() : control.Value()); // The box goes back to its value if the text isn't a number.
+                });
+            });
             if (format == "slider" && schema.contains("min") && schema.contains("max") && maximum > minimum) {
                 Grid controls;
                 ColumnDefinition span, number;
