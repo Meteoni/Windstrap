@@ -235,4 +235,11 @@ def states(folder):
                                       {"action": "restart", "module": "moody"}, {"action": "separator"}, {"action": "quit"}]}}
 
 
-APPS = {recipe.__name__: recipe for recipe in (editors, several, forms, talk, states)}
+def icons(folder):
+    """Tray Menu Test has a tray icon with a menu of its own. The app adds items to that menu, and shows its own icon only while the module has none."""
+    added = [{"action": "toggle", "module": "plain", "at": "top"}, {"action": "restart", "module": "tray-menu"}, {"action": "settings"}, {"action": "quit"}]
+    return {"name": "Icons", "modules": [{"source": str(FIXTURES / "tray-menu.wh.cpp")}, {"source": str(mod(folder, "plain", "Plain"))}],
+            "tray": MENU | {"icon": "fallback", "menus": {"tray-menu": added}}}
+
+
+APPS = {recipe.__name__: recipe for recipe in (editors, several, forms, talk, states, icons)}

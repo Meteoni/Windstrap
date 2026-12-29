@@ -8,6 +8,7 @@ import concurrent.futures
 import contextlib
 import faulthandler
 import importlib.util
+import json
 import os
 import pathlib
 import re
@@ -52,10 +53,22 @@ class Run:
         project = {"version": 1, "appId": str(uuid.uuid4()), "output": str(folder / "app")} | APPS[name](folder)
         self.bundles[name] = driver.pipeline.build(self.kit, folder, project), project["name"]
 
-    def app(self, name, *arguments, clean=True, files=None):
-        """Start an app of apps.py. It starts with nothing saved, unless clean is False. `files` are JSON values or text to put in its data folder first, and `arguments` its command line."""
+    def app(self, name, *arguments, clean=True, files=None, catalog=None):
+        """Start an app of apps.py. It starts with nothing saved, unless clean is False. `files` are JSON values or text to put in its data folder first, and `arguments` its command line.
+
+        `catalog` is a function that changes what the Bundler wrote about the app, for this start only.
+        """
         bundle, title = self.bundles[name]
         data = bundle / "data"
+        resources = bundle / "app" / "resources"
+        written = resources / "app-catalog.json"
+        original = resources / "app-catalog.original.json"
+        if not original.exists():
+            shutil.copy(written, original)
+        described = json.loads(original.read_text(encoding="utf-8"))
+        if catalog:
+            catalog(described)
+        driver.pipeline.write_json(written, described)
         if clean and data.exists():
             driver.until("the earlier app's data to be free", lambda: shutil.rmtree(data) or True, 10)
         for file, value in (files or {}).items():

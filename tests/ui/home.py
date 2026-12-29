@@ -8,7 +8,7 @@ import subprocess
 import time
 
 from .apps import TARGET
-from .driver import LEFT_CLICK, TRAY_MESSAGE, equals, runtime, stays, until, user32
+from .driver import C, CLOSE, LEFT_CLICK, RIGHT_CLICK, TRAY_MESSAGE, equals, kernel32, picture, runtime, send, stays, until, user32, write_picture
 from .scenario import scenario
 
 CMD = pathlib.Path(os.environ["SystemRoot"]) / "System32/cmd.exe"
@@ -431,4 +431,223 @@ def quit_from_the_sidebar(run):
     item.click()
     window.expect_dialog("Quit Several?")
     window.answer(True)
+    until("the end of every process", lambda: not run.processes.running(), 15)
+
+
+@scenario("several", "editors")
+def app_with_a_single_entry(run):
+    """An app with one module, or with one combined module, has no Home and no sidebar."""
+    def one_group(catalog):
+        catalog["modules"] = [module for module in catalog["modules"] if module["id"] in ("first", "second")]
+        catalog["tray"] = {"leftClick": "settings", "rightClick": "menu", "items": [{"action": "quit"}]}
+    for name, catalog, title, setting in (("editors", None, "Editors Mod", "Color"), ("several", one_group, "Pair", "Word")):
+        app = run.app(name, catalog=catalog)
+        window = app.open_settings()
+        equals("the title", lambda: window.find("Text", id="ModuleTitle").name, title)
+        assert window.find("Edit", setting).exists and window.find("Button", id="EntryEnabled").on
+        assert not any(window.find("ListItem", page).exists for page in ("Home", title)), "There is a sidebar"
+        assert not any(window.find(id=id).exists for id in ("StartInTray", "Startup"))
+        app.stop()
+
+
+@scenario("several")
+def clicks_on_the_tray_icon(run):
+    """Each mouse button does what the project says: open Settings, open the menu, or nothing."""
+    def tray(left, right):
+        return lambda catalog: catalog["tray"].update(leftClick=left, rightClick=right)
+    quiet = lambda app: app.alive and not app.settings_window() and not runtime.windows(app.process.pid, "#32768")
+    app = run.app("several", catalog=tray("menu", "none"))
+    user32.PostMessageW(app.host, TRAY_MESSAGE, 0, RIGHT_CLICK)
+    stays("nothing opens", lambda: quiet(app))
+    app.tray_menu("Disable Plain", click=LEFT_CLICK)
+    equals("the module's state", lambda: app.state("plain"), "stopped")
+    app.stop()
+    app = run.app("several", catalog=tray("none", "settings"))
+    user32.PostMessageW(app.host, TRAY_MESSAGE, 0, LEFT_CLICK)
+    stays("nothing opens", lambda: quiet(app))
+    user32.PostMessageW(app.host, TRAY_MESSAGE, 0, RIGHT_CLICK)
+    until("Settings", app.settings_window, 15)
+
+
+@scenario("several")
+def app_without_an_icon(run):
+    """An app that never has an icon opens Settings when it is started, also a second time, and goes on when Settings is closed."""
+    app = run.app("several", catalog=lambda catalog: catalog["tray"].update(icon="never"))
+    until("Settings", app.settings_window, 15)
+    window = app.open_settings()
+    assert window.find(id="StartInTray").name == "Start hidden: On"
+    window.close()
+    until("Settings closed", lambda: not app.settings_window() and len(runtime.windows(app.process.pid, "Windstrap.TrayHost")) == 1)
+    stays("the app goes on", lambda: app.alive and not app.has_icon() and app.state("plain") == "running")
+    assert start_again(app) == 0
+    until("Settings", app.settings_window, 15)
+    assert app.alive and not app.has_icon()
+
+
+@scenario("several")
+def start_with_windows(run):
+    """With -tray-only, as the startup task starts it, the app only shows its icon, or also Settings if Start in tray is off."""
+    app = run.app("several", "-tray-only")
+    until("the tray icon", app.has_icon)
+    equals("the module's state", lambda: app.state("plain"), "running")
+    stays("Settings closed", lambda: not app.settings_window())
+    assert app.open_settings().find(id="StartInTray").name == "Start in tray: On"
+    app.stop()
+    app = run.app("several", "-tray-only", files={"window.json": {"startInTray": False}})
+    until("Settings", app.settings_window, 15)
+    assert app.has_icon() and app.open_settings().find(id="StartInTray").name == "Start in tray: Off"
+
+
+@scenario("several")
+def startup_menu(run):
+    """Startup offers each way to start with Windows and marks the current one. Escape changes nothing. Nothing is chosen here."""
+    def choices(window):
+        window.find(id="Startup").click()
+        items = until("the menu", lambda: window.find("MenuItem", "Off").exists and [item for item in ("Off", "On", "Normal", "Administrator") if window.find("MenuItem", item).exists])
+        assert window.find("MenuItem", "Off").on and not any(window.find("MenuItem", item).on for item in items[1:])
+        window.keys("escape")
+        until("a closed menu", lambda: not window.find("MenuItem", "Off").exists)
+        assert window.find(id="Startup").name == "Run at startup: Off" and not window.find(id="StartInTray").enabled
+        return items
+    app = run.app("several")
+    assert choices(app.open_settings()) == ["Off", "Normal", "Administrator"]
+    app.stop()
+    app = run.app("several", catalog=lambda catalog: catalog.update(administrator=True))
+    assert choices(app.open_settings()) == ["Off", "On"]
+
+
+@scenario("several")
+def folder_that_cannot_be_written(run):
+    """An app in a folder where it can't save says so and ends."""
+    bundle, name = run.bundles["several"]
+    run.app("several").stop()  # Without data of an earlier scenario
+    everyone = "*S-1-1-0"
+    subprocess.run(["icacls", bundle / "data", "/deny", f"{everyone}:(OI)(CI)(WD,AD)"], check=True, capture_output=True)
+    try:
+        process = subprocess.Popen([bundle / f"{name}.exe"])
+        box = until("the message", lambda: runtime.windows(process.pid, "#32770"), 15)[0]
+        text = C.create_unicode_buffer(1024)
+        send(user32.GetDlgItem(C.c_void_p(box), 0xFFFF), 0xD, 1024, C.addressof(text))
+        assert text.value == "Several can't save changes in its folder. Move it to another one.", text.value
+        user32.PostMessageW(box, CLOSE, 0, 0)
+        until("the end of every process", lambda: not run.processes.running())
+    finally:
+        subprocess.run(["icacls", bundle / "data", "/remove:d", everyone], check=True, capture_output=True)
+
+
+@scenario("several")
+def program_of_an_administrator(run):
+    """A module for a program that runs with more rights than the app says what is missing. Windows itself keeps the app out of dwm.exe."""
+    assert not C.windll.shell32.IsUserAnAdmin(), "Run this without administrator rights. Otherwise the module would really load into dwm.exe"
+
+    def for_dwm(catalog):
+        module = next(module for module in catalog["modules"] if module["id"] == "inside")
+        module["targets"] = module["metadata"]["include"] = ["dwm.exe"]
+    app = run.app("several", catalog=for_dwm)
+    window = app.open_settings()
+    window.shows("Loading into dwm.exe requires administrator privileges")
+    equals("the status", status(window, "Inside"), "Loading into dwm.exe requires administrator privileges")
+
+
+@scenario("several")
+def picture_behind_home(run):
+    """The picture is only on Home. If it can't be opened, Home looks as it does without one."""
+    bundle, _ = run.bundles["several"]
+    folder = bundle / "app" / "resources"
+    write_picture(folder / "red.png", 64, 64, b"\0\0\xff\0" * 64 * 64)
+    (folder / "broken.png").write_bytes(b"not a picture")
+
+    def reds(window):
+        """How many pixels are clearly red."""
+        width, height, pixels = picture(window.handle)
+        return sum(red - green > 100 and red - blue > 100 for blue, green, red in zip(pixels[0::4], pixels[1::4], pixels[2::4]))
+    plain = height = None
+    for file in (None, "resources/broken.png", "resources/red.png", "wallpaper"):
+        app = run.app("several", catalog=lambda catalog: catalog.update(backdrop=file) if file else None)
+        window = app.open_settings()
+        until("the state of each entry", lambda: {"Running", f"Waiting for {TARGET}"} <= set(window.texts()))
+        title, top = window.find("Text", id="ModuleTitle"), window.find(id="TitleBar")
+        place = lambda: title.area[1] - top.area[1]
+        if file is None:
+            plain, height = reds(window), place()
+        elif file == "wallpaper":
+            path = C.create_unicode_buffer(1024)
+            user32.SystemParametersInfoW(0x73, 1024, path, 0)  # The user's own wallpaper, if there is one
+            until("room for the wallpaper", lambda: place() == (lower if pathlib.Path(path.value).is_file() else height))
+        elif file == "resources/broken.png":
+            until("the same Home as without a picture", lambda: place() == height and abs(reds(window) - plain) < 50)
+        else:
+            shown = lambda: reds(window) > plain + 5000
+            until("the picture", shown)
+            lower = place()
+            assert lower > height
+            go(window, "Plain")
+            until("a page without the picture", lambda: not shown())
+            go(window, "Home")
+            until("the picture", shown)
+        app.stop()
+
+
+@scenario("editors", "several")
+def question_from_a_minimized_window(run):
+    """Quit in the tray menu brings Settings to the front with its question, if it is minimized or behind another window."""
+    app = run.app("editors")
+    window = app.open_settings()
+    window.find("Edit", "Color").set("UNSAVED")
+    equals("the status", lambda: window.find("Text", id="Status").name, "Unsaved changes")
+    window.minimize()
+
+    def quit():
+        user32.keybd_event(0x12, 0, 0, 0)
+        user32.keybd_event(0x12, 0, 2, 0)
+        user32.AllowSetForegroundWindow(app.process.pid)
+        app.tray_menu("Quit")
+        window.expect_dialog("Quit Editors?")
+        until("Settings in front", lambda: window.in_front and not user32.IsIconic(C.c_void_p(window.handle)))
+        window.answer(False)
+        until("a closed dialog", lambda: not window.dialog())
+    quit()
+    other = run.app("several").open_settings()
+    other.front()
+    assert not window.in_front
+    quit()
+    assert app.alive and window.find("Edit", "Color").value == "UNSAVED"
+
+
+@scenario("icons")
+def icon_and_menu_of_a_module(run):
+    """The app's icon is only there while the module has none. The items that the app adds to the module's menu work like in its own menu."""
+    app = run.app("icons", files={"tray-menu/preferences.json": {"logging": "mod"}})
+    window = app.open_settings()
+    switch = window.find("Button", "Turn on Tray Menu Test")
+    own_icon = lambda: until("only the module's icon", lambda: "icon 1: 1" in app.log("tray-menu") and not app.has_icon(), 10)
+    own_icon()
+    added = ["Say &hello", "", "Mod settings\tF2", "", "Restart Tray Menu Test", "Icons settings", "Quit Icons"]
+    assert runtime.click(app, [runtime.DOWN, runtime.ENTER]) == ["Disable Plain", "", *added]
+    until("Off on Home", lambda: app.state("plain") == "stopped" and not window.find("Button", "Turn on Plain").on)
+    assert runtime.click(app, [runtime.DOWN, runtime.DOWN, runtime.ENTER]) == ["Enable Plain", "", *added]
+    until("the mod's own item", lambda: "chose 1" in app.log("tray-menu"))
+    assert app.state("plain") == "stopped"
+
+    pid = app.pid("tray-menu")
+    runtime.click(app, [runtime.UP] * 3 + [runtime.ENTER])
+    until("another process", lambda: app.pid("tray-menu") not in (0, pid) and app.state("tray-menu") == "running", 10)
+    until("the icon of the new process", lambda: app.log("tray-menu").count("icon 1: 1") == 2 and not app.has_icon(), 10)
+    window.close()
+    until("Settings closed", lambda: not app.settings_window())
+    runtime.click(app, [runtime.UP] * 2 + [runtime.ENTER])
+    until("Settings", app.settings_window, 15)
+    window = app.open_settings()
+
+    switch.window = window
+    switch.turn(False)
+    until("the app's icon", app.has_icon)
+    switch.turn(True)
+    until("the module's icon", lambda: app.log("tray-menu").count("icon 1: 1") == 3 and not app.has_icon(), 10)
+    process = kernel32.OpenProcess(1, False, app.pid("tray-menu"))
+    assert kernel32.TerminateProcess(C.c_void_p(process), 9)
+    kernel32.CloseHandle(process)
+    window.shows("The module exited (9)")
+    until("the app's icon", app.has_icon)
+    assert app.tray_menu("Quit") == ["Settings", "Quit"]
     until("the end of every process", lambda: not run.processes.running(), 15)

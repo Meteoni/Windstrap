@@ -662,13 +662,13 @@ def has_desktop():
 
 # Evidence
 
-def save_picture(window, file):
-    """Save a window as PNG, also if something covers it."""
+def picture(window):
+    """The width, the height, and the pixels of a window, also if something covers it. A pixel has 4 bytes: blue, green, red, and an empty one."""
     area = W.RECT()
     user32.GetWindowRect(C.c_void_p(window), C.byref(area))
     width, height = area.right - area.left, area.bottom - area.top
     if width <= 0 or height <= 0:
-        return
+        return 0, 0, b""
     screen = user32.GetDC(None)
     canvas = gdi32.CreateCompatibleDC(C.c_void_p(screen))
     bitmap = gdi32.CreateCompatibleBitmap(C.c_void_p(screen), width, height)
@@ -681,9 +681,20 @@ def save_picture(window, file):
     gdi32.DeleteObject(C.c_void_p(bitmap))
     gdi32.DeleteDC(C.c_void_p(canvas))
     user32.ReleaseDC(None, C.c_void_p(screen))
+    return width, height, pixels.raw
+
+
+def save_picture(window, file):
+    """Save a window as PNG."""
+    width, height, pixels = picture(window)
+    if pixels:
+        write_picture(file, width, height, pixels)
+
+
+def write_picture(file, width, height, pixels):
     colors = bytearray(width * height * 3)
     for channel in range(3):
-        colors[channel::3] = pixels.raw[2 - channel::4]
+        colors[channel::3] = pixels[2 - channel::4]
     rows = b"".join(b"\0" + colors[row * width * 3:(row + 1) * width * 3] for row in range(height))
     chunk = lambda kind, data: struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
     file.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows, 6)) + chunk(b"IEND", b""))
@@ -745,9 +756,9 @@ class App(runtime.App):
         except FileNotFoundError:
             return {}
 
-    def open_menu(self):
+    def open_menu(self, click=RIGHT_CLICK):
         """Right-click the tray icon. Returns the menu's window and its labels. A separator has an empty label. `gray` has the labels that can't be chosen."""
-        user32.PostMessageW(self.host, TRAY_MESSAGE, 0, RIGHT_CLICK)
+        user32.PostMessageW(self.host, TRAY_MESSAGE, 0, click)
         popup = until("the tray menu", lambda: runtime.windows(self.process.pid, "#32768"))[0]
         menu = until("the contents of the tray menu", lambda: send(popup, GET_MENU))
         self.gray, labels, label = set(), [], C.create_unicode_buffer(256)
@@ -758,9 +769,9 @@ class App(runtime.App):
                 self.gray.add(label.value)
         return popup, labels
 
-    def tray_menu(self, choose=None):
+    def tray_menu(self, choose=None, click=RIGHT_CLICK):
         """Right-click the tray icon, and choose the item with this label or close the menu. Returns the labels."""
-        popup, labels = self.open_menu()
+        popup, labels = self.open_menu(click)
         steps = [label for label in labels if label].index(choose) + 1 if choose else 0
         for key in [runtime.DOWN] * steps + [runtime.ENTER if choose else runtime.ESCAPE]:
             user32.PostMessageW(popup, 0x100, key, 0)
