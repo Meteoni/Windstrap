@@ -306,3 +306,277 @@ def members_of_a_combined_module(run):
     box.set("b.exe\rd.exe")
     window.find("Button", "Save Custom process inclusion list").press()
     equals("the saved lists", lambda: [app.options(id).get("include") for id in ("own", "guest", "other")], [None, ["b.exe", "d.exe"], ["b.exe", "d.exe"]])
+
+
+INCLUDE, EXCLUDE = "Custom process inclusion list", "Custom process exclusion list"
+OWN_LISTS, CRITICAL = "Ignore mod inclusion/exclusion lists", "Consider inclusion list patterns for critical system processes"
+OTHER = "windstrap-ui-other.exe"  # Another program that only the test starts.
+
+
+@scenario("talk")
+def process_lists(run):
+    """The process lists and options are saved and decide which programs a mod loads into. Each list has its own Save button."""
+    app = run.app("talk")
+    target, other = (run.program("C:\\Windows\\System32\\cmd.exe", name) for name in (TARGET, OTHER))
+    until("the mod in its program", lambda: inside(app, target, "visitor"))
+    window = app.open_settings("talker")
+    advanced(window)
+    assert not any(window.find(name=name).exists for name in (INCLUDE, EXCLUDE, OWN_LISTS, CRITICAL))
+    advanced(window, "Visitor")
+    include, exclude = window.find("Edit", INCLUDE), window.find("Edit", EXCLUDE)
+    save_include, save_exclude = window.find("Button", f"Save {INCLUDE}"), window.find("Button", f"Save {EXCLUDE}")
+    saved = lambda name: app.options("visitor").get(name)
+    assert not save_include.enabled and not save_exclude.enabled
+
+    include.set(f"  {OTHER}  \r\r \t \rwindstrap-ui-<none>.exe")
+    window.shows("The process list contains invalid characters which will be stripped: < >")
+    assert save_include.enabled and not save_exclude.enabled and saved("include") is None
+    save_include.press()
+    equals("the saved list", lambda: saved("include"), [OTHER, "windstrap-ui-none.exe"])
+    equals("the box", lambda: include.value.splitlines(), [OTHER, "windstrap-ui-none.exe"])
+    equals("the status", lambda: status(window), "Saved.")
+    equals("Save", lambda: save_include.enabled, False)
+    until("no warning", lambda: not any("invalid characters" in text for text in window.texts()))
+    until("the mod in the added program too", lambda: inside(app, other, "visitor"), 10)
+    assert inside(app, target, "visitor") and not inside(app, other, "guest")
+
+    kept = include.value
+    include.set("typed.exe")
+    equals("Save", lambda: save_include.enabled, True)
+    window.replace(exclude, TARGET)
+    equals("Save", lambda: save_exclude.enabled, True)
+    window.keys("ctrl+s")
+    equals("the saved list", lambda: saved("exclude"), [TARGET])
+    until("the excluded program without the mod", lambda: not inside(app, target, "visitor"))
+    assert inside(app, other, "visitor") and saved("include") == [OTHER, "windstrap-ui-none.exe"] and include.value == "typed.exe"
+    equals("Save", lambda: (save_include.enabled, save_exclude.enabled), (True, False))
+    include.set(kept)
+    equals("Save", lambda: save_include.enabled, False)
+    exclude.set("")
+    save_exclude.press()
+    equals("the saved list", lambda: saved("exclude"), [])
+    until("the mod in its program again", lambda: inside(app, target, "visitor"))
+
+    window.find("Button", OWN_LISTS).turn(True)
+    equals("the saved option", lambda: saved("customOnly"), True)
+    until("the mod only in the custom list's program", lambda: not inside(app, target, "visitor") and inside(app, other, "visitor"))
+    window.find("Button", OWN_LISTS).turn(False)
+    until("the mod in both programs", lambda: inside(app, target, "visitor") and inside(app, other, "visitor"))
+    include.set("")
+    save_include.press()
+    until("the mod only in its own program", lambda: inside(app, target, "visitor") and not inside(app, other, "visitor"))
+    ini = lambda: (app.data / "engine" / "Mods" / "visitor.ini").read_text(encoding="utf-16").splitlines()
+    for on in (True, False):
+        window.find("Button", CRITICAL).turn(on)
+        equals("the saved option", lambda: saved("criticalPatterns"), on)
+        until("the engine's option", lambda: f"PatternsMatchCriticalSystemProcesses={on:d}" in ini())
+    assert app.options("visitor") == {"include": [], "exclude": [], "customOnly": False, "criticalPatterns": False}
+
+
+@scenario("talk")
+def unsaved_process_list(run):
+    """A process list that isn't saved is kept while other pages are open, and closing the window asks."""
+    app = run.app("talk")
+    window = app.open_settings("visitor")
+    advanced(window)
+    box = window.find("Edit", EXCLUDE)
+    box.set("typed.exe")
+    advanced(window, "Talker")
+    advanced(window, "Visitor")
+    assert box.value == "typed.exe" and window.find("Button", f"Save {EXCLUDE}").enabled and not window.find("Edit", INCLUDE).value
+    window.close()
+    window.expect_dialog("Unsaved settings")
+    window.answer(False)
+    equals("the open dialog", window.dialog, None)
+    assert box.value == "typed.exe" and app.options("visitor").get("exclude") is None
+    box.set("")
+    equals("Save", lambda: window.find("Button", f"Save {EXCLUDE}").enabled, False)
+    window.close()
+    until("closed Settings", lambda: not window.open)
+
+
+@scenario("talk")
+def options_that_can_not_be_saved(run):
+    """After a failed save, the controls show what is saved, typed text stays, and so does the error. Other messages go."""
+    damaged = '{"enabled": true, "include": ["a.exe"'
+    app = run.app("talk", files={"visitor/preferences.json": damaged})
+    file = app.data / "visitor" / "preferences.json"
+    window = app.open_settings("visitor")
+    failed = "Could not save this option."
+    advanced(window)
+    log_modes(window).choose("Mod logs")
+    equals("the status", lambda: status(window), failed)
+    until("the saved choice", lambda: chosen(log_modes(window)).GetElement(0).CurrentName == "None")
+    for name in (OWN_LISTS, CRITICAL):
+        window.find("Button", name).turn(True)
+        equals("the status", lambda: status(window), failed)
+        until("the saved state", lambda: not window.find("Button", name).on)
+    box, save = window.find("Edit", INCLUDE), window.find("Button", f"Save {INCLUDE}")
+    box.set("typed.exe")
+    save.press()
+    stays("the error, the text, and Save", lambda: status(window) == failed and box.value == "typed.exe" and save.enabled, 4.6)  # Others go after 4 seconds.
+    assert file.read_text(encoding="utf-8") == damaged
+
+    advanced(window, "Talker")
+    log_modes(window).choose("Mod logs")
+    equals("the status", lambda: status(window), "Saved.")
+    equals("the status after a while", lambda: status(window), "Running", 6)
+
+
+@scenario("talk")
+def drafts_on_advanced(run):
+    """Advanced keeps the draft, has Apply only while something is unsaved, and keeps text in the JSON box that isn't saved."""
+    app = run.app("talk")
+    window = app.open_settings("talker")
+    word, button = window.find("Edit", "Word"), window.find("Button", id="Apply")
+    views = [window.find("ListItem", name) for name in ("Settings", "Advanced")]
+    advanced(window)
+    assert not button.exists and not window.find("Button", id="Restore").exists
+    views[0].select()
+    word.set("draft")
+    advanced(window)
+    assert button.enabled and not window.find("Button", id="Restore").exists
+    views[0].select()
+    equals("the draft", lambda: word.value, "draft")
+    assert app.saved("talker")["Word"] == "one"
+    advanced(window)
+    go(window, "Visitor")
+    assert views[0].selected and not views[1].selected and word.value == "one"
+    advanced(window, "Talker")
+    button.press()
+    saves(app, "talker", Word="draft")
+    until("no Apply", lambda: not button.exists)
+    equals("the word that the mod got", lambda: noted(app, "talker").get("Word"), "draft")
+
+    box = window.find("Edit", "Settings of Talker as JSON")
+    window.find("Button", "Load").press()
+    until("the settings as JSON", lambda: '"draft"' in box.value)
+    whole = box.value
+    typed = whole.replace("draft", "typed")
+    box.set(typed)
+    advanced(window, "Visitor")
+    advanced(window, "Talker")
+    assert box.value == typed and window.find("Button", "Save").enabled
+    window.close()
+    window.expect_dialog("Unsaved settings")
+    window.answer(False)
+    equals("the open dialog", window.dialog, None)
+    assert box.value == typed and app.saved("talker")["Word"] == "draft"
+    window.find("Button", "Load").press()
+    equals("the settings as JSON", lambda: box.value, whole)
+    for text in (typed, "", whole):  # Save shows when the window has seen the text.
+        box.set(text)
+        equals("Save", lambda: window.find("Button", "Save").enabled, bool(text))
+    window.close()
+    until("closed Settings", lambda: not window.open)
+
+
+@scenario("editors")
+def mistakes_in_json_and_yaml(run):
+    """Text that doesn't fit the mod changes nothing, and the message names the setting or the line."""
+    app = run.app("editors")
+    window = app.open_settings()
+    before = app.saved("editors")
+    advanced(window)
+    box, save = window.find("Edit", "Settings of Editors Mod as JSON"), window.find("Button", "Save")
+    untouched = lambda: app.saved("editors") == before and not window.find("Button", id="Apply").exists
+    for text, message in (('{"Color": "blue", "Nope": 1}', "Unknown or duplicate setting Nope"), ('{"Color": "blue", "Size": "big"}', "Size expects an integer"),
+                          ('{"Color": "blue", "Slide": 500}', "Slide expects a number within its declared range"), ("[1]", "Settings must be a JSON object"),
+                          ('{"Color": {"a": 1}}', "Color expects a single value")):
+        box.set(text)
+        save.press()
+        equals("the status", lambda: status(window), message)
+        assert untouched() and box.value == text
+    window.find("Button", "Load").press()
+
+    window.find("Button", "Edit as YAML…").press()
+    yaml = window.find("Edit", "YAML settings")
+    for text, message in (('Color: blue\nSize: "x', "YAML line "), ("Color: blue\nNope: 1", "Unknown or duplicate setting Nope"),
+                          ("Color: blue\nSize: big", "Size expects an integer"), ("Color: blue\nSlide: 500", "Slide expects a number within its declared range")):
+        yaml.set(text)
+        window.answer(True)
+        window.shows(message)
+        assert window.dialog() == "Edit settings as YAML"
+    window.answer(False)
+    equals("the open dialog", window.dialog, None)
+    assert untouched()
+    window.find("ListItem", "Settings").select()
+    assert window.find("Edit", "Color").value == "red"
+
+
+@scenario("talk")
+def yaml_drafts(run):
+    """The YAML dialog shows the draft, keeps comments until the form is used, and forgets what is canceled."""
+    app = run.app("talk")
+    window = app.open_settings("talker")
+    word, yaml, button = window.find("Edit", "Word"), window.find("Edit", "YAML settings"), window.find("Button", id="Apply")
+
+    def open_yaml():
+        advanced(window)
+        window.find("Button", "Edit as YAML…").press()
+        window.expect_dialog("Edit settings as YAML")
+        return yaml.value.splitlines()
+    word.set("unsaved")
+    assert open_yaml() == ['"Word": "unsaved"', '"Size": 7']
+    text = ["# Mine", "Word: written # here", "Size: 8"]
+    yaml.set("\r".join(text))
+    window.answer(True)
+    equals("the open dialog", window.dialog, None)
+    equals("the status", lambda: status(window), "YAML draft updated. Apply to save.")
+    assert app.saved("talker")["Word"] == "one"
+    window.find("ListItem", "Settings").select()
+    equals("the editor", lambda: word.value, "written")
+    apply(window)
+    saves(app, "talker", Word="written", Size=8)
+    equals("the word that the mod got", lambda: noted(app, "talker").get("Word"), "written")
+    assert open_yaml() == text
+
+    # Canceled text doesn't count as unsaved.
+    yaml.set("Word: canceled")
+    window.answer(False)
+    equals("the open dialog", window.dialog, None)
+    assert not button.exists
+    assert open_yaml() == text
+    yaml.set("Word: canceled")
+    window.front()
+    window.keys("escape")
+    until("a dialog that has closed", lambda: not window.find("Window", "Popup").exists)
+    window.close()
+    until("closed Settings", lambda: not window.open)
+    window = app.open_settings("talker")
+    word, yaml = window.find("Edit", "Word"), window.find("Edit", "YAML settings")
+    assert word.value == "written" and open_yaml() == text
+    window.answer(False)
+    equals("the open dialog", window.dialog, None)
+
+    window.find("ListItem", "Settings").select()
+    word.set("form")
+    assert open_yaml() == ['"Word": "form"', '"Size": 8']
+
+
+@scenario("editors", "talk")
+def options_of_a_single_module(run):
+    """An app with one module has the app's options on Advanced, because it has no sidebar. Quit there asks and ends everything."""
+    names = [("Button", "Start in tray"), ("ComboBox", "Run at startup"), ("Button", "Quit")]
+    app = run.app("talk")
+    window = app.open_settings("talker")
+    advanced(window)
+    assert window.find(id="Startup").exists and not any(window.find(kind, name).exists for kind, name in names)
+    app.stop()
+    until("the end of the first app", lambda: not run.processes.running())
+
+    app = run.app("editors")
+    window = app.open_settings()
+    assert not any(window.find(id=id).exists for id in ("StartInTray", "Startup", "ShowLog"))
+    advanced(window)
+    tray, startup, quit = (window.find(kind, name) for kind, name in names)
+    assert chosen(startup).GetElement(0).CurrentName == "Off" and not tray.enabled and quit.enabled
+    quit.press()
+    window.expect_dialog("Quit Editors?")
+    window.answer(False)
+    equals("the open dialog", window.dialog, None)
+    stays("the app", lambda: app.alive and window.open and app.state("editors") == "running")
+    quit.press()
+    window.expect_dialog("Quit Editors?")
+    window.answer(True)
+    until("the end of all its processes", lambda: not app.alive and not run.processes.running(), 15)
