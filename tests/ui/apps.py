@@ -101,7 +101,7 @@ def editors(folder):
 def several(folder):
     """Home with four entries: a module without settings, one with a page per group, one inside another program, and two that are combined."""
     sources = [mod(folder, "plain", "Plain"), mod(folder, "paged", "Paged", groups("A", "B", "C")), mod(folder, "inside", "Inside", "- Text: here\n  $name: Text", TARGET),
-               mod(folder, "first", "First", groups("D")), mod(folder, "second", "Second", "- Word: two\n  $name: Word")]
+               mod(folder, "first", "First", groups("D")), mod(folder, "second", "Second", "- Word: two\n  $name: Word\n- Key: ctrl+alt+75\n  $name: Key\n  #! $format: hotkey")]
     return {"name": "Several", "modules": [{"source": str(source)} | ({"settingsLayout": "pages"} if source.name.startswith("paged") else {}) for source in sources],
             "groups": [{"id": "group:pair", "name": "Pair", "description": "Two modules as one.", "modules": ["first", "second"]}],
             "tray": MENU | {"items": [{"action": "settings"}, {"action": "toggle", "module": "plain"}, {"action": "restart", "module": "plain"},
