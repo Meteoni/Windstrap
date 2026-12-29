@@ -814,7 +814,7 @@ struct SettingsWindow {
     StartupTask startup_task() const { return {app_folder() / (wide(catalog.at("name").get<std::string>()) + L".exe"), state}; }
     std::vector<StartupMode> startup_modes() const;
     int32_t startup_mode() const;
-    void set_startup(Startup mode);
+    fire_and_forget set_startup(Startup mode, std::function<void()> done);
     void show_startup();
     void open_startup_menu();
     // The log can be opened from every page while something is written to it.
@@ -2107,12 +2107,15 @@ int32_t SettingsWindow::startup_mode() const {
     return current == modes.end() ? 0 : static_cast<int32_t>(current - modes.begin());
 }
 
-void SettingsWindow::set_startup(Startup mode) {
-    try { startup_task().set(mode, handle); }
-    catch (const hresult_error& error) {
-        if (error.code() == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return;
-        not_saved(error.message());
+fire_and_forget SettingsWindow::set_startup(Startup mode, std::function<void()> done) {
+    const bool ask = mode == Startup::administrator && StartupTask::for_administrator() && StartupTask::unprotected(app_folder());
+    if (!ask || co_await confirm(view.XamlRoot(), L"Other programs can change this app",
+            L"Any program can change the files in this app's folder. The changed app would then run as administrator each time you sign in.",
+            L"Turn on anyway", L"Cancel")) {
+        try { startup_task().set(mode, handle); }
+        catch (const hresult_error& error) { if (error.code() != HRESULT_FROM_WIN32(ERROR_CANCELLED)) not_saved(error.message()); }
     }
+    done();
 }
 
 void SettingsWindow::show_startup() {
@@ -2138,8 +2141,8 @@ void SettingsWindow::open_startup_menu() {
         choice.Text(titles[index].title);
         choice.IsChecked(index == startup_mode());
         choice.Click([this, index](auto&&, auto&&) {
-            if (const auto mode = startup_modes()[index].mode; mode != startup_task().current()) set_startup(mode);
-            show_startup();
+            if (const auto mode = startup_modes()[index].mode; mode != startup_task().current()) set_startup(mode, [this] { show_startup(); });
+            else show_startup();
         });
         menu.Items().Append(choice);
     }
@@ -2391,9 +2394,10 @@ void SettingsWindow::render_advanced(const Entry& entry, StackPanel panel) {
             auto control = sender.template as<ComboBox>();
             const auto index = control.SelectedIndex();
             if (index < 0 || index == startup_mode()) return;
-            set_startup(startup_modes()[index].mode);
-            control.SelectedIndex(startup_mode());
-            tray.IsEnabled(startup_mode());
+            set_startup(startup_modes()[index].mode, [this, control, tray] {
+                control.SelectedIndex(startup_mode());
+                tray.IsEnabled(startup_mode());
+            });
         });
         row(L"Run at startup", {}, startup);
         row(L"Quit " + wide(catalog.at("name").get<std::string>()), {}, button(L"Quit", [this] { quit(); }));

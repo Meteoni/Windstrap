@@ -937,6 +937,22 @@ def startup_task(run):
         run.remove_tasks()
 
 
+@scenario("several")
+def startup_as_administrator(run):
+    """Before the app becomes something that any program can use to get administrator rights, it says so. Windows isn't asked here."""
+    name = run.startup_task("Several")
+    try:
+        app = run.app("several")
+        window = app.open_settings()
+        choose(window, "Startup", "Administrator")
+        window.expect_dialog("Other programs can change this app")
+        window.answer(False)
+        until("a closed dialog", lambda: not window.dialog())
+        assert task(name) is None and window.find(id="Startup").name == "Run at startup: Off"
+    finally:
+        run.remove_tasks()
+
+
 @scenario("editors")
 def startup_of_a_single_module(run):
     """On the Advanced page of an app with one module, Start in tray can be used while Run at startup is on."""
@@ -952,6 +968,10 @@ def startup_of_a_single_module(run):
         until("Start in tray", lambda: tray.enabled and tray.on)
         tray.turn(False)
         equals("the saved choice", lambda: json.loads((app.data / "window.json").read_text())["startInTray"], False)
+        startup.choose("Administrator")
+        window.expect_dialog("Other programs can change this app")
+        window.answer(False)
+        until("the choice from before", lambda: not window.dialog() and startup.read("choice", lambda element: startup.need(element, "Selection").GetCurrentSelection().GetElement(0).CurrentName) == "Normal")
         startup.choose("Off")
         until("Start in tray that can't be used", lambda: not tray.enabled)
         assert task(name) is None
