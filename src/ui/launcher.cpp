@@ -229,6 +229,7 @@ struct SettingsWindow {
     Microsoft::UI::Dispatching::DispatcherQueueTimer timer{nullptr}, second_click{nullptr};
     POINT opened_at{};
     ULONGLONG pressed_at = 0; // With a mouse button, a pen, or a finger.
+    std::map<std::string, FrameworkElement> stops; // Controls of the current page that can get the focus after a change.
 
     SettingsWindow() : window(), catalog(load_json(root / L"resources/app-catalog.json")) {
         if (catalog.value("version", 0) != 1 || catalog.at("modules").empty()) throw std::runtime_error("Invalid app catalog");
@@ -652,6 +653,15 @@ struct SettingsWindow {
         query.clear();
         named<AutoSuggestBox>(view, L"Search").Text(L"");
     }
+    // Drawing the page again takes the focus from the control that was used. Give it to the one in its place, once that can take it.
+    void focus_on(std::string key) {
+        view.DispatcherQueue().TryEnqueue(Microsoft::UI::Dispatching::DispatcherQueuePriority::Low, [this, key = std::move(key)] {
+            const auto stop = stops.find(key);
+            if (stop == stops.end()) return;
+            const auto inside = Input::FocusManager::FindFirstFocusableElement(stop->second).try_as<Control>();
+            if (const auto control = inside ? inside : stop->second.try_as<Control>()) control.Focus(FocusState::Programmatic);
+        });
+    }
     // The second click of a double click would use what the first one opened. A click in another place counts.
     void ignore_second_click() {
         if (GetTickCount64() - pressed_at > GetDoubleClickTime() || !GetCursorPos(&opened_at)) return;
@@ -671,7 +681,7 @@ struct SettingsWindow {
         render();
         scroll.UpdateLayout();
         scroll.ChangeView(nullptr, 0.0, nullptr, true);
-        if (auto link = Input::FocusManager::FindFirstFocusableElement(named<BreadcrumbBar>(view, L"Crumbs")).try_as<Control>()) link.Focus(FocusState::Programmatic);
+        focus_on("back");
     }
     // Return to the page that links to this section, where the user left it.
     bool go_back() {
@@ -874,6 +884,7 @@ void SettingsWindow::refresh_visibility(ModulePage& page) {
 
 UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& value, const Json& defaults, const std::string& path,
     const std::string& declaration, Level level, bool repeat_item) {
+    const auto place = std::to_string(&page - pages.data()) + ' ' + path; // In stops
     const auto& presentation = page.definition.at("presentation");
     auto overrides = presentation.value("fields", Json::object()).value(declaration, Json::object());
     auto title = repeat_item ? L"Item " + std::to_wstring(std::stoull(path.substr(path.rfind('[') + 1)) + 1)
@@ -940,18 +951,21 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
                 MenuFlyoutItem action;
                 action.Text(direction < 0 ? L"Move up" : direction > 0 ? L"Move down" : L"Remove");
                 action.IsEnabled(direction == 0 || (direction < 0 ? index > 0 : index + 1 < value.size()));
-                action.Click([this, &page, &value, index, direction](auto&&, auto&&) {
+                action.Click([this, &page, &value, index, direction, place](auto&&, auto&&) {
                     if (!direction) value.erase(value.begin() + index);
                     else std::swap(value[index], value[direction < 0 ? index - 1 : index + 1]);
                     ++page.edition;
                     page.notice.clear();
                     page.yaml_text.clear();
+                    const auto next = direction ? index + direction : (std::min)(index + 1, value.size()) - 1;
+                    focus_on(value.empty() ? place + " add" : place + '[' + std::to_string(next) + "] actions");
                     render();
                 });
                 menu.Items().Append(action);
             }
             options.Flyout(menu);
             options.IsEnabled(!preview);
+            stops.emplace(place + '[' + std::to_string(index) + "] actions", options);
             Grid::SetColumn(options, 1);
             row.Children().Append(options);
             list.Children().Append(row);
@@ -959,14 +973,20 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
         StackPanel list_actions;
         list_actions.Orientation(Orientation::Horizontal);
         list_actions.Spacing(8);
-        list_actions.Children().Append(button(L"Add item", [this, &page, &value] {
+        auto add = button(L"Add item", [this, &page, &value, place] {
             value.push_back(nullptr);
             ++page.edition;
+            focus_on(place + " add");
             render();
-        }));
-        list_actions.Children().Append(button(L"Clear list", [this, &page, &value] {
+        });
+        auto clear = button(L"Clear list", [this, &page, &value, place] {
+            focus_on(place + " clear");
             value = Json::array(); ++page.edition; page.notice.clear(); page.yaml_text.clear(); render();
-        }));
+        });
+        stops.emplace(place + " add", add);
+        stops.emplace(place + " clear", clear);
+        list_actions.Children().Append(add);
+        list_actions.Children().Append(clear);
         if (!preview) list.Children().Append(list_actions);
         element = grouping(page, path, title, list, true, false);
     } else {
@@ -1434,7 +1454,11 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
         MenuFlyout reset_menu;
         MenuFlyoutItem reset;
         reset.Text(L"Restore default");
-        reset.Click([this, &page, &value, defaults](auto&&, auto&&) { value = defaults; page.notice.clear(); page.yaml_text.clear(); render(); });
+        stops.emplace(place, editor);
+        reset.Click([this, &page, &value, defaults, place](auto&&, auto&&) {
+            focus_on(place);
+            value = defaults; page.notice.clear(); page.yaml_text.clear(); render();
+        });
         reset_menu.Items().Append(reset);
         if (!preview) row.ContextFlyout(reset_menu);
         if (level == Level::nested) element = row;
@@ -1552,6 +1576,8 @@ void SettingsWindow::render() {
     home_cards.clear();
     member_switches.clear();
     results.clear();
+    stops.clear();
+    if (section) stops.emplace("back", named<BreadcrumbBar>(view, L"Crumbs"));
     if (!current) render_home(panel);
     else if (advanced) render_advanced(entries[*current], panel);
     else if (section) render_fields(pages[section->first], panel, Layout::links, section->second);
@@ -1850,7 +1876,9 @@ void SettingsWindow::render_advanced(const Entry& entry, StackPanel panel) {
             StackPanel editor;
             editor.Spacing(8);
             editor.Children().Append(box);
-            editor.Children().Append(buttons({load, save, button(L"Edit as YAML…", [this, page] { edit_yaml(*page); })}));
+            auto edit = button(L"Edit as YAML…", [this, page] { edit_yaml(*page); });
+            stops.emplace("yaml " + page->id(), edit);
+            editor.Children().Append(buttons({load, save, edit}));
             row(combined ? L"Mod settings: " + page->name() : L"Mod settings", L"Easily export or share your mod settings.", nullptr, editor);
         }
     };
@@ -2185,6 +2213,7 @@ void SettingsWindow::edit_yaml(ModulePage& page) {
             args.Cancel(true);
         }
     });
+    dialog.Closed([this, &page](auto&&, auto&&) { focus_on("yaml " + page.id()); });
     show(dialog, &page);
 }
 
