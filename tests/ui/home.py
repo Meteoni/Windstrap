@@ -12,7 +12,7 @@ import threading
 import time
 
 from .apps import SYMBOL_TARGET, TARGET
-from .driver import C, CLOSE, LEFT_CLICK, RIGHT_CLICK, TRAY_MESSAGE, W, Window, equals, kernel32, picture, runtime, send, stays, task, until, user32, write_picture
+from .driver import C, CLOSE, LEFT_CLICK, RIGHT_CLICK, TRAY_MESSAGE, W, Window, equals, kernel32, picture, runtime, send, stays, task, until, unwritable, user32, write_picture
 from .scenario import scenario
 
 CMD = pathlib.Path(os.environ["SystemRoot"]) / "System32/cmd.exe"
@@ -891,16 +891,6 @@ def choose(window, item, choice):
     """Open the menu of an option at the bottom of the sidebar, and choose from it by name, without the mouse."""
     window.find(id=item).select()
     window.menu(choice)
-
-
-@contextlib.contextmanager
-def unwritable(folder):
-    """Nothing new can be written to this folder."""
-    subprocess.run(["icacls", folder, "/deny", "*S-1-1-0:(OI)(CI)(WD,AD)"], check=True, capture_output=True)
-    try:
-        yield
-    finally:
-        subprocess.run(["icacls", folder, "/remove:d", "*S-1-1-0"], check=True, capture_output=True)
 
 
 @scenario("several")

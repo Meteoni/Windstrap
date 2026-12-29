@@ -773,6 +773,18 @@ def task(name):
     return None if found.returncode else found.stdout.decode("utf-16" if found.stdout.startswith(b"\xff\xfe") else "oem", "replace")
 
 
+# Folders
+
+@contextlib.contextmanager
+def unwritable(folder):
+    """Nothing new can be written to this folder."""
+    subprocess.run(["icacls", folder, "/deny", "*S-1-1-0:(OI)(CI)(WD,AD)"], check=True, capture_output=True)
+    try:
+        yield
+    finally:
+        subprocess.run(["icacls", folder, "/remove:d", "*S-1-1-0"], check=True, capture_output=True)
+
+
 # Evidence
 
 class Witness:

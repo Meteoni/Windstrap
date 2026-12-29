@@ -1,11 +1,12 @@
 """Scenarios for the Bundler."""
 
 import json
+import pathlib
 import shutil
 import uuid
 
-from .apps import FIXTURES, MENU, mod
-from .driver import ROOT, equals, pipeline, runtime, stays, until, user32
+from .apps import EDITORS, FIXTURES, MANY, MENU, groups, mod
+from .driver import C, ROOT, App, equals, kernel32, pipeline, runtime, stays, until, unwritable, user32
 from .scenario import scenario
 
 HEADER, TRAY = FIXTURES / "header-lifecycle.wh.cpp", FIXTURES / "tray-menu.wh.cpp"
@@ -529,3 +530,296 @@ def locate(run):
     equals("the sources", where, {"other": str(other), "second": str(new / "second.wh.cpp"), "third": before["third"]})
     equals("the sidebar", lambda: entries(bundler), ["Other", "Second", "Third"])
     equals("the title", title, "Other")
+
+
+def status(bundler):
+    return bundler.find("Text", id="Status").name
+
+
+def start_build(bundler):
+    build = bundler.find("Button", id="Build")
+    until("Bundle to be enabled", lambda: build.enabled, 20)
+    build.press()
+
+
+def bundle(bundler):
+    """Press Bundle, and wait until the app is ready."""
+    start_build(bundler)
+    bundler.window.shows("Bundle ready", 60)
+
+
+def contents(folder):
+    """Every file in a folder, with what is in it."""
+    return {file.relative_to(folder): file.read_bytes() for file in folder.rglob("*") if file.is_file()}
+
+
+def started_app(run, bundler, *arguments):
+    """Start the app that the Bundler made."""
+    project = bundler.project()
+    app = App(pathlib.Path(project["output"]), project["name"], *arguments)
+    run.started.append(app)
+    return app
+
+
+def left_behind(bundler):
+    """Work folders of a build beside the output."""
+    return [file.name for file in pathlib.Path(bundler.project()["output"]).parent.iterdir() if file.name.startswith(".windstrap-")]
+
+
+@scenario(limit=150)
+def bundle_with_options(run):
+    """The order, the layouts, the description, and the export reach the app, and the window can only be looked at while it is built."""
+    folder = run.folder / "options"
+    folder.mkdir()
+    mods = {id: mod(folder, id, id.title(), settings) for id, settings in (("many", groups(*MANY)), ("single", groups(*MANY)), ("paged", groups("A", "B", "C")),
+                                                                         ("left", groups("L")), ("right", groups("M")))}
+    bundler = run.bundler(run.project("Options", modules=[{"source": str(source)} for source in mods.values()],
+                                      groups=[{"id": "group:both", "name": "Both", "modules": ["left", "right"]}]))
+    window, button = bundler.window, lambda name: bundler.find("Button", name)
+    layout = lambda name: next(module.get("settingsLayout") for module in bundler.project()["modules"] if module["id"] == name)
+    choice = bundler.find("ComboBox", "Settings layout")
+
+    bundler.go("Many")
+    choice.choose("One page")
+    equals("the layout", lambda: layout("many"), "single")
+    choice.choose("Automatic")
+    equals("the layout", lambda: layout("many"), None)
+    bundler.go("Single")
+    choice.choose("One page")
+    bundler.go("Paged")
+    choice.choose("Separate pages")
+    equals("the layouts", lambda: [layout("single"), layout("paged")], ["single", "pages"])
+    bundler.go("Both")
+    choice.choose("Separate pages")
+    bundler.find("Edit", "Description").set("Two of a kind.")
+    equals("the combined module", lambda: [bundler.project()["groups"][0].get(key) for key in ("settingsLayout", "description")], ["pages", "Two of a kind."])
+    button("Move down Left").press()
+    equals("the members", lambda: arrangement(bundler)[1], [["right", "left"]])
+    button("Move up").press()
+    equals("the order", lambda: entries(bundler), ["Many", "Single", "Both", "Right", "Left", "Paged"])
+    bundler.go("App")
+    bundler.find("Button", id="ExportWindhawk").turn(True)
+    equals("the export in the project", lambda: bundler.project().get("exportWindhawk"), True)
+
+    start_build(bundler)
+    until("the name of the step", lambda: status(bundler) == "Preparing bundle…" or status(bundler).startswith("Compiling "))
+    assert not any(control.enabled for control in (bundler.find("Edit", id="AppName"), button("Profile"), page(bundler, "Add mods…"), bundler.find("Button", id="Build")))
+    bundler.go("Paged")
+    assert not any(control.enabled for control in (button("Remove"), button("Move up"), bundler.find("Edit", "Name"), choice))
+    bundler.go("Tray icon")
+    assert not page(bundler, "Add mods…").enabled and not bundler.find("ListItem", "Quit app").enabled
+    until("a mod being compiled", lambda: status(bundler).startswith("Compiling "), 20)
+    assert button("Cancel").enabled and bundler.find("ProgressBar", id="Progress").exists
+    window.shows("Bundle ready", 60)
+    equals("the status", lambda: status(bundler), "5 modules")
+    assert bundler.find("Text", id="PageTitle").name == "Tray icon" and not button("Cancel").exists and not bundler.find("ProgressBar", id="Progress").exists
+    assert all(control.enabled for control in (button("Profile"), page(bundler, "Add mods…"), bundler.find("Button", id="Build"), bundler.find("ListItem", "Quit app")))
+    bundler.go("App")
+    assert bundler.find("Edit", id="AppName").enabled
+
+    output = pathlib.Path(bundler.project()["output"])
+    exported = {file.name for file in contents(output.parent / "out Windhawk")}
+    assert {f"{id}.wh.cpp" for id in mods} | {f"{id}.dll" for id in mods} <= exported, exported
+    assert sorted(file.name for file in output.parent.iterdir()) == ["Options.json", "out", "out Windhawk"]
+    app = started_app(run, bundler)
+    settings = app.open_settings()
+    names = [item.CurrentName for item in settings.find("ListItem", inside=settings.find(id="MenuItemsHost")).matches()]
+    assert [name for name in names if name in ("Many", "Single", "Both", "Paged")] == ["Many", "Single", "Both", "Paged"], names
+    settings.shows("Two of a kind.")
+    for name, group, text, links in (("Many", "Group A", "Text A", True), ("Single", "Group A", "Text A", False), ("Paged", "Group A", "Text A", True), ("Both", "Group M", "Text M", True)):
+        settings.find("ListItem", name, inside=settings.find(id="MenuItemsHost")).select()
+        equals("the page", lambda: settings.find("Text", id="ModuleTitle").name, name)
+        until("the groups", lambda: settings.find("Button", group).exists)
+        assert settings.find("Edit", text).exists != links, name
+    assert [text for text in settings.texts() if text in ("Left", "Right")] == ["Right", "Left"], settings.texts()
+
+
+@scenario(limit=150)
+def cancel_and_close(run):
+    """Cancel and X while bundling leave the app from before as it was, and nothing else."""
+    bundler = run.bundler(run.project("Canceled", modules=[{"source": str(mod(run.folder, "canceled", "Canceled Mod"))}]))
+    window, output = bundler.window, bundler.file.parent / "out"
+    bundle(bundler)
+    before = contents(output)
+    compiling = lambda: until("a mod being compiled", lambda: status(bundler).startswith("Compiling "), 20)
+
+    start_build(bundler)
+    compiling()
+    work, = left_behind(bundler)
+    with open(output.parent / work / "portable" / "Canceled.exe", "rb"):  # Cleaning up takes a moment longer this way.
+        bundler.find("Button", id="Cancel").press()
+        equals("the status", lambda: status(bundler), "Canceling…")
+        assert not bundler.find("Button", id="Cancel").enabled
+    window.shows("Canceled", 15)
+    until("the end of the build", lambda: bundler.find("Button", id="Build").enabled)
+    assert contents(output) == before and not left_behind(bundler)
+    app = started_app(run, bundler)
+    until("the module", lambda: app.state("canceled") == "running", 10)
+    app.stop()
+    before = contents(output)
+
+    # Stay goes on, also if the build ends while the question is open.
+    start_build(bundler)
+    compiling()
+    window.close()
+    window.expect_dialog("Stop bundling?")
+    window.shows("Bundle ready", 60)
+    assert window.dialog() == "Stop bundling?"
+    window.answer(False)
+    until("no dialog", lambda: not window.dialog())
+    stays("the window is open", lambda: bundler.alive and window.open)
+
+    start_build(bundler)
+    compiling()
+    window.close()
+    window.expect_dialog("Stop bundling?")
+    window.answer(True)
+    until("the end of the Bundler", lambda: not bundler.alive, 20)
+    assert (output / "Canceled.exe").is_file() and not left_behind(bundler)
+
+    # The build ended before the answer.
+    bundler = run.bundler(bundler.file)
+    start_build(bundler)
+    compiling()
+    bundler.window.close()
+    bundler.window.expect_dialog("Stop bundling?")
+    bundler.window.shows("Bundle ready", 60)
+    bundler.window.answer(True)
+    until("the end of the Bundler", lambda: not bundler.alive)
+
+
+@scenario(limit=150)
+def failed_builds(run):
+    """What stops a build is named, and the app from before is unchanged."""
+    source = mod(run.folder, "failing", "Failing")
+    working = source.read_text(encoding="utf-8")
+    bundler = run.bundler(run.project("Failed", modules=[{"source": str(TRAY)}, {"source": str(source)}]))
+    window, output = bundler.window, bundler.file.parent / "out"
+    bundle(bundler)
+    (output / "mine.txt").write_text("Mine", encoding="utf-8")
+    (output / "Renamed.exe").write_text("Mine too", encoding="utf-8")
+    before = contents(output)
+
+    source.write_text(working + "\nint broken = missing_name;\n", encoding="utf-8")
+    start_build(bundler)
+    window.shows("failing.wh.cpp: Clang compilation failed for x64", 60)
+    assert bundler.find("Text", id="PageTitle").name == "Failing" and bundler.find("Button", "View build log").enabled
+    item = page(bundler, "Failing")
+    assert item.help == "failing.wh.cpp: Clang compilation failed for x64" and not page(bundler, "Tray Menu Test").help, item.help
+    assert contents(output) == before and not left_behind(bundler)
+    logs = run.copied / "data" / "build-logs" / bundler.project()["appId"]
+    assert any("missing_name" in log.read_text(encoding="utf-8", errors="replace") for log in logs.glob("*.log"))
+    window.minimize()
+    source.write_text(working, encoding="utf-8")
+    window.restore()
+    until("no mark", lambda: not item.help)
+    until("no problem", lambda: not any("Clang" in text for text in window.texts()))
+
+    # A file of the user is where the app's own has to go.
+    bundler.go("App")
+    name = bundler.find("Edit", id="AppName")
+    name.set("Renamed")
+    start_build(bundler)
+    window.shows("Bundle would overwrite your file: Renamed.exe", 60)
+    assert contents(output) == before and not left_behind(bundler)
+    name.set("Failed")
+
+    lock = kernel32.CreateMutexW(None, True, f"Local\\WindhawkToolModKit.Build.{bundler.project()['appId']}")
+    try:
+        start_build(bundler)
+        window.shows("A build for this app is already running", 20)
+    finally:
+        kernel32.ReleaseMutex(C.c_void_p(lock))
+        kernel32.CloseHandle(C.c_void_p(lock))
+    with unwritable(output.parent):
+        start_build(bundler)
+        until("the reason", lambda: any("Access is denied" in text for text in window.texts()), 20)
+        until("the end of the build", lambda: bundler.find("Button", id="Build").enabled)
+    assert contents(output) == before and not left_behind(bundler)
+    bundle(bundler)
+    assert (output / "mine.txt").read_text(encoding="utf-8") == "Mine" and (output / "Renamed.exe").read_text(encoding="utf-8") == "Mine too"
+
+
+@scenario(limit=150)
+def bundle_a_running_app(run):
+    """Quit app and bundle ends the app first, and respects the answer about unsaved edits."""
+    bundler = run.bundler(run.project("Busy", modules=[{"source": str(mod(run.folder, "busy", "Busy Mod", EDITORS))}]))
+    window, output = bundler.window, bundler.file.parent / "out"
+    bundle(bundler)
+    app = started_app(run, bundler)
+    until("the module", lambda: app.state("busy") == "running", 10)
+    executable = lambda: (output / "app/resources/app-catalog.json").stat().st_mtime_ns
+    first = executable()
+    start_build(bundler)
+    window.shows("The app is running.", 20)
+    stays("the app is running", lambda: app.alive and executable() == first)
+    quit = bundler.find("Button", "Quit app and bundle")
+    quit.press()
+    window.shows("Bundle ready", 60)
+    assert not app.alive and executable() != first
+    second = executable()
+
+    app = started_app(run, bundler)
+    settings = app.open_settings()
+    settings.find("Edit", "Color").set("UNSAVED")
+    until("the edit", lambda: settings.find("Text", id="Status").name == "Unsaved changes")
+    start_build(bundler)
+    window.shows("The app is running.", 20)
+    quit.press()
+    settings.expect_dialog("Quit Busy?")
+    settings.answer(False)
+    window.shows("The app is still running.", 20)
+    assert app.alive and settings.find("Edit", "Color").value == "UNSAVED" and executable() == second and not left_behind(bundler)
+    start_build(bundler)
+    window.shows("The app is running.", 20)
+    quit.press()
+    settings.expect_dialog("Quit Busy?")
+    settings.answer(True)
+    window.shows("Bundle ready", 60)
+    assert not app.alive and executable() != second
+
+
+@scenario()
+def system_process(run):
+    """A mod for a process of Windows is marked until the app requires administrator privileges."""
+    source = mod(run.folder, "system", "System Mod", include="dwm.exe")
+    bundler = run.bundler(run.project("System", modules=[{"source": str(TRAY)}, {"source": str(source)}]))
+    window, note = bundler.window, bundler.find("Text", id="AdministratorNote")
+    item, warning = page(bundler, "System Mod"), "Loading this mod into dwm.exe requires administrator privileges."
+    equals("the note", lambda: note.name, "Required by System Mod")
+    equals("the mark", lambda: item.help, "Loading into dwm.exe requires administrator privileges")
+    bundle(bundler)
+    window.shows("Bundle ready, but System Mod requires administrator privileges.")
+
+    bundler.go("System Mod")
+    window.shows(warning)
+    bundler.find("Button", "Turn on").press()
+    until("no warning", lambda: warning not in window.texts() and not item.help)
+    assert bundler.project()["administrator"] is True
+    bundler.go("App")
+    switch = bundler.find("Button", id="Administrator")
+    assert switch.on and note.name == "Required by System Mod"
+    switch.turn(False)
+    equals("the mark", lambda: item.help, "Loading into dwm.exe requires administrator privileges")
+    bundler.go("System Mod")
+    window.shows(warning)
+    bundler.find("Button", "Remove").press()
+    bundler.go("App")
+    until("no note", lambda: not note.exists)
+
+
+@scenario()
+def notices(run):
+    """Closing a notice leaves no gap, and the next one is shown again."""
+    text = run.folder / "text.txt"
+    text.write_text("Not a mod.", encoding="utf-8")
+    bundler = run.bundler(run.project("Notices", modules=[{"source": str(TRAY)}]))
+    height = lambda: bundler.find(id="PageScroll").area[3]
+    before = height()
+    for _ in range(2):
+        add(bundler, text)
+        bundler.window.shows("text.txt isn't a .wh.cpp file.")
+        until("less room for the page", lambda: height() < before)
+        bundler.find("Button", "Close", inside=bundler.find(id="Notice")).press()
+        equals("the end of the page", height, before)
+        assert not any("text.txt" in shown for shown in bundler.window.texts())
