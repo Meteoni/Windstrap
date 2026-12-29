@@ -870,7 +870,7 @@ struct BundlerWindow {
         auto control = named<TextBlock>(view, L"CompilerFeedback");
         control.Text(message.substr(0, message.find_first_of(L"\r\n")));
         ToolTipService::SetToolTip(control, box_value(hstring(message)));
-        control.Foreground(theme_brush(compiler_failed && !typed ? L"SystemFillColorCriticalBrush" : L"TextFillColorSecondaryBrush"));
+        set_brushes(control, {{L"Foreground", compiler_failed && !typed ? L"SystemFillColorCriticalBrush" : L"TextFillColorSecondaryBrush"}});
         control.Visibility(message.empty() ? Visibility::Collapsed : Visibility::Visible);
     }
 
@@ -1215,7 +1215,7 @@ struct BundlerWindow {
         icon_slot.Content(sidebar_icon(entry.value("glyph", default_glyph)));
         if (!image.empty()) show_image(icon_slot, image);
         auto lost = secondary(L"The file was moved or deleted.");
-        lost.Foreground(theme_brush(L"SystemFillColorCriticalBrush"));
+        set_brushes(lost, {{L"Foreground", L"SystemFillColorCriticalBrush"}});
         lost.Visibility(picture_missing(entry, "icon") ? Visibility::Visible : Visibility::Collapsed);
         icon_slot.RegisterPropertyChangedCallback(ContentPresenter::ContentProperty(), [this, item, owner, default_glyph, lost](auto const& sender, auto&&) {
             auto entry = owner();

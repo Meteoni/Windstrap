@@ -26,6 +26,7 @@
 #include <winrt/Windows.UI.Text.h>
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include <memory>
 
 namespace kit::ui {
@@ -91,6 +92,7 @@ inline void set_mica_content(const Window& window, const FrameworkElement& conte
         });
         window.AppWindow().TitleBar().PreferredHeightOption(Microsoft::UI::Windowing::TitleBarHeightOption::Tall);
     }
+    window.AppWindow().TitleBar().PreferredTheme(Microsoft::UI::Windowing::TitleBarTheme::UseDefaultAppMode); // The caption buttons keep their colors otherwise.
 }
 
 inline hstring label(const std::string& text) { return hstring(wide(text)); }
@@ -112,21 +114,33 @@ inline TextBlock paragraph(std::wstring_view value) {
     return block;
 }
 
-inline Media::Brush theme_brush(std::wstring_view name) {
-    return Application::Current().Resources().Lookup(box_value(hstring(name))).as<Media::Brush>();
+// Color an element with brushes of the Windows theme. A brush that is looked up in code would keep its colors when the theme changes.
+// This replaces the element's style, and colors set on the element itself would hide it.
+inline void set_brushes(const FrameworkElement& element, std::initializer_list<std::pair<std::wstring_view, std::wstring_view>> brushes) {
+    static std::map<std::wstring, Style> styles;
+    const std::wstring name(get_class_name(element));
+    const auto type = name.substr(name.rfind(L'.') + 1);
+    auto xaml = LR"(<Style xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" TargetType=")" + type + L'"';
+    if (type == L"Button") xaml += LR"( BasedOn="{StaticResource DefaultButtonStyle}")";
+    xaml += L'>';
+    for (const auto& [property, brush] : brushes) {
+        xaml += LR"(<Setter Property=")" + std::wstring(property) + LR"(" Value="{ThemeResource )" + std::wstring(brush) + LR"(}"/>)";
+    }
+    auto& style = styles.try_emplace(xaml, nullptr).first->second;
+    if (!style) style = Markup::XamlReader::Load(xaml + L"</Style>").as<Style>();
+    element.Style(style);
 }
 
 inline TextBlock secondary(std::wstring_view text) {
     auto block = paragraph(text);
     block.FontSize(13);
-    block.Foreground(theme_brush(L"TextFillColorSecondaryBrush"));
+    set_brushes(block, {{L"Foreground", L"TextFillColorSecondaryBrush"}});
     return block;
 }
 
-inline Border card(UIElement const& contents, Thickness padding = {0, 1, 0, 1}) {
+inline Border card(UIElement const& contents, Thickness padding = {0, 1, 0, 1}, std::wstring_view background = L"CardBackgroundFillColorDefaultBrush") {
     Border border;
-    border.Background(theme_brush(L"CardBackgroundFillColorDefaultBrush"));
-    border.BorderBrush(theme_brush(L"CardStrokeColorDefaultBrush"));
+    set_brushes(border, {{L"Background", background}, {L"BorderBrush", L"CardStrokeColorDefaultBrush"}});
     border.BorderThickness({1, 1, 1, 1});
     border.CornerRadius({7, 7, 7, 7});
     border.Padding(padding);

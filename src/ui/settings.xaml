@@ -84,8 +84,7 @@
         <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
         <ContentPresenter x:Name="StatusMark" Width="16" Height="16" Margin="1,0,8,0" VerticalAlignment="Center" Visibility="Collapsed"
                           HorizontalContentAlignment="Center" VerticalContentAlignment="Center"/>
-        <TextBlock x:Name="Status" Grid.Column="1" Margin="1,0,0,0" VerticalAlignment="Center" TextWrapping="Wrap" MaxLines="3"
-                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+        <TextBlock x:Name="Status" Grid.Column="1" Margin="1,0,0,0" VerticalAlignment="Center" TextWrapping="Wrap" MaxLines="3"/>
       </Grid>
       <Button x:Name="Restore" Grid.Column="1" Content="Restore defaults"/>
       <Button x:Name="Apply" Grid.Column="2" MinWidth="85" Content="Apply" Style="{StaticResource AccentButtonStyle}"/>

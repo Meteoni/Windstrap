@@ -418,6 +418,15 @@ struct SettingsWindow {
             else render();
         });
         named<BreadcrumbBar>(view, L"Crumbs").ItemClicked([this](auto&&, BreadcrumbBarItemClickedEventArgs const& event) { if (!event.Index()) go_back(); });
+        // settings.xaml gives the links other brushes than WinUI, which don't follow the theme on their own.
+        view.ActualThemeChanged([this](auto&&, auto&&) {
+            const auto all = Application::Current().Resources(), own = named<BreadcrumbBar>(view, L"Crumbs").Resources();
+            for (auto [name, brush] : {std::pair(L"BreadcrumbBarForegroundBrush", L"TextFillColorSecondaryBrush"),
+                     {L"BreadcrumbBarNormalForegroundBrush", L"TextFillColorSecondaryBrush"}, {L"BreadcrumbBarHoverForegroundBrush", L"TextFillColorPrimaryBrush"}}) {
+                own.Insert(box_value(name), all.Lookup(box_value(brush)));
+            }
+            refresh_header();
+        });
         Input::KeyboardAccelerator back;
         back.Key(Windows::System::VirtualKey::Left);
         back.Modifiers(Windows::System::VirtualKeyModifiers::Menu);
@@ -837,7 +846,7 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
         if (!description.empty()) {
             auto detail = paragraph(description);
             detail.FontSize(13);
-            detail.Foreground(theme_brush(L"TextFillColorSecondaryBrush"));
+            set_brushes(detail, {{L"Foreground", L"TextFillColorSecondaryBrush"}});
             panel.Children().Append(detail);
         }
         return panel;
@@ -1217,7 +1226,7 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
                     sender.ItemsSource(items);
                 });
                 auto error = paragraph(L"");
-                error.Foreground(theme_brush(L"SystemFillColorCriticalBrush"));
+                set_brushes(error, {{L"Foreground", L"SystemFillColorCriticalBrush"}});
                 contents.Children().Append(keys);
                 contents.Children().Append(error);
                 dialog.Content(contents);
@@ -1556,7 +1565,7 @@ void SettingsWindow::render_home(StackPanel panel) {
         description.FontSize(13);
         description.MaxLines(3);
         description.TextTrimming(TextTrimming::CharacterEllipsis);
-        description.Foreground(theme_brush(L"TextFillColorSecondaryBrush"));
+        set_brushes(description, {{L"Foreground", L"TextFillColorSecondaryBrush"}});
         if (!about.empty()) ToolTipService::SetToolTip(description, box_value(about));
         Grid::SetRow(description, 1);
         contents.Children().Append(description);
@@ -1573,8 +1582,8 @@ void SettingsWindow::render_home(StackPanel panel) {
         Grid::SetRow(footer, 2);
         contents.Children().Append(footer);
         home_cards.push_back({enabled, status});
-        auto tile = card(contents, {14, 12, 14, 10});
-        if (has_backdrop) tile.Background(theme_brush(L"AcrylicInAppFillColorDefaultBrush")); // Blur the picture behind the text.
+        // Blur a picture behind the text.
+        auto tile = card(contents, {14, 12, 14, 10}, has_backdrop ? L"AcrylicInAppFillColorDefaultBrush" : L"CardBackgroundFillColorDefaultBrush");
         cards.Children().Append(tile);
     }
     // Fit as many columns as the width allows, with cards in a row sharing its height.
@@ -1824,7 +1833,7 @@ void SettingsWindow::render_advanced(const Entry& entry, StackPanel panel) {
             box.Text(initial);
             box.PlaceholderText(L"Process names/paths, one per line, for example:\nnotepad.exe\n%ProgramFiles%\\Notepad++\\notepad++.exe\nC:\\Windows\\system32\\*");
             auto warning = secondary(L"");
-            warning.Foreground(theme_brush(L"SystemFillColorCautionBrush"));
+            set_brushes(warning, {{L"Foreground", L"SystemFillColorCautionBrush"}});
             warning.Visibility(Visibility::Collapsed);
             auto last_saved = std::make_shared<hstring>(initial);
             Button save;
@@ -1942,7 +1951,7 @@ Button SettingsWindow::section_link(ModulePage& page, SettingsSection& item) {
     Shapes::Ellipse unsaved;
     unsaved.Width(8);
     unsaved.Height(8);
-    unsaved.Fill(theme_brush(L"AccentFillColorDefaultBrush"));
+    set_brushes(unsaved, {{L"Fill", L"AccentFillColorDefaultBrush"}});
     unsaved.Visibility(Visibility::Collapsed);
     ToolTipService::SetToolTip(unsaved, box_value(L"Unsaved changes"));
     auto chevron = glyph("\xEE\x9D\xAC");
@@ -1952,8 +1961,7 @@ Button SettingsWindow::section_link(ModulePage& page, SettingsSection& item) {
     for (UIElement part : {UIElement(texts), UIElement(unsaved), UIElement(chevron)}) row.Children().Append(part);
     auto link = button(L"", [this, module = static_cast<size_t>(&page - pages.data()), path = item.path] { open_section(module, path); });
     link.Content(row);
-    link.Background(theme_brush(L"CardBackgroundFillColorDefaultBrush"));
-    link.BorderBrush(theme_brush(L"CardStrokeColorDefaultBrush"));
+    set_brushes(link, {{L"Background", L"CardBackgroundFillColorDefaultBrush"}, {L"BorderBrush", L"CardStrokeColorDefaultBrush"}});
     link.CornerRadius({7, 7, 7, 7});
     link.Padding({14, 10, 14, 10});
     link.HorizontalAlignment(HorizontalAlignment::Stretch);
@@ -2078,7 +2086,7 @@ void SettingsWindow::edit_yaml(ModulePage& page) {
         else page.typed["dialog"] = value;
     });
     TextBlock error = paragraph(L"");
-    error.Foreground(theme_brush(L"SystemFillColorCriticalBrush"));
+    set_brushes(error, {{L"Foreground", L"SystemFillColorCriticalBrush"}});
     contents.Children().Append(editor);
     contents.Children().Append(error);
     dialog.Content(contents);
