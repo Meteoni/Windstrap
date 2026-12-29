@@ -49,12 +49,19 @@ TRAY_MESSAGE, RIGHT_CLICK, LEFT_CLICK = 0x8000 + 8, 0x205, 0x202
 class Processes:
     """Everything that this process starts, and what that starts, belongs to one job. It ends with this process, however that ends."""
     KILL_ON_CLOSE = 0x2000
+    current = None
 
     def __init__(self):
         self.job = C.c_void_p(kernel32.CreateJobObjectW(None, None))
         self.limit(self.KILL_ON_CLOSE)
         if not kernel32.AssignProcessToJobObject(self.job, C.c_void_p(kernel32.GetCurrentProcess())):
             raise C.WinError(C.get_last_error())
+        Processes.current = self
+
+    @classmethod
+    def started(cls, pid):
+        """Whether the test started this process."""
+        return pid in cls.current.running() if cls.current else False
 
     def limit(self, flags):
         information = (C.c_byte * 144)()  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
@@ -245,6 +252,7 @@ class Control:
 
     @property
     def focused(self):
+        self.window.take_back()  # Nothing has the focus in a window that isn't in front.
         return self.read("focus", lambda element: bool(element.CurrentHasKeyboardFocus))
 
     @property
@@ -362,7 +370,14 @@ class Control:
         return self.act("focus", lambda element: element.SetFocus())
 
     def click(self, x=None, count=1, button="left"):
-        """Really click with the left, right, or back button, in the middle or x pixels from the left. Brings the window to the front, and only clicks if the window is at that place."""
+        """Really click with the left, right, or back button, in the middle or x pixels from the left. Brings the window to the front, and only clicks if the window is at that place.
+
+        A click that another program kept from getting there is stopped before any window gets it, and only then repeated.
+        """
+        until(f"a click on {self!r} that gets there", lambda: self._click(x, count, button))
+        return self
+
+    def _click(self, x, count, button):
         self.window.front()
 
         def scroll(element):
@@ -380,19 +395,14 @@ class Control:
                 self.act("scroll to", scroll)
                 raise NotYet("it isn't on the screen")
             point.x, point.y = int(left + x if x is not None else (left + right) / 2), int((top + bottom) / 2)
-            owner = W.DWORD()
-            user32.GetWindowThreadProcessId(user32.WindowFromPoint(point), C.byref(owner))
-            if owner.value != self.window.pid:
-                raise NotYet(f"another window is at {point.x}, {point.y}")
+            self.window.take_back()
+            if process_at(point) != self.window.pid:
+                raise NotYet(f"{owner(user32.WindowFromPoint(point))} is at {point.x}, {point.y}")
             return places[-1] == places[-2]
         until(f"a place to click {self!r}", settled)
         real_input.before()
-        user32.SetCursorPos(point.x, point.y)
-        for _ in range(count):
-            down, up, data = {"left": (2, 4, 0), "right": (8, 16, 0), "back": (0x80, 0x100, 1)}[button]
-            user32.mouse_event(down, 0, 0, data, 0)
-            user32.mouse_event(up, 0, 0, data, 0)
-        return self
+        witness.note(f"click {self!r} at {point.x}, {point.y}")
+        return gate.click(point, self.window.pid, count, *{"left": (2, 4, 0), "right": (8, 16, 0), "back": (0x80, 0x100, 1)}[button])
 
 
 class Window:
@@ -473,6 +483,7 @@ class Window:
         if self.in_front:
             return
         real_input.before()
+        witness.note(f"bring to the front: {owner(self.handle)}")
 
         def attempt():
             user32.SetForegroundWindow(C.c_void_p(self.handle))
@@ -485,6 +496,12 @@ class Window:
                 time.sleep(0.1)
             return self.in_front
         until("the window in front. Is someone using the PC?", attempt)
+
+    def take_back(self):
+        """Make this the active window again if a program that isn't part of the test took its place. If the app itself did that, it stays that way."""
+        window = user32.GetForegroundWindow()
+        if window and not Processes.started(process_of(window)):
+            self.front()
 
     def type(self, text):
         """Really type text into the control that has the focus."""
@@ -522,6 +539,7 @@ class Window:
             user32.AttachThreadInput(own, thread, False)
 
     def _send(self, *events):
+        self.take_back()
         assert self.in_front, "The window isn't in front any more, so nothing was typed. Is someone using the PC?"
         real_input.before()
         inputs = (KeyInput * len(events))(*[KeyInput(1, 0, key, scan, flags) for key, scan, flags in events])
@@ -620,6 +638,78 @@ def is_hotkey(codes):
     return True
 
 
+class MouseEvent(C.Structure):
+    _fields_ = [("place", W.POINT), ("data", W.DWORD), ("flags", W.DWORD), ("time", W.DWORD), ("extra", C.c_size_t)]
+
+
+class Gate:
+    """Sees the test's own clicks before any window gets them, and stops those that wouldn't get to the window under test.
+
+    Another program can move the mouse or put its window there at any instant, even right before a click. Clicks of others are left alone.
+    """
+    MARK = 0x57535549
+
+    @contextlib.contextmanager
+    def watching(self):
+        """Only during a click, because every mouse event on this PC waits for it."""
+        user32.SetWindowsHookExW.restype = C.c_void_p
+        user32.CallNextHookEx.argtypes = [C.c_void_p, C.c_int, C.c_size_t, C.c_void_p]
+        user32.CallNextHookEx.restype = C.c_ssize_t
+        callback = C.WINFUNCTYPE(C.c_ssize_t, C.c_int, C.c_size_t, C.c_void_p)(self.check)
+        hooks, ready = [], threading.Event()
+
+        def listen():
+            hooks.append(user32.SetWindowsHookExW(14, callback, None, 0))
+            ready.set()
+            user32.GetMessageW(C.byref(W.MSG()), None, 0, 0)  # Returns at WM_QUIT. The hook is called meanwhile.
+            user32.UnhookWindowsHookEx(C.c_void_p(hooks[0]))
+        thread = threading.Thread(target=listen, daemon=True)
+        thread.start()
+        try:
+            assert ready.wait(5) and hooks[0], "Windows doesn't let the test check its clicks"
+            yield
+        finally:
+            user32.PostThreadMessageW(thread.native_id, 0x12, 0, 0)
+            thread.join(5)
+
+    def check(self, code, message, event):
+        if code == 0 and message != 0x200 and C.cast(event, C.POINTER(MouseEvent))[0].extra == self.MARK:
+            place, (wanted, pid) = W.POINT(), self.target
+            user32.GetCursorPos(C.byref(place))
+            arrives = abs(place.x - wanted.x) <= 1 and abs(place.y - wanted.y) <= 1 and process_at(place) == pid
+            if message in (0x202, 0x205, 0x20C):  # The button goes up. A window that got the press must get this too.
+                arrives = self.results[-1]
+            else:
+                self.results.append(arrives)
+                if not arrives:
+                    witness.note(f"stopped a click that would have gone to {owner(user32.WindowFromPoint(place))} at {place.x}, {place.y}")
+            if not arrives:
+                return 1
+        return user32.CallNextHookEx(None, code, message, event)
+
+    def click(self, place, pid, count, down, up, data):
+        """Returns whether the clicks got to a window of this process. False only if none of them did."""
+        self.results, self.target = [], (place, pid)
+        with self.watching():
+            user32.SetCursorPos(place.x, place.y)
+            for _ in range(count):
+                user32.mouse_event(down, 0, 0, data, C.c_size_t(self.MARK))
+                user32.mouse_event(up, 0, 0, data, C.c_size_t(self.MARK))
+            until("the clicks to be seen", lambda: len(self.results) == count, 2)
+        assert all(self.results) or not any(self.results), f"Another program kept some of {count} clicks from the window"
+        return all(self.results)
+
+
+def process_of(window):
+    pid = W.DWORD()
+    user32.GetWindowThreadProcessId(C.c_void_p(window), C.byref(pid))
+    return pid.value
+
+
+def process_at(place):
+    return process_of(user32.WindowFromPoint(place))
+
+
 class RealInput:
     """Remembers where the user was before the test used the mouse, the keyboard, or the foreground."""
     earlier = None
@@ -675,6 +765,43 @@ def task(name):
 
 
 # Evidence
+
+class Witness:
+    """Notes which window is in front, where the mouse is, and what the test does with both, to tell other programs on this PC from the test."""
+
+    def __init__(self):
+        self.lines, self.seen = [], None
+        threading.Thread(target=self.watch, daemon=True).start()
+
+    def note(self, text):
+        self.lines.append(f"{time.strftime('%H:%M:%S')}.{int(time.time() * 1000) % 1000:03} {text}")
+
+    def watch(self):
+        while True:
+            place = W.POINT()
+            user32.GetCursorPos(C.byref(place))
+            seen = user32.GetForegroundWindow(), place.x, place.y
+            if seen != self.seen:
+                self.seen = seen
+                self.note(f"in front: {owner(seen[0])}, mouse: {place.x}, {place.y}")
+            time.sleep(0.01)
+
+
+def owner(window):
+    """The program and the kind of a window. Not its title, which can be private."""
+    if not window:
+        return "nothing"
+    pid, path, size = process_of(window), C.create_unicode_buffer(1024), W.DWORD(1024)
+    if process := kernel32.OpenProcess(0x1000, False, pid):
+        process = C.c_void_p(process)
+        kernel32.QueryFullProcessImageNameW(process, 0, path, C.byref(size))
+        kernel32.CloseHandle(process)
+    return f"{pathlib.Path(path.value).name} {pid} {class_name(window)} {window:#x}"
+
+
+witness = Witness()
+gate = Gate()
+
 
 def picture(window):
     """The width, the height, and the pixels of a window, also if something covers it. A pixel has 4 bytes: blue, green, red, and an empty one."""

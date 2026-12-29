@@ -124,6 +124,7 @@ class Run:
         shutil.rmtree(folder, ignore_errors=True)
         folder.mkdir(parents=True)
         (folder / "error.txt").write_text(error, encoding="utf-8")
+        (folder / "input.txt").write_text("\n".join(driver.witness.lines), encoding="utf-8")
         for pid in self.processes.running():
             for index, handle in enumerate(driver.runtime.windows(pid)):
                 if not driver.user32.IsWindowVisible(driver.C.c_void_p(handle)):
@@ -178,6 +179,7 @@ def perform(run, scenario):
             result.append(error)
     shutil.rmtree(FAILURES / f"{scenario.area}-{scenario.name}", ignore_errors=True)  # From an earlier run
     driver.deadline = time.monotonic() + scenario.limit
+    driver.witness.lines = []
     thread = threading.Thread(target=work, daemon=True)
     thread.start()
     thread.join(scenario.limit + 15)
