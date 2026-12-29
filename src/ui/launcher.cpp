@@ -543,7 +543,9 @@ struct SettingsWindow {
         DWORD pid = 0;
         GetWindowThreadProcessId(host, &pid);
         engine_status = read_engine_status(state, pid);
-        for (auto& page : pages) {
+        // Listing the running programs is slow, so do it once for all modules, and only when one waits and somebody can see it.
+        std::optional<std::vector<PROCESSENTRY32W>> programs;
+        if (!IsIconic(handle)) for (auto& page : pages) {
             page.unreachable.clear();
             const auto found = engine_status.find(wide(page.id()));
             if (page.own_process || !page.enabled || (found != engine_status.end() && found->second.processes)) continue;
@@ -551,7 +553,8 @@ struct SettingsWindow {
             const auto targets = page.definition.at("targets").get<std::vector<std::string>>();
             if (targets.empty() && preferences.value("include", Json::array()).empty()) page.unreachable = L"No target processes";
             if (targets.empty() || preferences.value("customOnly", false)) continue;
-            page.unreachable = unreachable_target(targets, page.definition.at("libraries").contains("arm64"));
+            if (!programs) programs = running_programs();
+            page.unreachable = unreachable_target(targets, page.definition.at("libraries").contains("arm64"), *programs);
         }
         try { engine_paused = load_json(state / L"host.json").value("enginePaused", false); }
         catch (const std::exception&) {}

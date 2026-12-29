@@ -1031,6 +1031,53 @@ def timing_incomplete_app(app):
     passed("an app without its catalog says which file is the problem")
 
 
+def cpu_time(pid):
+    process, times = C.c_void_p(kernel32.OpenProcess(0x1000, False, pid)), [W.FILETIME() for _ in range(4)]
+    kernel32.GetProcessTimes(process, *map(C.byref, times))
+    kernel32.CloseHandle(process)
+    return sum(time.dwHighDateTime << 32 | time.dwLowDateTime for time in times[2:]) / 1e7
+
+
+def timing_cost_of_waiting(app):
+    """Settings looks for the programs of modules that wait for one. Listing them is slow, so it must not depend on the number of modules."""
+    app.quit()
+    bundle = app.data.parent
+    file = bundle / "app/resources/app-catalog.json"
+    contents = file.read_bytes()
+    catalog = json.loads(contents)
+    module = next(module for module in catalog["modules"] if module["id"] == OTHER)
+    added = [f"timing-waiting-{index}" for index in range(12)]
+    for name in added:
+        catalog["modules"].append(module | {"id": name, "name": name, "targets": ["windstrap-nowhere.exe"]})
+        shutil.copy(bundle / f"app/modules/{OTHER}.dll", bundle / f"app/modules/{name}.dll")
+    pipeline.write_json(file, catalog)
+    app.start_again()
+    until("modules without a program", lambda: all(app.state(name) == "running" for name in added), 20)
+    kernel32.CreateToolhelp32Snapshot.restype = C.c_void_p
+    began = time.process_time()
+    for _ in range(20):
+        kernel32.CloseHandle(kernel32.CreateToolhelp32Snapshot(2, 0))
+    listing = (time.process_time() - began) / 20
+    user32.PostMessageW(app.host, user32.RegisterWindowMessageW("Windstrap.OpenSettings"), 0, 0)
+    window, owner = C.c_void_p(until("Settings", app.settings_window)[0]), W.DWORD()
+    user32.GetWindowThreadProcessId(window, C.byref(owner))
+    used = {}
+    for state, command in (("open", 9), ("minimized", 6)):
+        user32.ShowWindow(window, command)
+        time.sleep(3)
+        before = cpu_time(owner.value)
+        time.sleep(6)
+        used[state] = (cpu_time(owner.value) - before) / 15  # For each of the 15 times that it looks.
+    costs = f"Listing the programs takes {listing * 1000:.0f} ms. Each look took " + ", ".join(f"{cost * 1000:.0f} ms {state}" for state, cost in used.items())
+    assert used["open"] < 4 * listing + 0.015 and used["minimized"] < listing / 2 + 0.015, costs
+    app.close_settings()
+    app.quit()
+    file.write_bytes(contents)
+    app.start_again()
+    app.wait("running without the added modules", app.runs, INJECTED)
+    passed("Settings lists the running programs once for all modules, and not while it is minimized. " + costs)
+
+
 def timing_long_path(app):
     app.quit()
     bundle, target = app.data.parent, app.target

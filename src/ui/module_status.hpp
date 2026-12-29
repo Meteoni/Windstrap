@@ -6,8 +6,18 @@
 #include <winrt/Microsoft.UI.Xaml.Shapes.h>
 
 namespace kit::ui {
+inline std::vector<PROCESSENTRY32W> running_programs() {
+    std::vector<PROCESSENTRY32W> programs;
+    auto snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) return programs;
+    Handle guard(snapshot);
+    PROCESSENTRY32W entry{sizeof(entry)};
+    for (BOOL more = Process32FirstW(snapshot, &entry); more; more = Process32NextW(snapshot, &entry)) programs.push_back(entry);
+    return programs;
+}
+
 // Why a mod can't load into the programs it names although they are running, or nothing.
-inline std::wstring unreachable_target(const std::vector<std::string>& include, bool with_arm64) {
+inline std::wstring unreachable_target(const std::vector<std::string>& include, bool with_arm64, const std::vector<PROCESSENTRY32W>& programs) {
     std::set<std::wstring> names;
     for (const auto& target : include) if (target.find_first_of("*?") == target.npos) {
         auto name = fs::path(wide(target)).filename().wstring();
@@ -16,11 +26,7 @@ inline std::wstring unreachable_target(const std::vector<std::string>& include, 
     }
     if (names.empty()) return {};
     std::wstring reason;
-    auto snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snapshot == INVALID_HANDLE_VALUE) return {};
-    Handle guard(snapshot);
-    PROCESSENTRY32W entry{sizeof(entry)};
-    for (BOOL more = Process32FirstW(snapshot, &entry); more; more = Process32NextW(snapshot, &entry)) {
+    for (const auto& entry : programs) {
         std::wstring name = entry.szExeFile;
         CharLowerBuffW(name.data(), static_cast<DWORD>(name.size()));
         if (!names.contains(name)) continue;
