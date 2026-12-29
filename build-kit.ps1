@@ -11,7 +11,6 @@ $root = $PSScriptRoot
 $build = Join-Path $root 'build'
 $deps = Join-Path $build 'deps'
 $nuget = Join-Path $deps 'nuget'
-$windowsAppRuntimePackage = Join-Path $nuget 'microsoft.windowsappsdk.runtime.1.8.260921001'
 $dist = if ($Distribution) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Distribution) } else { Join-Path $root 'dist/Windstrap' }
 $dist = [IO.Path]::GetFullPath($dist)
 $legacyLayout = ((Test-Path "$dist/Windstrap.pri" -PathType Leaf) -and (Test-Path "$dist/bundler.xaml" -PathType Leaf)) -or
@@ -27,6 +26,21 @@ $app = if ($legacyLayout) { $dist } else { Join-Path $dist 'app' }
 $bundlerEntry = "$build/native/BundlerEntry-standard/Windstrap.exe"
 $kitItems = @('Windstrap.exe','Windstrap.pri','bundler.xaml','Bundle.exe','ui','authoring','runtime','engine','templates','licenses')
 $upstream = '1b0004cf9099d13b8020672d6130d4809e914a84'
+$packages = [ordered]@{
+    'microsoft.windows.cppwinrt' = @('2.0.250303.1', '955E3051B35DB1C00177ED14AB6B7B995C3B32A53FDB6C184EA53B1DBA66E439')
+    'microsoft.web.webview2' = @('1.0.3179.45', '70BD381C5D67F97A6A80294001CDE125AB5B24B6D36098AD901D8E15EFD752D0')
+    'microsoft.windowsappsdk.base' = @('1.8.251216001', '58F0C69AD99293E7EFD36B7F8C6EAD0E20940A5E91866B16901B9610B08642C9')
+    'microsoft.windowsappsdk.foundation' = @('1.8.260803002', 'B9232041AFD605B606C6F78F442D92EAD0076453F1F2A3260D2B7F8089BCAB0E')
+    'microsoft.windowsappsdk.interactiveexperiences' = @('1.8.260708001', '496EEA92D353B5D3601B67353F06DCADD6D2D9B635575ACEBE6E42587DBFAD76')
+    'microsoft.windowsappsdk.winui' = @('1.8.260803003', 'BDF72C0CBC385BA6E6AB916B17D3AA00950811C9D6372D11AC2F32F1C83F2496')
+    'microsoft.windowsappsdk.dwrite' = @('1.8.25122902', '77E0C020966A76C4755485A1011E48C6B888066B49CD6CBCD2A546817D803B6C')
+    'microsoft.windowsappsdk.widgets' = @('1.8.251231004', '067CFFE62ED912B855AA89162062E6DB6AF6C775B8058ECB2CFBD45422E71B83')
+    'microsoft.windowsappsdk.ai' = @('1.8.79', '3A32A513EE0821C39394F4C65F8699E1827A81886F79590007AF7E569F3AAFF4')
+    'microsoft.windowsappsdk.ml' = @('1.8.2223', 'DC9066A72A7A728E8BABFAE3B97F9F883B7FC09FF24FD82192F23FCCB28B4A73')
+    'microsoft.windowsappsdk.runtime' = @('1.8.260921001', '7C354110E299C4854713F75C6D47B594DE8C1989E5914DC72B43037EF2C6CF14')
+}
+$windowsAppRuntimePackage = "$nuget/microsoft.windowsappsdk.runtime.$($packages['microsoft.windowsappsdk.runtime'][0])"
+$packageFolders = $packages.GetEnumerator() | ForEach-Object { "$($_.Key).$($_.Value[0])" }
 New-Item -ItemType Directory -Force $deps, $nuget, "$deps/include", $app | Out-Null
 
 function Invoke-Checked([string]$program, [string[]]$arguments) {
@@ -55,19 +69,6 @@ if ($Restore) {
     if (!(Test-Path "$deps/libyaml-0.2.5/License")) {
         Get-Pinned 'https://codeload.github.com/yaml/libyaml/zip/refs/tags/0.2.5' "$deps/libyaml.zip" 14605BAA6DFC0C4D3AB943A46A627413C0388736E453B67FE4E90C9683C8CBC8
         Expand-Archive -LiteralPath "$deps/libyaml.zip" -DestinationPath $deps -Force
-    }
-    $packages = [ordered]@{
-        'microsoft.windows.cppwinrt' = @('2.0.250303.1', '955E3051B35DB1C00177ED14AB6B7B995C3B32A53FDB6C184EA53B1DBA66E439')
-        'microsoft.web.webview2' = @('1.0.3179.45', '70BD381C5D67F97A6A80294001CDE125AB5B24B6D36098AD901D8E15EFD752D0')
-        'microsoft.windowsappsdk.base' = @('1.8.251216001', '58F0C69AD99293E7EFD36B7F8C6EAD0E20940A5E91866B16901B9610B08642C9')
-        'microsoft.windowsappsdk.foundation' = @('1.8.260803002', 'B9232041AFD605B606C6F78F442D92EAD0076453F1F2A3260D2B7F8089BCAB0E')
-        'microsoft.windowsappsdk.interactiveexperiences' = @('1.8.260708001', '496EEA92D353B5D3601B67353F06DCADD6D2D9B635575ACEBE6E42587DBFAD76')
-        'microsoft.windowsappsdk.winui' = @('1.8.260803003', 'BDF72C0CBC385BA6E6AB916B17D3AA00950811C9D6372D11AC2F32F1C83F2496')
-        'microsoft.windowsappsdk.dwrite' = @('1.8.25122902', '77E0C020966A76C4755485A1011E48C6B888066B49CD6CBCD2A546817D803B6C')
-        'microsoft.windowsappsdk.widgets' = @('1.8.251231004', '067CFFE62ED912B855AA89162062E6DB6AF6C775B8058ECB2CFBD45422E71B83')
-        'microsoft.windowsappsdk.ai' = @('1.8.79', '3A32A513EE0821C39394F4C65F8699E1827A81886F79590007AF7E569F3AAFF4')
-        'microsoft.windowsappsdk.ml' = @('1.8.2223', 'DC9066A72A7A728E8BABFAE3B97F9F883B7FC09FF24FD82192F23FCCB28B4A73')
-        'microsoft.windowsappsdk.runtime' = @('1.8.260921001', '7C354110E299C4854713F75C6D47B594DE8C1989E5914DC72B43037EF2C6CF14')
     }
     foreach ($entry in $packages.GetEnumerator()) {
         $id = $entry.Key
@@ -172,7 +173,15 @@ if ($Target -in 'All','Runtime') {
 
 if ($Target -ne 'Runtime') {
     $x64Runtime = "$windowsAppRuntimePackage/tools/MSIX/win10-x64/Microsoft.WindowsAppRuntime.1.8.msix"
-    if (!(Test-Path $x64Runtime) -or !(Test-Path "$deps/libyaml-0.2.5/License")) { throw 'Restore Windows App SDK and LibYAML with -Restore.' }
+    if (($packageFolders | Where-Object { !(Test-Path "$nuget/$_/.extracted") }) -or !(Test-Path "$deps/libyaml-0.2.5/License")) {
+        throw 'Restore Windows App SDK and LibYAML with -Restore.'
+    }
+    foreach ($used in [regex]::Matches((Get-Content -Raw "$root/src/ui/Kit.vcxproj"), 'nuget\\([^\\]+)')) {
+        if ($used.Groups[1].Value -notin $packageFolders) { throw "src/ui/Kit.vcxproj uses $($used.Groups[1].Value), which isn't a package of this script." }
+    }
+    # Without these, apps wouldn't start on a PC that doesn't have them.
+    $crt = Get-ChildItem "$visualStudio/VC/Redist/MSVC/*/x64/Microsoft.VC143.CRT" -Directory | Sort-Object FullName | Select-Object -Last 1
+    if (!$crt) { throw 'The redistributable files of the Visual C++ runtime (Microsoft.VC143.CRT) were not found. Repair Visual Studio Build Tools.' }
     if ($Target -in 'All','Bundler') {
         Invoke-Checked $msbuild @("$root/src/runtime/IconConverter.vcxproj", '-m', '-v:minimal', '/p:Configuration=Release', '/p:Platform=x64')
         New-Item -ItemType Directory -Force "$app/authoring" | Out-Null
@@ -180,12 +189,19 @@ if ($Target -ne 'Runtime') {
         Copy-Item -LiteralPath "$root/src/ui/fluent-icons.json" -Destination "$app/authoring/fluent-icons.json" -Force
     }
     $payload = "$deps/windows-runtime"
+    $resourceIndex = "$deps/windstrap-resources.pri"
+    # What is made from the packages is kept until one of them has another version. The list is written once everything is there.
+    $madeFrom = "$deps/made-from.txt"
+    if (!(Test-Path $madeFrom) -or (Compare-Object (Get-Content $madeFrom) $packageFolders)) {
+        foreach ($made in $madeFrom, $payload, $resourceIndex, "$deps/pri-input", "$deps/projections") {
+            if (Test-Path $made) { Remove-Item -LiteralPath $made -Recurse -Force }
+        }
+    }
     if (!(Test-Path "$payload/AppxManifest.xml")) {
         New-Item -ItemType Directory -Force $payload | Out-Null
         Invoke-Checked tar.exe @('-xf', $x64Runtime, '-C', $payload)
     }
     $payload = (Resolve-Path -LiteralPath $payload).Path
-    $resourceIndex = "$deps/windstrap-resources.pri"
     if (!(Test-Path $resourceIndex)) {
         $makePri = "${env:ProgramFiles(x86)}/Windows Kits/10/bin/10.0.26100.0/x64/makepri.exe"
         $indexInput = "$deps/pri-input"
@@ -200,12 +216,12 @@ if ($Target -ne 'Runtime') {
         Invoke-Checked $makePri @('new','/pr',$indexInput,'/cf',$indexConfig,'/in','Windstrap','/of',$resourceIndex,'/o') | Out-Null
     }
     if (!(Test-Path "$deps/projections/winrt/Microsoft.UI.Xaml.h")) {
-        $packages = Get-ChildItem $nuget -Directory
-        $winmd = Get-ChildItem $packages.FullName -Recurse -Filter '*.winmd' |
+        $winmd = Get-ChildItem ($packageFolders | ForEach-Object { "$nuget/$_" }) -Recurse -Filter '*.winmd' |
             Where-Object { $_.FullName -match '\\metadata\\|\\lib\\Microsoft.Web.WebView2.Core.winmd$' } |
             Group-Object Name | ForEach-Object { $_.Group[0].FullName }
-        Invoke-Checked "$nuget/microsoft.windows.cppwinrt.2.0.250303.1/bin/cppwinrt.exe" (@('-input','local') + $winmd + @('-output',"$deps/projections"))
+        Invoke-Checked "$nuget/microsoft.windows.cppwinrt.$($packages['microsoft.windows.cppwinrt'][0])/bin/cppwinrt.exe" (@('-input','local') + $winmd + @('-output',"$deps/projections"))
     }
+    $packageFolders | Set-Content -LiteralPath $madeFrom
 
     # The parts of the Windows App SDK that nothing here uses: AI, which is a third of its size, widgets, push notifications,
     # installing the SDK itself, and the metadata that only compilers read.
@@ -288,12 +304,9 @@ $($files -join "`n")
             New-Item -ItemType Directory -Force (Split-Path -Parent $copy) | Out-Null
             Copy-Item -LiteralPath $file.FullName -Destination $copy -Force
         }
-        $crt = Get-ChildItem "$visualStudio/VC/Redist/MSVC/*/x64/Microsoft.VC143.CRT" -Directory | Sort-Object FullName | Select-Object -Last 1
-        if ($crt) {
-            foreach ($file in Get-ChildItem -LiteralPath $crt.FullName -File -Filter '*.dll') {
-                Copy-Item -LiteralPath $file.FullName -Destination $destination -Force
-                if ($legacyLayout -and $variant.App -eq 'Bundler') { [void]$runtimeItems.Add($file.Name) }
-            }
+        foreach ($file in Get-ChildItem -LiteralPath $crt.FullName -File -Filter '*.dll') {
+            Copy-Item -LiteralPath $file.FullName -Destination $destination -Force
+            if ($legacyLayout -and $variant.App -eq 'Bundler') { [void]$runtimeItems.Add($file.Name) }
         }
         Copy-Item -LiteralPath "$build/native/$($variant.App)-$($variant.Privilege)/$($variant.Binary)" -Destination $destination -Force
         Copy-Item -LiteralPath $resourceIndex -Destination (Join-Path $destination ([IO.Path]::ChangeExtension($variant.Binary, '.pri'))) -Force
