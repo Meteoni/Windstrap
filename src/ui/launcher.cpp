@@ -733,6 +733,16 @@ struct SettingsWindow {
     Button section_link(ModulePage& page, SettingsSection& item);
 };
 
+// Follow what is typed into the text box inside a control. The control itself reports it later, when the user may already have done something else.
+template <typename Changed>
+static void follow_text(Control const& control, Changed changed) {
+    control.GotFocus([changed, followed = false](auto&&, RoutedEventArgs const& event) mutable {
+        auto input = event.OriginalSource().try_as<TextBox>();
+        if (!input || std::exchange(followed, true)) return;
+        input.TextChanged([changed](auto const& sender, auto&&) mutable { changed(std::wstring(sender.template as<TextBox>().Text())); });
+    });
+}
+
 static std::wstring setting_title(const ModulePage& page, const Json& schema, const std::string& declaration) {
     const auto overrides = page.definition.at("presentation").value("fields", Json::object()).value(declaration, Json::object());
     return wide(overrides.value("name", schema.value("name", schema.at("key").get<std::string>())));
@@ -1042,24 +1052,19 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
                 else commit(static_cast<int>(std::round(next)));
             };
             // The box takes over what is typed when it loses the focus. Follow the text, because Apply or closing the window can come first.
-            control.GotFocus([set_number, followed = false](auto const& sender, RoutedEventArgs const& event) mutable {
-                auto input = event.OriginalSource().try_as<TextBox>();
-                if (!input || std::exchange(followed, true)) return;
-                input.TextChanged([set_number, box = weak_ref(sender.template as<NumberBox>()), typed = false](auto const& sender, auto&&) mutable {
-                    auto control = box.get();
-                    if (!control) return;
-                    const auto written = text(sender.template as<TextBox>().Text());
-                    if (written == text(control.Text())) { // The text that belongs to the box's value.
-                        if (std::exchange(typed, false)) set_number(control.Value());
-                        return;
-                    }
-                    typed = true;
-                    const auto start = written.find_first_not_of(' ');
-                    if (start == written.npos) return set_number(std::numeric_limits<double>::quiet_NaN());
-                    const auto number = control.NumberFormatter().template as<Windows::Globalization::NumberFormatting::INumberParser>()
-                        .ParseDouble(label(written.substr(start, written.find_last_not_of(' ') - start + 1)));
-                    set_number(number ? number.Value() : control.Value()); // The box goes back to its value if the text isn't a number.
-                });
+            follow_text(control, [set_number, box = weak_ref(control), typed = false](const std::wstring& written) mutable {
+                auto control = box.get();
+                if (!control) return;
+                if (written == control.Text()) { // The text that belongs to the box's value.
+                    if (std::exchange(typed, false)) set_number(control.Value());
+                    return;
+                }
+                typed = true;
+                const auto start = written.find_first_not_of(L' ');
+                if (start == written.npos) return set_number(std::numeric_limits<double>::quiet_NaN());
+                const auto number = control.NumberFormatter().as<Windows::Globalization::NumberFormatting::INumberParser>()
+                    .ParseDouble(written.substr(start, written.find_last_not_of(L' ') - start + 1));
+                set_number(number ? number.Value() : control.Value()); // The box goes back to its value if the text isn't a number.
             });
             if (format == "slider" && schema.contains("min") && schema.contains("max") && maximum > minimum) {
                 Grid controls;
@@ -1158,10 +1163,10 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
         } else if (format == "fontFamily") {
             AutoSuggestBox control;
             control.Text(label(string_value()));
-            control.TextChanged([commit](AutoSuggestBox const& sender, AutoSuggestBoxTextChangedEventArgs const& args) {
+            follow_text(control, [commit](const std::wstring& input) { commit(utf8(input)); });
+            control.TextChanged([](AutoSuggestBox const& sender, AutoSuggestBoxTextChangedEventArgs const& args) {
                 if (args.Reason() != AutoSuggestionBoxTextChangeReason::UserInput) return;
                 auto input = std::wstring(sender.Text());
-                commit(utf8(input));
                 std::set<std::wstring> fonts;
                 LOGFONTW mask{};
                 mask.lfCharSet = DEFAULT_CHARSET;
@@ -1263,10 +1268,10 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
                         key != VK_LWIN && key != VK_RWIN && (key < VK_LSHIFT || key > VK_RMENU);
                 };
                 for (const auto& box : boxes) box.Click([&page](auto&&, auto&&) { page.typed["dialog"]; });
-                keys.TextChanged([&page, valid_key, key_name](AutoSuggestBox const& sender, AutoSuggestBoxTextChangedEventArgs const& args) {
+                follow_text(keys, [&page](const std::wstring& input) { page.typed["dialog"] = input; });
+                keys.TextChanged([valid_key, key_name](AutoSuggestBox const& sender, AutoSuggestBoxTextChangedEventArgs const& args) {
                     if (args.Reason() != AutoSuggestionBoxTextChangeReason::UserInput) return;
                     auto query = std::wstring(sender.Text());
-                    page.typed["dialog"] = query;
                     auto items = single_threaded_vector<Windows::Foundation::IInspectable>(); // ItemsSource fails with a list of strings.
                     for (unsigned key = 7; key < 255; ++key) {
                         if (!valid_key(key)) continue;
