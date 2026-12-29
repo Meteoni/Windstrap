@@ -763,6 +763,23 @@ def timing_failed_restart(app):
     passed("an injected mod runs again after a restart that failed")
 
 
+def timing_busy_restart(app):
+    """The engine unloads and loads one module after the other, so a slow one holds up the rest in the same program."""
+    loads = lambda: pathlib.Path(os.environ["WINDSTRAP_TIMING_OUTPUT"]).read_text().count(f"{INJECTED} inside loaded")
+    app.apply(OTHER, Delay=2500)
+    time.sleep(1)
+    count = loads()
+    assert app.ask(DISABLE, OTHER) == 1
+    time.sleep(1)
+    assert app.ask(RESTART, INJECTED) == 1
+    until("loaded anew", lambda: loads() > count)
+    app.wait("running after the restart", app.runs, INJECTED)
+    app.apply(OTHER, Delay=0)
+    assert app.ask(ENABLE, OTHER) == 1
+    app.wait("the slow module again", app.runs, OTHER)
+    passed("an injected mod restarts in a program that is busy with another one")
+
+
 def timing_other_error(app):
     for module in (INJECTED, HYBRID):
         app.apply(module, Label="line\nbreak")

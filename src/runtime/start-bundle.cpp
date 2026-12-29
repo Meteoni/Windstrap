@@ -32,6 +32,7 @@ struct TrayHost {
         HWND host = nullptr;
         size_t index = 0;
         ULONGLONG applied = 0; // When its settings last changed.
+        ULONGLONG unloading = 0; // When other programs were last told to unload it for a restart.
         bool active = false;   // Whether the engine was last told to load it.
         bool symbols = false, failed = false; // It is loading symbols, or it couldn't load after that.
         std::string problem;   // Why it could not be installed.
@@ -623,13 +624,28 @@ struct TrayHost {
             if (restart && (!module.injected || !module.problem.empty())) { start(module); return; }
             // Unload first. The timer loads the module again once its hooks are gone.
             module.stopping = restart;
-            if (restart) SetTimer(window, module.index + 1, 1500, nullptr);
+            if (restart) load_later(module);
             apply_engine({}, &module);
             return;
         }
         module.restart = restart;
         expect_exit(module);
         apply_engine({}, &module);
+    }
+
+    void load_later(Module& module) {
+        module.unloading = GetTickCount64();
+        SetTimer(window, module.index + 1, 1500, nullptr);
+    }
+    // A program that is busy with another module unloads this one later, and wouldn't notice its restart before that.
+    // One that hangs never does, so only wait as long as for a process that has to end.
+    bool still_loaded(const Module& module) {
+        if (!module.stopping || GetTickCount64() - module.unloading > 6500) return false;
+        const auto status = read_engine_status(state, GetCurrentProcessId());
+        const auto found = status.find(wide(module.id));
+        if (found == status.end() || !found->second.processes) return false;
+        SetTimer(window, module.index + 1, 250, nullptr);
+        return true;
     }
 
     // Save the launch preference before changing the running module.
@@ -674,7 +690,7 @@ struct TrayHost {
             // Give the other programs time to unload it too.
             module.stopping = true;
             module.report("stopping");
-            SetTimer(window, module.index + 1, 1500, nullptr);
+            load_later(module);
         } else if (restart) start(module);
         else if (code == mod_not_loaded_code && module.symbols) {
             symbols_failed(module, detail);
@@ -852,7 +868,7 @@ struct TrayHost {
             if (event == WM_TIMER && w && w <= host->modules.size()) {
                 KillTimer(hwnd, w);
                 auto& module = host->modules[w - 1];
-                if (!module.process) { if (!host->quitting) host->start(module); }
+                if (!module.process) { if (!host->quitting && !host->still_loaded(module)) host->start(module); }
                 else if (module.stopping && TerminateProcess(module.process.get(), 1)) {
                     module.log_error("The module did not stop within 6.5 seconds and was terminated.");
                 }
