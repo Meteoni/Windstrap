@@ -179,10 +179,7 @@ struct TrayHost {
             0, 0, 0, 0, nullptr, nullptr, program, this);
         if (!window) win_error("Create tray host window");
 
-        // Let the tray menu follow the dark theme. Windhawk uses the same undocumented function, SetPreferredAppMode(AllowDark).
-        if (auto theme = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) {
-            if (auto set_mode = reinterpret_cast<int(WINAPI*)(int)>(GetProcAddress(theme, MAKEINTRESOURCEA(135)))) set_mode(1);
-        }
+        follow_theme();
         icon = LoadIconW(program, MAKEINTRESOURCEW(101));
         if (!icon) icon = LoadIconW(nullptr, IDI_APPLICATION);
         // Mods in ordinary processes must still reach an app that runs as administrator.
@@ -857,12 +854,22 @@ struct TrayHost {
         return module->enabled ? 5 : 2;
     }
 
+    // Let the tray menu follow the dark theme. Windhawk uses the same undocumented functions: SetPreferredAppMode(AllowDark),
+    // and RefreshImmersiveColorPolicyState and FlushMenuThemes, without which the menu keeps the theme that it had first.
+    static void follow_theme() {
+        static const auto theme = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!theme) return;
+        if (auto set_mode = reinterpret_cast<int(WINAPI*)(int)>(GetProcAddress(theme, MAKEINTRESOURCEA(135)))) set_mode(1);
+        for (int refresh : {104, 136}) if (auto function = reinterpret_cast<void(WINAPI*)()>(GetProcAddress(theme, MAKEINTRESOURCEA(refresh)))) function();
+    }
+
     static LRESULT CALLBACK message(HWND hwnd, UINT event, WPARAM w, LPARAM l) {
         if (event == WM_NCCREATE) SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(reinterpret_cast<CREATESTRUCTW*>(l)->lpCreateParams));
         auto host = reinterpret_cast<TrayHost*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         if (!host) return DefWindowProcW(hwnd, event, w, l);
         try {
             if (event == WM_DESTROY) { PostQuitMessage(0); return 0; }
+            if (event == WM_SETTINGCHANGE && l && !lstrcmpW(reinterpret_cast<const wchar_t*>(l), L"ImmersiveColorSet")) follow_theme();
             if (event == WM_CLOSE) { host->ask_to_quit(); return 0; }
             if (event == WM_ENDSESSION && w) {
                 host->quit();
