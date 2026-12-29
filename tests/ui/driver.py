@@ -355,8 +355,8 @@ class Control:
     def focus(self):
         return self.act("focus", lambda element: element.SetFocus())
 
-    def click(self, x=None, count=1):
-        """Really click, in the middle or x pixels from the left. Brings the window to the front, and only clicks if the window is at that place."""
+    def click(self, x=None, count=1, button="left"):
+        """Really click with the left, right, or back button, in the middle or x pixels from the left. Brings the window to the front, and only clicks if the window is at that place."""
         self.window.front()
 
         def scroll(element):
@@ -380,8 +380,9 @@ class Control:
         real_input.before()
         user32.SetCursorPos(point.x, point.y)
         for _ in range(count):
-            user32.mouse_event(2, 0, 0, 0, 0)
-            user32.mouse_event(4, 0, 0, 0, 0)
+            down, up, data = {"left": (2, 4, 0), "right": (8, 16, 0), "back": (0x80, 0x100, 1)}[button]
+            user32.mouse_event(down, 0, 0, data, 0)
+            user32.mouse_event(up, 0, 0, data, 0)
         return self
 
 
@@ -486,8 +487,30 @@ class Window:
     def keys(self, *keys):
         """Really press keys, such as keys("ctrl+a", "delete")."""
         for combination in keys:
-            codes = [KEYS.get(key) or ord(key.upper()) for key in combination.split("+")]
+            *modifiers, _ = codes = key_codes(combination)
+            assert not modifiers or not is_hotkey(codes), f"{combination} is a hotkey of another program on this PC, so the window never gets it. Use deliver()"
             self._send(*[(code, 0, 1 if code in EXTENDED else 0) for code in codes], *[(code, 0, 3 if code in EXTENDED else 2) for code in reversed(codes)])
+
+    def deliver(self, combination, what, check):
+        """Give a key, such as "alt+left", straight to the window, and wait until check() is true. For keys that a hotkey of another program can take."""
+        self.front()
+        *modifiers, key = key_codes(combination)
+        thread, own = user32.GetWindowThreadProcessId(C.c_void_p(self.handle), None), kernel32.GetCurrentThreadId()
+        focus = GuiThread(C.sizeof(GuiThread))
+        assert user32.GetGUIThreadInfo(thread, C.byref(focus)) and focus.focus, "Nothing in the window has the focus"
+        state, system = (C.c_ubyte * 256)(), 4 if 0x12 in modifiers else 0  # WM_SYSKEYDOWN
+        for modifier in modifiers:
+            state[modifier] = 0x80
+        position = 1 | user32.MapVirtualKeyW(key, 0) << 16 | (key in EXTENDED) << 24 | (system and 1 << 29)
+        assert user32.AttachThreadInput(own, thread, True), "The window did not share its keyboard state"
+        try:
+            user32.SetKeyboardState(state)
+            user32.PostMessageW(C.c_void_p(focus.focus), 0x100 + system, key, position)
+            until(what, check)
+        finally:
+            user32.PostMessageW(C.c_void_p(focus.focus), 0x101 + system, key, C.c_ssize_t(position | 3 << 30))
+            user32.SetKeyboardState((C.c_ubyte * 256)())
+            user32.AttachThreadInput(own, thread, False)
 
     def _send(self, *events):
         assert self.in_front, "The window isn't in front any more, so nothing was typed. Is someone using the PC?"
@@ -536,6 +559,23 @@ class KeyInput(C.Structure):
 KEYS = {"ctrl": 0x11, "shift": 0x10, "alt": 0x12, "win": 0x5B, "enter": 13, "escape": 27, "tab": 9, "space": 32, "backspace": 8, "delete": 46, "insert": 45,
         "home": 36, "end": 35, "pageup": 33, "pagedown": 34, "left": 37, "up": 38, "right": 39, "down": 40} | {f"f{n}": 0x6F + n for n in range(1, 13)}
 EXTENDED = {33, 34, 35, 36, 37, 38, 39, 40, 45, 46, 0x5B}
+
+
+class GuiThread(C.Structure):
+    _fields_ = [("size", W.DWORD), ("flags", W.DWORD), *((name, C.c_void_p) for name in ("active", "focus", "capture", "menu", "moving", "caret")), ("area", W.RECT)]
+
+
+def key_codes(combination):
+    return [KEYS.get(key) or ord(key.upper()) for key in combination.split("+")]
+
+
+def is_hotkey(codes):
+    """Whether another program has registered this combination for the whole desktop."""
+    *modifiers, key = codes
+    if user32.RegisterHotKey(None, 1, sum({0x12: 1, 0x11: 2, 0x10: 4, 0x5B: 8}[modifier] for modifier in modifiers), key):
+        user32.UnregisterHotKey(None, 1)
+        return False
+    return True
 
 
 class RealInput:

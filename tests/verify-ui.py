@@ -127,6 +127,8 @@ def give_up(run, reason):
     faulthandler.dump_traceback(all_threads=True)
     run.processes.stop_all()
     shutil.rmtree(run.folder, ignore_errors=True)
+    if not run.processes.stop_all():  # Another thread may have started something meanwhile.
+        run.processes.limit(0)  # See main().
     os._exit(3)
 
 
@@ -139,8 +141,9 @@ def perform(run, scenario):
         try:
             scenario.run(run)
             result.append(None)
-        except Exception as error:
+        except BaseException as error:  # A scenario that ends early in any way has failed.
             result.append(error)
+    shutil.rmtree(FAILURES / f"{scenario.area}-{scenario.name}", ignore_errors=True)  # From an earlier run
     driver.deadline = time.monotonic() + scenario.limit
     thread = threading.Thread(target=work, daemon=True)
     thread.start()
@@ -173,13 +176,14 @@ def main():
     parser.add_argument("--keep", action="store_true", help="keep the bundled apps in build\\ui-*")
     args = parser.parse_args()
 
-    chosen = [scenario for scenario in SCENARIOS if not args.only or any(only in (scenario.area, f"{scenario.area}/{scenario.name}") for only in args.only)]
+    names = lambda scenario: (scenario.area, f"{scenario.area}/{scenario.name}")
+    if unknown := [only for only in args.only or [] if not any(only in names(scenario) for scenario in SCENARIOS)]:
+        parser.error(f"no scenario matches {', '.join(unknown)}. See --list")
+    chosen = [scenario for scenario in SCENARIOS if not args.only or set(args.only) & set(names(scenario))]
     if args.list:
         for scenario in chosen:
             print(f"{scenario.area}/{scenario.name}  {(scenario.run.__doc__ or '').strip().splitlines()[0] if scenario.run.__doc__ else ''}")
         return 0
-    if not chosen:
-        parser.error(f"no scenario matches {', '.join(args.only)}. See --list")
     kit = args.kit.resolve()
     if not (kit / "app" / "Bundle.exe").is_file():
         parser.error(f"build Windstrap first; could not find {kit / 'app' / 'Bundle.exe'}")

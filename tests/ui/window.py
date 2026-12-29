@@ -6,13 +6,20 @@ from .scenario import scenario
 
 @scenario("several")
 def back_to_the_overview(run):
-    """Alt+Left goes back from a section's page to the page that links to it. Real keyboard."""
+    """The mouse's Back button and Alt+Left go from a section's page to the link that opened it, wherever the focus is."""
     app = run.app("several")
     window = app.open_settings("paged")
-    equals("the title", lambda: window.find("Text", id="ModuleTitle").name, "Paged")
-    window.find("Button", "Group B").press()
-    until("the section's page", lambda: window.find("Edit", "Text B").exists)
-    window.front()
-    window.keys("alt+left")
-    equals("the title", lambda: window.find("Text", id="ModuleTitle").name, "Paged")
-    until("the focus on the link that was used", lambda: window.find("Button", "Group B").focused)
+    title, link, box = window.find("Text", id="ModuleTitle"), window.find("Button", "Group B"), window.find("Edit", "Text B")
+    crumb = window.find("Button", "Paged", inside=window.find(id="Crumbs"))
+    returned = lambda: title.exists and title.name == "Paged" and link.focused
+    equals("the title", lambda: title.name, "Paged")
+
+    link.press()
+    box.click(button="back")
+    until("the overview, with the focus on the link", returned)
+    for control in (box, crumb):
+        link.press()
+        control.focus()
+        until(f"the focus on {control!r}", lambda: control.focused)
+        window.deliver("alt+left", "the overview, with the focus on the link", returned)
+    assert app.alive
