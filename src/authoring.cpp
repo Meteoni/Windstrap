@@ -721,16 +721,17 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
         fs::rename(ui / L"Launcher.exe", ui / filename);
         fs::rename(ui / L"Launcher.pri", ui / (wide(name) + L".pri"));
         fs::copy_file(support / L"StartBundle.exe", stage / filename);
+        auto convert_icon = [&](const fs::path& picture, const std::wstring& stem, const std::string& name) {
+            auto converted = scratch / (stem + L".ico");
+            auto log = diagnostics / (stem + L".log");
+            if (run_logged(support / L"IconConverter.exe", {picture.wstring(), converted.wstring()}, scratch, log, cancel)) {
+                throw ModuleBuildError("Could not convert " + name + ": " + read_file(log), {}, log);
+            }
+            return converted;
+        };
         auto icon = project.value("icon", "");
         auto app_icon = icon.empty() ? support / L"default.ico" : fs::absolute(project_directory / wide(icon));
-        if (icon_type(app_icon) != L".ico") {
-            auto converted = scratch / L"app-icon.ico";
-            auto log = diagnostics / L"app-icon.log";
-            if (run_logged(support / L"IconConverter.exe", {app_icon.wstring(), converted.wstring()}, scratch, log, cancel)) {
-                throw ModuleBuildError("Could not convert the app icon: " + read_file(log), {}, log);
-            }
-            app_icon = std::move(converted);
-        }
+        if (icon_type(app_icon) != L".ico") app_icon = convert_icon(app_icon, L"app-icon", "the app icon");
         auto privilege = admin ? "requireAdministrator" : "asInvoker";
         auto host_manifest = std::string(R"(<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0"><trustInfo xmlns="urn:schemas-microsoft-com:asm.v3"><security><requestedPrivileges><requestedExecutionLevel level=")")
             + privilege + R"(" uiAccess="false"/></requestedPrivileges></security></trustInfo>)"
@@ -759,8 +760,9 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
             catalog["backdrop"] = utf8(destination.generic_wstring());
         }
         auto package_icon = [&](const std::string& icon, const std::wstring& stem) {
-            auto source = project_directory / wide(icon);
+            auto source = fs::absolute(project_directory / wide(icon));
             auto destination = fs::path(L"resources") / (stem + icon_type(source));
+            convert_icon(source, L"icon", "the icon " + utf8(source.filename().wstring())); // Settings would show nothing in place of a damaged one.
             fs::copy_file(source, payload / destination);
             return utf8(destination.generic_wstring());
         };
