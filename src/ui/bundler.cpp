@@ -417,6 +417,7 @@ struct BundlerWindow {
         caption.Text(profile_name(project));
         caption.TextTrimming(TextTrimming::CharacterEllipsis);
         profile.Content(caption);
+        ToolTipService::SetToolTip(profile, box_value(caption.Text()));
     }
     void fill_profiles(MenuFlyout const& menu) {
         menu.Items().Clear();
@@ -1088,6 +1089,11 @@ struct BundlerWindow {
         item.Click([handler](auto&&, auto&&) { handler(); });
         menu.Items().Append(item);
     }
+    void show_title(const hstring& title) {
+        const auto block = named<TextBlock>(view, L"PageTitle");
+        block.Text(title);
+        ToolTipService::SetToolTip(block, box_value(title)); // A long one is cut off.
+    }
     static void add_icon_command(StackPanel const& commands, const char* symbol, std::wstring_view title, std::function<void()> handler, bool enabled = true) {
         Button control;
         auto icon = glyph(symbol);
@@ -1179,7 +1185,7 @@ struct BundlerWindow {
         named<Border>(view, L"SidePane").Child(nullptr);
         named<Grid>(view, L"Body").MaxWidth(page == tray_page ? 1000 : std::numeric_limits<double>::infinity());
         auto show = [&](const hstring& title, const std::wstring& detail = {}) {
-            named<TextBlock>(view, L"PageTitle").Text(title);
+            show_title(title);
             auto line = named<TextBlock>(view, L"PageDetail");
             line.Text(detail);
             line.Visibility(detail.empty() ? Visibility::Collapsed : Visibility::Visible);
@@ -1235,7 +1241,7 @@ struct BundlerWindow {
             const auto shown = label(value.empty() ? default_name : value);
             item.Content().as<TextBlock>().Text(shown);
             set_accessible_name(item, shown);
-            named<TextBlock>(view, L"PageTitle").Text(shown);
+            show_title(shown);
             save_project();
             refresh_footer();
         });
