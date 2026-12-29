@@ -2,7 +2,6 @@
 #pragma once
 #include "process.hpp"
 
-
 namespace kit {
 // A tool mod's process exits with this code when the engine didn't load the mod into it.
 inline constexpr DWORD mod_not_loaded_code = 0x57524C44;

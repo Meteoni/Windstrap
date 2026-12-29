@@ -42,9 +42,6 @@ def build(kit, artifacts, project, expected_failure=None):
     return pathlib.Path(project["output"])
 
 
-
-
-
 def verify_source_encoding(kit, artifacts, example, fixture):
     cli = kit / "app" / "Bundle.exe"
     source_bytes = fixture.read_bytes()

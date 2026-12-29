@@ -186,8 +186,14 @@ inline Button button(std::wstring_view caption, auto handler) {
 template <typename T = FrameworkElement>
 T named(const FrameworkElement& tree, std::wstring_view name) { return tree.FindName(name).as<T>(); }
 
-inline Style accent() {
-    return Application::Current().Resources().Lookup(box_value(L"AccentButtonStyle")).as<Style>();
+inline Grid columns(std::initializer_list<GridUnitType> units) {
+    Grid grid;
+    for (auto unit : units) {
+        ColumnDefinition column;
+        column.Width({1, unit});
+        grid.ColumnDefinitions().Append(column);
+    }
+    return grid;
 }
 
 inline std::vector<fs::path> pick(HWND owner, bool folder, bool multiple, std::wstring_view filter = {}) {

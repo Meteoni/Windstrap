@@ -111,15 +111,6 @@ public:
         window.AppWindow().IsShownInSwitchers(false);
         window.SystemBackdrop(Media::DesktopAcrylicBackdrop());
 
-        auto columns = [](std::initializer_list<GridUnitType> units) {
-            Grid grid;
-            for (auto unit : units) {
-                ColumnDefinition column;
-                column.Width({1, unit});
-                grid.ColumnDefinitions().Append(column);
-            }
-            return grid;
-        };
         auto place_in = [](Grid const& grid, FrameworkElement const& element, int column) {
             Grid::SetColumn(element, column);
             grid.Children().Append(element);

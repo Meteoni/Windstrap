@@ -1581,16 +1581,8 @@ void SettingsWindow::render_home(StackPanel panel) {
             row.Height({1, unit});
             contents.RowDefinitions().Append(row);
         }
-        auto columns = [](Grid const& grid, std::initializer_list<GridUnitType> units) {
-            for (auto unit : units) {
-                ColumnDefinition column;
-                column.Width({1, unit});
-                grid.ColumnDefinitions().Append(column);
-            }
-            grid.ColumnSpacing(9);
-        };
-        Grid title;
-        columns(title, {GridUnitType::Auto, GridUnitType::Star});
+        auto title = columns({GridUnitType::Auto, GridUnitType::Star});
+        title.ColumnSpacing(9);
         ContentPresenter icon;
         icon.Content(sidebar_icon(entry.glyph));
         icon.VerticalAlignment(VerticalAlignment::Center);
@@ -1632,8 +1624,8 @@ void SettingsWindow::render_home(StackPanel panel) {
         Grid::SetRow(description, 1);
         contents.Children().Append(description);
 
-        Grid footer;
-        columns(footer, {GridUnitType::Star, GridUnitType::Auto});
+        auto footer = columns({GridUnitType::Star, GridUnitType::Auto});
+        footer.ColumnSpacing(9);
         footer.Margin({0, 8, 0, 0});
         auto open = button(L"Settings", [this, index] { go_to(index); });
         set_accessible_name(open, L"Open " + wide(entry.name));
@@ -1788,7 +1780,6 @@ void SettingsWindow::render_advanced(const Entry& entry, StackPanel panel) {
         set_accessible_name(control, L"Restart " + page.name());
         return control;
     };
-
 
     auto settings_text = [&] {
         for (auto page : members) {
@@ -1994,12 +1985,7 @@ void SettingsWindow::render_advanced(const Entry& entry, StackPanel panel) {
 }
 // A card that opens a section on a page of its own.
 Button SettingsWindow::section_link(ModulePage& page, SettingsSection& item) {
-    Grid row;
-    for (auto unit : {GridUnitType::Star, GridUnitType::Auto, GridUnitType::Auto}) {
-        ColumnDefinition column;
-        column.Width({1, unit});
-        row.ColumnDefinitions().Append(column);
-    }
+    auto row = columns({GridUnitType::Star, GridUnitType::Auto, GridUnitType::Auto});
     row.ColumnSpacing(12);
     StackPanel texts;
     texts.Spacing(2);
