@@ -935,6 +935,21 @@ def timing_incomplete_app(app):
     passed("an app without its catalog says which file is the problem")
 
 
+def timing_long_path(app):
+    app.quit()
+    bundle, target = app.data.parent, app.target
+    distant = bundle.with_name("app".ljust(212 - len(str(bundle.parent)), "-"))
+    until("the DLLs unloaded", lambda: bundle.rename(distant))
+    app.__init__(distant, target)
+    until("the reason", lambda: "path of the app's folder is too long" in app.read(INJECTED, "controller.json")["detail"])
+    app.quit()
+    until("the app at its place", lambda: distant.rename(bundle))
+    app.__init__(bundle, target)
+    for module in (INJECTED, TOOL, HYBRID):
+        app.wait("running in a folder with a shorter path", app.runs, module)
+    passed("an app in a folder with a long path says so, and works once it is moved")
+
+
 def timing_group(app):
     with app.held(f"engine/Mods/{INJECTED}.ini"):
         user32.PostMessageW(app.host, 0x8000 + 8, 0, 0x205)

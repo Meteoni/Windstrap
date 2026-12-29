@@ -126,6 +126,7 @@ public:
                 fs::create_directories(destination.parent_path());
                 auto temporary = destination;
                 temporary += L".tmp";
+                if (temporary.native().size() >= MAX_PATH) throw std::runtime_error("The path of the app's folder is too long. Quit the app and move it to a folder with a shorter path.");
                 fs::copy_file(source / from, temporary, fs::copy_options::overwrite_existing);
                 for (int attempt = 0; !MoveFileExW(temporary.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING); ++attempt) {
                     DWORD error = GetLastError();
