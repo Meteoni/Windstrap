@@ -764,6 +764,26 @@ def timing_other_error(app):
     passed("a change of one module keeps the error of another")
 
 
+def timing_failed_disable(app):
+    with app.held(f"engine/Mods/{INJECTED}.ini"):
+        assert not app.ask(DISABLE, INJECTED)
+        assert "Write engine settings" in app.situation(INJECTED)["detail"]
+    app.wait("off once its file is free", app.rests, INJECTED)
+    assert app.ask(ENABLE, INJECTED) == 1
+    app.wait("on again", app.runs, INJECTED)
+    with app.held(f"engine/Mods/{INJECTED}.ini", f"engine/Mods/{HYBRID}.ini"):
+        app.pause()
+        until("Settings after the pause", app.settings_window)
+    paused = {"saved": True, "reported": "stopped", "detail": "Paused", "told": False, "inside": False, "own": False}
+    for module in (INJECTED, HYBRID):
+        app.wait("paused once its file is free", lambda module: app.situation(module) == paused, module)
+    app.close_settings()
+    assert app.ask(RESUME) == 1
+    for module in (INJECTED, HYBRID):
+        app.wait("resumed", app.runs, module)
+    passed("modules that couldn't be turned off or paused because of a file in use are unloaded once it is free")
+
+
 TIMING = {name.removeprefix("timing_"): check for name, check in list(globals().items()) if name.startswith("timing_")}
 
 
