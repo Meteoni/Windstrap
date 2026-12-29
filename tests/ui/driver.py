@@ -361,10 +361,6 @@ class Control:
             self.act("close", lambda element: self.need(element, "ExpandCollapse").Collapse(), 1)
         return self
 
-    def context_menu(self):
-        """What a right-click opens, without the mouse."""
-        return self.act("right-click", lambda element: element.QueryInterface(UIA.IUIAutomationElement3).ShowContextMenu())
-
     def scroll_to(self):
         return self.act("scroll to", lambda element: self.need(element, "ScrollItem").ScrollIntoView())
 

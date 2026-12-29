@@ -888,7 +888,7 @@ def progress_behind_a_full_screen(run):
 
 
 def choose(window, item, choice):
-    """Open the menu of an option at the bottom of the sidebar, and choose from it by name, without the mouse."""
+    """Open the menu of an item of the sidebar, and choose from it by name, without the mouse."""
     window.find(id=item).select()
     window.menu(choice)
 
@@ -916,17 +916,17 @@ def startup_task(run):
 
         layout = lambda: json.loads((app.data / "window.json").read_text())
         equals("the option", lambda: tray.enabled and tray.name, "Start in tray: On")
-        choose(window, "StartInTray", "Off")
+        tray.select()
         equals("the option", lambda: tray.name, "Start in tray: Off")
         assert layout()["startInTray"] is False
         with unwritable(app.data):
-            choose(window, "StartInTray", "On")
+            tray.select()
             window.expect_dialog("Could not save this option")
             window.answer(False)
             until("a closed dialog", lambda: not window.dialog())
             equals("the option", lambda: tray.name, "Start in tray: Off")
         assert layout()["startInTray"] is False
-        choose(window, "StartInTray", "On")
+        tray.select()
         equals("the option", lambda: tray.name, "Start in tray: On")
         assert layout()["startInTray"] is True
 

@@ -12,6 +12,7 @@
 #include <winrt/Windows.UI.Core.h>
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cmath>
 #include <cstring>
 #include <format>
@@ -46,6 +47,13 @@ struct SettingsSection {
     UIElement unsaved{nullptr};
 };
 
+// How a setting, a group, a list, or a section goes back to its default.
+struct Reset {
+    std::function<bool()> needed; // Whether it differs from the default.
+    std::function<void()> put_back;
+    std::wstring shown; // The default, if it is a single value.
+};
+
 // What just happened, which the status line shows instead of how the module is doing.
 struct Notice {
     std::wstring text;
@@ -66,7 +74,8 @@ struct ModulePage : ModuleState {
     std::map<std::string, FieldVisibility> visibility;
     std::vector<std::pair<FrameworkElement, StackPanel>> containers; // Hidden while nothing in them is visible.
     std::vector<SettingsSection> sections;
-    std::map<std::string, std::wstring> typed; // Unsaved text on the Advanced page or in a dialog, and the settings as text.
+    std::vector<std::function<void()>> reset_links; // Each shows or hides one, depending on the draft.
+    std::map<std::string, std::wstring> typed; // Unsaved text on the Advanced page, and the settings as text.
     bool damaged = false; // The saved settings can't be read.
     unsigned edition = 0; // Goes up when values in the draft move. Editors from before still get events, but point to where the values were.
 
@@ -101,6 +110,17 @@ static bool any_visible(StackPanel const& panel, uint32_t from = 0) {
     const auto children = panel.Children();
     for (auto index = from; index < children.Size(); ++index) if (children.GetAt(index).Visibility() == Visibility::Visible) return true;
     return false;
+}
+
+// Whether a mod reads the same from both. As in Windhawk, something that isn't set is the same as 0 or an empty text.
+static bool same_settings(const Json& left, const Json& right) {
+    const auto read = [](const Json& value) {
+        Json flat = Json::object(), set = Json::object();
+        flatten_values(value, flat);
+        for (const auto& [path, setting] : flat.items()) if (setting != 0 && setting != "") set[path] = setting;
+        return set;
+    };
+    return read(left) == read(right);
 }
 
 static size_t count_settings(const Json& defaults) {
@@ -223,6 +243,7 @@ struct SettingsWindow {
     std::wstring query; // What the search box says.
     std::vector<std::pair<size_t, StackPanel>> results; // The modules on the page while searching.
     TextBlock no_results{nullptr};
+    Button log_button{nullptr}; // On the Advanced page.
     Notice notice; // About the entry as a whole. Modules keep their own.
     ULONGLONG told_at = 0; // When the notice said that something worked.
     std::optional<StatusLine> footer;
@@ -473,14 +494,27 @@ struct SettingsWindow {
             }
         })), true);
         named<Button>(view, L"Restore").Click([this](auto&&, auto&&) {
-            for (auto index : entries[*current].modules) {
-                pages[index].replace_draft(pages[index].defaults);
-                pages[index].yaml_text.clear();
-                pages[index].typed.erase("yaml");
-                if (pages[index].can_apply()) pages[index].notice = L"Defaults loaded. Apply to save.";
-                else pages[index].notice.clear();
+            if (section) {
+                auto& page = pages[section->first];
+                reset_section(page).put_back();
+                return changed_draft(page);
             }
-            render();
+            ContentDialog dialog;
+            dialog.XamlRoot(view.XamlRoot());
+            dialog.Title(box_value(L"Reset all settings to defaults?"));
+            dialog.PrimaryButtonText(L"Reset all");
+            dialog.CloseButtonText(L"Cancel");
+            dialog.DefaultButton(ContentDialogButton::Primary);
+            dialog.PrimaryButtonClick([this, entry = *current](auto&&, auto&&) {
+                for (auto index : entries[entry].modules) {
+                    pages[index].replace_draft(pages[index].defaults);
+                    pages[index].notice.clear();
+                    pages[index].yaml_text.clear();
+                    pages[index].typed.erase("yaml");
+                }
+                render();
+            });
+            show(dialog);
         });
         named<Button>(view, L"Apply").Click([this](auto&&, auto&&) {
             notice.clear();
@@ -492,12 +526,15 @@ struct SettingsWindow {
         quit_item.Content(sidebar_caption(hstring(quit_caption)));
         set_accessible_name(quit_item, quit_caption);
         ToolTipService::SetToolTip(quit_item, box_value(quit_caption));
-        navigation.ItemInvoked([this, quit_item](auto&&, NavigationViewItemInvokedEventArgs const& event) {
+        navigation.ItemInvoked([this, quit_item, again = std::make_shared<bool>(false)](auto&&, NavigationViewItemInvokedEventArgs const& event) {
+            if (std::exchange(*again, true)) return; // A screen reader's selection comes twice.
+            view.DispatcherQueue().TryEnqueue([again] { *again = false; });
             if (event.InvokedItemContainer() == quit_item) quit();
             else if (event.InvokedItemContainer() == named<NavigationViewItem>(view, L"ShowLog")) show_log();
             else if (event.InvokedItemContainer() == named<NavigationViewItem>(view, L"Startup")) open_startup_menu();
             else if (event.InvokedItemContainer() == named<NavigationViewItem>(view, L"StartInTray")) {
-                open_choices(L"StartInTray", {L"Off", L"On"}, start_in_tray(), [this](int32_t on) { set_start_in_tray(on); });
+                set_start_in_tray(!start_in_tray());
+                show_startup();
             }
         });
         // The host names the module whose page was asked for.
@@ -598,13 +635,13 @@ struct SettingsWindow {
         }
         try { engine_paused = load_json(state / L"host.json").value("enginePaused", false); }
         catch (const std::exception&) {}
+        allow_log();
         refresh_status();
     }
 
     bool unsaved() const { return !closing && std::ranges::any_of(pages, [](const ModulePage& page) { return page.changed() || !page.typed.empty(); }); }
     // Show a dialog. A question about closing the window can take its place, and brings it back if the user stays.
-    // Dialogs with an editor keep its unsaved text in page.typed["dialog"] until then.
-    fire_and_forget show(ContentDialog dialog, ModulePage* page = nullptr) {
+    fire_and_forget show(ContentDialog dialog) {
         bool replaced = false; // Rather than closed by the user, after which it still fades out for a moment.
         const auto closing_starts = dialog.Closing(auto_revoke, [&](auto&&, auto&&) { replaced = question != nullptr; });
         try {
@@ -618,7 +655,6 @@ struct SettingsWindow {
                 co_await std::exchange(question, nullptr)();
             } while (replaced && !closing);
         } catch (const hresult_error&) {} // Another dialog is open.
-        if (page) page->typed.erase("dialog");
     }
     void show_message(std::wstring_view title, const hstring& detail = {}) {
         ContentDialog dialog;
@@ -646,7 +682,7 @@ struct SettingsWindow {
         if (replace_dialog([this] { return quit(); })) co_return;
         const auto name = catalog.at("name").get<std::string>();
         const bool discard = unsaved();
-        if (!co_await confirm(view.XamlRoot(), label("Quit " + name + "?"), discard ? L"You have unsaved settings changes." : L"",
+        if (!co_await confirm(view.XamlRoot(), label("Quit " + name + "?"), discard ? L"You have unsaved settings changes. Are you sure you want to discard them?" : L"",
             L"Quit", L"Cancel", discard ? ContentDialogButton::Close : ContentDialogButton::Primary)) co_return;
         window_layout.on_message(handle, WM_CLOSE, 0);
         closing = true; // The host asks whether anything is unsaved.
@@ -781,11 +817,14 @@ struct SettingsWindow {
         return std::ranges::any_of(pages, [](const auto& page) { return logging_mode(read_worker_preferences(page.directory)) != "off"; });
     }
     void refresh_log_item() { named<UIElement>(view, L"ShowLog").Visibility(logging() ? Visibility::Visible : Visibility::Collapsed); }
-    void show_log() {
-        const auto log = log_file(state);
-        if (fs::is_regular_file(log)) ShellExecuteW(handle, L"open", log.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-        else show_message(L"There is no log yet", logging() ? L"Nothing has been logged so far." : L"Turn on debug logging first.");
+    // There is nothing to open until something is logged.
+    void allow_log() {
+        std::error_code ignored;
+        const bool exists = fs::is_regular_file(log_file(state), ignored);
+        named<Control>(view, L"ShowLog").IsEnabled(exists);
+        if (log_button) log_button.IsEnabled(exists);
     }
+    void show_log() { ShellExecuteW(handle, L"open", log_file(state).c_str(), nullptr, nullptr, SW_SHOWNORMAL); }
     // Whether Settings stays closed when the app starts with Windows. The host reads this.
     bool start_in_tray() const { return window_layout.flag("startInTray", true); }
     void set_start_in_tray(bool on) {
@@ -799,16 +838,19 @@ struct SettingsWindow {
     std::wstring start_in_tray_title() const {
         return catalog.value("tray", Json::object()).value("icon", "") == "never" ? L"Start hidden" : L"Start in tray";
     }
-    void open_choices(PCWSTR item, const std::vector<std::wstring>& titles, int32_t current, std::function<void(int32_t)> choose);
     void render_advanced(const Entry& entry, StackPanel panel);
     enum class Layout { headings, links };
     void render_fields(ModulePage& page, StackPanel panel, Layout layout = Layout::headings, const std::string& only = {});
     void refresh_visibility(ModulePage& page);
     void show_results();
     enum class Level { page, section, nested };
-    UIElement field(ModulePage& page, const Json& schema, Json& value, const Json& defaults, const std::string& path,
+    UIElement field(ModulePage& page, const Json& schema, Json& value, const Json& defaults, const Json* declared, const std::string& path,
         const std::string& declaration, Level level, bool repeat_item = false);
-    Expander grouping(ModulePage& page, std::string path, std::wstring_view title, StackPanel contents, bool initially_collapsed, bool search_opens = true);
+    Expander grouping(ModulePage& page, std::string path, std::wstring_view title, StackPanel contents, bool initially_collapsed, Reset reset, bool search_opens = true);
+    Reset reset_keys(ModulePage& page, std::vector<std::string> keys);
+    Reset reset_section(ModulePage& page);
+    void changed_draft(ModulePage& page);
+    FrameworkElement with_reset(ModulePage& page, TextBlock const& title, const std::string& stop, Reset reset, FrameworkElement const& around = nullptr);
     Button section_link(ModulePage& page, SettingsSection& item);
 };
 
@@ -822,14 +864,378 @@ static void follow_text(Control const& control, Changed changed) {
     });
 }
 
+// The names that Windhawk shows, except that the keys for punctuation depend on the keyboard layout.
+static std::wstring key_name(unsigned key) {
+    static const std::map<unsigned, std::wstring_view> names{
+        {8, L"Backspace"}, {9, L"Tab"}, {12, L"Clear"}, {13, L"Enter"}, {19, L"Pause"}, {20, L"Caps Lock"}, {27, L"Esc"}, {32, L"Space"},
+        {33, L"PgUp"}, {34, L"PgDn"}, {35, L"End"}, {36, L"Home"}, {37, L"Left"}, {38, L"Up"}, {39, L"Right"}, {40, L"Down"},
+        {41, L"Select"}, {42, L"Print"}, {43, L"Execute"}, {44, L"Print Screen"}, {45, L"Insert"}, {46, L"Delete"}, {47, L"Help"}, {93, L"Menu"}, {95, L"Sleep"},
+        {106, L"Num *"}, {107, L"Num +"}, {108, L"Separator"}, {109, L"Num -"}, {110, L"Num ."}, {111, L"Num /"}, {144, L"Num Lock"}, {145, L"Scroll Lock"},
+        {166, L"Browser Back"}, {167, L"Browser Forward"}, {168, L"Browser Refresh"}, {169, L"Browser Stop"}, {170, L"Browser Search"},
+        {171, L"Browser Favorites"}, {172, L"Browser Home"}, {173, L"Volume Mute"}, {174, L"Volume Down"}, {175, L"Volume Up"},
+        {176, L"Media Next"}, {177, L"Media Previous"}, {178, L"Media Stop"}, {179, L"Media Play/Pause"}, {180, L"Mail"}, {181, L"Media Select"},
+        {182, L"App 1"}, {183, L"App 2"}, {226, L"\\ (OEM 102)"}};
+    if ((key >= '0' && key <= '9') || (key >= 'A' && key <= 'Z')) return std::wstring(1, static_cast<wchar_t>(key));
+    if (key >= VK_NUMPAD0 && key <= VK_NUMPAD9) return L"Num " + std::to_wstring(key - VK_NUMPAD0);
+    if (key >= VK_F1 && key <= VK_F24) return L"F" + std::to_wstring(key - VK_F1 + 1);
+    if (const auto found = names.find(key); found != names.end()) return std::wstring(found->second);
+    wchar_t name[64];
+    if (key >= VK_OEM_1 && key <= VK_OEM_8 && GetKeyNameTextW(MapVirtualKeyW(key, MAPVK_VK_TO_VSC) << 16, name, ARRAYSIZE(name))) return name;
+    return std::format(L"VK 0x{:02X}", key);
+}
+static bool is_modifier(unsigned key) {
+    return key == VK_CONTROL || key == VK_SHIFT || key == VK_MENU || key == VK_LWIN || key == VK_RWIN || (key >= VK_LSHIFT && key <= VK_RMENU);
+}
+
+// A shortcut as mods get it, such as ctrl+alt+75. The number is a virtual-key code.
+struct Shortcut {
+    struct Modifier { unsigned key; std::string_view stored; const wchar_t* name; };
+    static constexpr Modifier modifiers[]{{VK_CONTROL, "ctrl+", L"Ctrl"}, {VK_MENU, "alt+", L"Alt"}, {VK_SHIFT, "shift+", L"Shift"}, {VK_LWIN, "win+", L"Win"}};
+    std::array<bool, 4> held{};
+    unsigned key = 0;
+
+    // Without a key if the text isn't a shortcut.
+    static Shortcut parse(std::string_view text) {
+        Shortcut result;
+        for (size_t index = 0; index < result.held.size(); ++index) {
+            result.held[index] = text.starts_with(modifiers[index].stored);
+            if (result.held[index]) text.remove_prefix(modifiers[index].stored.size());
+        }
+        const auto end = text.data() + text.size();
+        const auto [stop, error] = std::from_chars(text.data(), end, result.key);
+        return error == std::errc() && stop == end && result.key < 255 ? result : Shortcut();
+    }
+    std::string stored() const {
+        std::string result;
+        for (size_t index = 0; index < held.size(); ++index) if (held[index]) result += modifiers[index].stored;
+        return result + std::to_string(key);
+    }
+    std::vector<std::wstring> names() const {
+        std::vector<std::wstring> result;
+        for (size_t index = 0; index < held.size(); ++index) if (held[index]) result.push_back(modifiers[index].name);
+        result.push_back(key_name(key));
+        return result;
+    }
+};
+static std::wstring shortcut_name(const std::string& stored) {
+    const auto shortcut = Shortcut::parse(stored);
+    if (!shortcut.key) return wide(stored);
+    std::wstring result;
+    for (const auto& name : shortcut.names()) result += (result.empty() ? L"" : L"+") + name;
+    return result;
+}
+
+// Windhawk's editor for a shortcut: a click records one, and the pencil opens a list with the keys that can't be recorded here.
+static FrameworkElement shortcut_editor(const std::wstring& title, const std::string& stored, bool preview, std::function<void(const std::string&)> commit) {
+    struct State {
+        std::string stored;
+        Shortcut edited; // In the flyout, where a modifier can come before the key.
+        std::vector<unsigned> keys; // In the list, from the top
+        bool recording = false, synchronizing = false;
+    };
+    const auto state = std::make_shared<State>(State{stored});
+    auto subtle_button = [] {
+        Button control;
+        control.Style(Application::Current().Resources().Lookup(box_value(L"SubtleButtonStyle")).as<Style>());
+        return control;
+    };
+    auto icon_button = [&](const char* symbol, std::wstring_view name) {
+        auto control = subtle_button();
+        auto icon = glyph(symbol);
+        icon.FontSize(14);
+        control.Content(icon);
+        control.Padding({8, 7, 8, 7});
+        set_accessible_name(control, name);
+        ToolTipService::SetToolTip(control, box_value(hstring(name)));
+        return control;
+    };
+    Border field;
+    field.BorderThickness({1, 1, 1, 1});
+    field.CornerRadius({4, 4, 4, 4});
+    auto parts = columns({GridUnitType::Star, GridUnitType::Auto, GridUnitType::Auto});
+    field.Child(parts);
+    auto recorder = subtle_button(), edit = icon_button("\uE70F", L"Edit shortcut"), clear = icon_button("\uE711", L"Clear");
+    recorder.HorizontalAlignment(HorizontalAlignment::Stretch);
+    recorder.HorizontalContentAlignment(HorizontalAlignment::Stretch);
+    recorder.MinHeight(30);
+    recorder.Padding({7, 2, 4, 2});
+    Grid::SetColumn(edit, 1);
+    Grid::SetColumn(clear, 2);
+    for (const auto& part : {recorder, edit, clear}) parts.Children().Append(part);
+
+    auto show = [state, title, preview, weak_field = weak_ref(field), weak_recorder = weak_ref(recorder), weak_clear = weak_ref(clear)] {
+        const auto field = weak_field.get();
+        const auto recorder = weak_recorder.get();
+        const auto clear = weak_clear.get();
+        if (!field || !recorder || !clear) return;
+        const std::wstring look = preview ? L"Disabled" : state->recording ? L"Focused" : L"";
+        set_brushes(field, {{L"Background", L"TextControlBackground" + look}, {L"BorderBrush", L"TextControlBorderBrush" + look}});
+        clear.Visibility(state->recording || state->stored.empty() ? Visibility::Collapsed : Visibility::Visible);
+        const auto shortcut = Shortcut::parse(state->stored);
+        const auto shown = state->recording ? L"Press a shortcut…" : state->stored.empty() ? L"Click to set a shortcut" : shortcut_name(state->stored);
+        set_accessible_name(recorder, title + L": " + shown);
+        ToolTipService::SetToolTip(recorder, !state->recording && shortcut.key ? box_value(hstring(shown)) : nullptr);
+        if (state->recording || !shortcut.key) {
+            TextBlock text;
+            text.Text(shown);
+            text.TextTrimming(TextTrimming::CharacterEllipsis);
+            if (!state->recording) set_brushes(text, {{L"Foreground", L"TextFillColorSecondaryBrush"}});
+            return recorder.Content(text);
+        }
+        Grid caps;
+        caps.ColumnSpacing(5);
+        for (const auto& name : shortcut.names()) {
+            ColumnDefinition column;
+            column.Width({1, name == shortcut.names().back() ? GridUnitType::Star : GridUnitType::Auto}); // The key gets what the modifiers leave.
+            Border cap;
+            set_brushes(cap, {{L"Background", L"ControlFillColorDefaultBrush"}, {L"BorderBrush", L"ControlElevationBorderBrush"}});
+            cap.BorderThickness({1, 1, 1, 1});
+            cap.CornerRadius({4, 4, 4, 4});
+            cap.Padding({7, 1, 7, 2});
+            cap.HorizontalAlignment(HorizontalAlignment::Left);
+            TextBlock text;
+            text.Text(name);
+            text.FontSize(13);
+            text.TextTrimming(TextTrimming::CharacterEllipsis);
+            cap.Child(text);
+            Grid::SetColumn(cap, static_cast<int32_t>(caps.ColumnDefinitions().Size()));
+            caps.ColumnDefinitions().Append(column);
+            caps.Children().Append(cap);
+        }
+        recorder.Content(caps);
+    };
+    auto record = [state, show](bool on) {
+        if (std::exchange(state->recording, on) != on) show();
+    };
+    auto set = [state, show, commit](const std::string& next) {
+        state->stored = next;
+        state->recording = false;
+        show();
+        commit(next);
+    };
+    show();
+    recorder.Click([record](auto const& sender, auto&&) {
+        sender.template as<Button>().Focus(FocusState::Programmatic); // A screen reader can click without that.
+        record(true);
+    });
+    recorder.LostFocus([record](auto&&, auto&&) { record(false); });
+    recorder.PreviewKeyDown([state, record, set](auto&&, Input::KeyRoutedEventArgs const& args) {
+        const auto key = static_cast<unsigned>(args.OriginalKey());
+        const bool repeated = args.KeyStatus().WasKeyDown;
+        // Enter and Space start recording, but not again while the key that was just recorded is held down.
+        if (key == VK_TAB || (!state->recording && !(repeated && (key == VK_RETURN || key == VK_SPACE)))) return;
+        args.Handled(true);
+        if (repeated || is_modifier(key) || key == 0 || key >= 255) return;
+        if (key == VK_ESCAPE) return record(false);
+        Shortcut pressed;
+        pressed.key = key;
+        const auto down = [](int modifier) { return (GetKeyState(modifier) & 0x8000) != 0; };
+        for (size_t index = 0; index < pressed.held.size(); ++index) {
+            const auto modifier = Shortcut::modifiers[index].key;
+            pressed.held[index] = down(modifier) || (modifier == VK_LWIN && down(VK_RWIN));
+        }
+        set(key == VK_BACK && std::ranges::none_of(pressed.held, std::identity()) ? "" : pressed.stored());
+    });
+    clear.Click([set, weak_recorder = weak_ref(recorder)](auto&&, auto&&) {
+        if (const auto recorder = weak_recorder.get()) recorder.Focus(FocusState::Programmatic); // This button goes away.
+        set("");
+    });
+
+    StackPanel contents, choices;
+    contents.MinWidth(300);
+    contents.Spacing(8);
+    choices.Orientation(Orientation::Horizontal);
+    choices.Spacing(22);
+    std::array<CheckBox, 4> boxes;
+    for (size_t index = 0; index < boxes.size(); ++index) {
+        boxes[index].Content(box_value(hstring(Shortcut::modifiers[index].name)));
+        boxes[index].MinWidth(0);
+        auto turn = [state, set, index](bool on) {
+            if (state->synchronizing) return;
+            state->edited.held[index] = on;
+            if (state->edited.key) set(state->edited.stored());
+        };
+        boxes[index].Checked([turn](auto&&, auto&&) { turn(true); });
+        boxes[index].Unchecked([turn](auto&&, auto&&) { turn(false); });
+        choices.Children().Append(boxes[index]);
+    }
+    TextBox search;
+    search.Header(box_value(L"Key"));
+    search.PlaceholderText(L"Search keys");
+    set_accessible_name(search, L"Search keys");
+    Grid results;
+    results.Height(144);
+    ListView list;
+    list.Resources().Insert(box_value(L"ListViewItemMinHeight"), box_value(32.0));
+    list.SingleSelectionFollowsFocus(false);
+    set_accessible_name(list, L"Keys");
+    auto none = paragraph(L"No matching keys");
+    none.Margin({12, 6, 12, 6});
+    results.Children().Append(list);
+    results.Children().Append(none);
+    contents.Children().Append(choices);
+    contents.Children().Append(search);
+    contents.Children().Append(results);
+
+    auto show_keys = [state, list, none](const std::wstring& query) {
+        const auto current = state->edited.key;
+        // The current key comes first, then letters, digits, function keys, other keys with a name, and the rest. A search puts the closest names first.
+        auto rank = [&](unsigned key) {
+            const auto name = key_name(key);
+            const auto found = [&](DWORD where) { return FindStringOrdinal(where, name.c_str(), -1, query.c_str(), -1, TRUE) >= 0; };
+            const int kind = key >= 'A' && key <= 'Z' ? 0 : key >= '0' && key <= '9' ? 1 : key >= VK_F1 && key <= VK_F24 ? 2 : name.starts_with(L"VK ") ? 4 : 3;
+            const int match = query.empty() ? key != current : !found(FIND_FROMSTART) ? -1 : name.size() == query.size() ? 0 : found(FIND_STARTSWITH) ? 1 : 2;
+            return std::pair(match, kind);
+        };
+        std::vector<std::pair<std::pair<int, int>, unsigned>> ranked;
+        for (unsigned key = VK_XBUTTON2 + 1; key < 255; ++key) {
+            if (const auto place = rank(key); !is_modifier(key) && place.first >= 0) ranked.emplace_back(place, key);
+        }
+        std::ranges::sort(ranked);
+        state->keys.clear();
+        auto items = single_threaded_vector<Windows::Foundation::IInspectable>(); // ItemsSource fails with a list of strings.
+        for (const auto& [place, key] : ranked) {
+            state->keys.push_back(key);
+            items.Append(box_value(hstring(key_name(key))));
+        }
+        state->synchronizing = true;
+        list.ItemsSource(items);
+        const auto chosen = std::ranges::find(state->keys, current);
+        list.SelectedIndex(chosen == state->keys.end() ? -1 : static_cast<int32_t>(chosen - state->keys.begin()));
+        state->synchronizing = false;
+        none.Visibility(items.Size() ? Visibility::Collapsed : Visibility::Visible);
+    };
+    list.SelectionChanged([state, set](auto const& sender, auto&&) {
+        const auto index = sender.template as<ListView>().SelectedIndex();
+        if (state->synchronizing || index < 0) return;
+        state->edited.key = state->keys[index];
+        set(state->edited.stored());
+    });
+    search.TextChanged([show_keys](auto const& sender, auto&&) { show_keys(std::wstring(sender.template as<TextBox>().Text())); });
+    search.KeyDown([list](auto const& sender, Input::KeyRoutedEventArgs const& args) {
+        if (args.Key() != Windows::System::VirtualKey::Enter || sender.template as<TextBox>().Text().empty()) return;
+        args.Handled(true);
+        if (list.Items().Size()) list.SelectedIndex(0);
+    });
+    Flyout flyout;
+    flyout.Content(contents);
+    flyout.Placement(Primitives::FlyoutPlacementMode::BottomEdgeAlignedRight);
+    flyout.ShouldConstrainToRootBounds(false);
+    flyout.Opening([state, boxes, search, show_keys](auto&&, auto&&) {
+        state->edited = Shortcut::parse(state->stored);
+        state->synchronizing = true;
+        for (size_t index = 0; index < boxes.size(); ++index) boxes[index].IsChecked(state->edited.held[index]);
+        state->synchronizing = false;
+        search.Text(L"");
+        show_keys({}); // TextChanged doesn't come while the flyout is closed.
+    });
+    flyout.Opened([search](auto&&, auto&&) { search.Focus(FocusState::Programmatic); });
+    edit.Flyout(flyout);
+    for (const auto& part : {recorder, clear}) part.Click([flyout](auto&&, auto&&) { flyout.Hide(); }); // A screen reader can click these while it is open.
+    edit.Unloaded([flyout](auto&&, auto&&) { flyout.Hide(); }); // The page was drawn again.
+    return field;
+}
 static std::wstring setting_title(const ModulePage& page, const Json& schema, const std::string& declaration) {
     const auto overrides = page.definition.at("presentation").value("fields", Json::object()).value(declaration, Json::object());
     return wide(overrides.value("name", schema.value("name", schema.at("key").get<std::string>())));
 }
 
-Expander SettingsWindow::grouping(ModulePage& module, std::string path, std::wstring_view title, StackPanel contents, bool initially_collapsed, bool search_opens) {
+// Top-level settings that go back to their defaults together.
+Reset SettingsWindow::reset_keys(ModulePage& page, std::vector<std::string> keys) {
+    return {[&page, keys] { return std::ranges::any_of(keys, [&](const auto& key) { return !same_settings(page.draft.at(key), page.defaults.at(key)); }); },
+        [&page, keys] { for (const auto& key : keys) page.draft.at(key) = page.defaults.at(key); }};
+}
+// The section that has the page to itself.
+Reset SettingsWindow::reset_section(ModulePage& page) {
+    const auto item = std::ranges::find(page.sections, section->second, &SettingsSection::path);
+    return reset_keys(page, item == page.sections.end() ? std::vector<std::string>() : item->keys);
+}
+// Something other than an editor changed the draft, so draw the page again.
+void SettingsWindow::changed_draft(ModulePage& page) {
+    ++page.edition;
+    page.notice.clear();
+    page.yaml_text.clear();
+    render();
+}
+
+// As in Windhawk, a link right after the title puts the default back. It only shows while something differs from that, and goes below the title if there is no room beside it.
+// `around` is the Expander that has the title in its header, which is only as wide as its contents.
+FrameworkElement SettingsWindow::with_reset(ModulePage& page, TextBlock const& title, const std::string& stop, Reset reset, FrameworkElement const& around) {
+    if (preview || !reset.needed) return title;
+    const auto value = reset.shown.empty() ? L"" : L": " + reset.shown;
+    auto caption = paragraph(L"Reset to default" + value);
+    caption.FontSize(13);
+    caption.FontWeight(Windows::UI::Text::FontWeights::Normal());
+    caption.TextWrapping(TextWrapping::NoWrap);
+    caption.TextTrimming(TextTrimming::CharacterEllipsis);
+    caption.MaxLines(1);
+    caption.MaxWidth(220);
+    auto icon = glyph("\uE7A7");
+    icon.FontSize(11);
+    StackPanel contents;
+    contents.Orientation(Orientation::Horizontal);
+    contents.Spacing(6);
+    contents.Children().Append(icon);
+    contents.Children().Append(caption);
+    HyperlinkButton link;
+    link.Content(contents);
+    link.Padding({5, 1, 5, 2});
+    link.Margin({-5, -2, -5, -2}); // Keeps the height of the row.
+    link.VerticalAlignment(VerticalAlignment::Center);
+    set_accessible_name(link, L"Reset " + std::wstring(title.Text()) + L" to default" + value);
+    if (!reset.shown.empty()) ToolTipService::SetToolTip(link, box_value(reset.shown));
+    link.Click([this, &page, stop, put_back = reset.put_back](auto&&, auto&&) {
+        focus_on(stop); // The link goes away.
+        put_back();
+        changed_draft(page);
+    });
+
+    auto row = columns({GridUnitType::Auto, GridUnitType::Star});
+    row.ColumnSpacing(10);
+    for (int index = 0; index < 2; ++index) {
+        RowDefinition line;
+        line.Height({0, GridUnitType::Auto});
+        row.RowDefinitions().Append(line);
+    }
+    row.Children().Append(title);
+    row.Children().Append(link);
+    const auto space = around ? around : row;
+    auto arrange = [title, link, weak_row = weak_ref(row), weak_space = weak_ref(space), taken = around ? 80.0 : 0.0] {
+        const auto row = weak_row.get();
+        const auto space = weak_space.get();
+        if (!row || !space || !space.ActualWidth()) return;
+        const Windows::Foundation::Size any{std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity()};
+        title.Measure(any);
+        link.Measure(any);
+        const bool shown = link.Visibility() == Visibility::Visible;
+        const bool below = shown && title.DesiredSize().Width + row.ColumnSpacing() + link.DesiredSize().Width > space.ActualWidth() - taken;
+        Grid::SetColumnSpan(title, shown && !below ? 1 : 2);
+        Grid::SetColumn(link, below ? 0 : 1);
+        Grid::SetColumnSpan(link, below ? 2 : 1);
+        Grid::SetRow(link, below ? 1 : 0);
+        row.InvalidateMeasure();
+    };
+    Grid::SetColumnSpan(title, 2);
+    link.HorizontalAlignment(HorizontalAlignment::Left);
+    space.SizeChanged([arrange](auto&&, auto&&) { arrange(); });
+    page.reset_links.push_back([link, arrange, needed = reset.needed] {
+        const auto wanted = needed() ? Visibility::Visible : Visibility::Collapsed;
+        if (link.Visibility() == wanted) return;
+        link.Visibility(wanted);
+        arrange();
+    });
+    return row;
+}
+
+Expander SettingsWindow::grouping(ModulePage& module, std::string path, std::wstring_view title, StackPanel contents, bool initially_collapsed, Reset reset, bool search_opens) {
     Expander section;
-    section.Header(box_value(hstring(title)));
+    if (preview || !reset.needed) section.Header(box_value(hstring(title)));
+    else {
+        const auto stop = "group " + std::to_string(&module - pages.data()) + ' ' + path;
+        section.Header(with_reset(module, paragraph(title), stop, std::move(reset), section));
+        stops.emplace(stop, section);
+        set_accessible_name(section, title);
+    }
     section.Content(contents);
     section.HorizontalAlignment(HorizontalAlignment::Stretch);
     section.HorizontalContentAlignment(HorizontalAlignment::Stretch);
@@ -920,10 +1326,12 @@ void SettingsWindow::refresh_visibility(ModulePage& page) {
     }
     for (const auto& [element, contents] : page.containers) element.Visibility(any_visible(contents) ? Visibility::Visible : Visibility::Collapsed);
     for (const auto& item : page.sections) if (item.shown) item.shown.Visibility(item.contents.Visibility());
+    for (const auto& refresh : page.reset_links) refresh();
     refresh_status();
 }
 
-UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& value, const Json& defaults, const std::string& path,
+// `defaults` are for the editor. `declared` is what the mod declares at this very place, or nothing in an item that is only in the user's list.
+UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& value, const Json& defaults, const Json* declared, const std::string& path,
     const std::string& declaration, Level level, bool repeat_item) {
     const auto place = std::to_string(&page - pages.data()) + ' ' + path; // In stops
     const auto& presentation = page.definition.at("presentation");
@@ -931,12 +1339,17 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
     auto title = repeat_item ? L"Item " + std::to_wstring(std::stoull(path.substr(path.rfind('[') + 1)) + 1)
         : setting_title(page, schema, declaration);
     auto description = repeat_item ? L"" : wide(overrides.value("description", schema.value("description", "")));
-    auto caption = [&] {
+    auto reset = [&](std::wstring shown = {}) -> Reset {
+        if (repeat_item) return {}; // The list has one.
+        const auto original = declared ? *declared : Json();
+        return {[&value, original] { return !same_settings(value, original); }, [&value, original] { value = original; }, declared ? shown : L""};
+    };
+    auto caption = [&](std::wstring shown) {
         StackPanel panel;
         panel.Spacing(3);
         auto name = heading(title, 15);
         if (description.empty() || level != Level::nested) name.FontWeight(Windows::UI::Text::FontWeights::Normal());
-        panel.Children().Append(name);
+        panel.Children().Append(with_reset(page, name, place, reset(std::move(shown))));
         if (!description.empty()) {
             auto detail = paragraph(description);
             detail.FontSize(13);
@@ -955,11 +1368,12 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
         if (!description.empty()) group.Children().Append(level == Level::page ? secondary(description) : paragraph(description));
         for (const auto& child : schema.at("value")) {
             auto key = child.at("key").get<std::string>();
-            group.Children().Append(field(page, child, value.at(key), defaults.at(key), path + '.' + key, declaration + '.' + key,
+            const bool known = declared && declared->is_object() && declared->contains(key);
+            group.Children().Append(field(page, child, value.at(key), defaults.at(key), known ? &declared->at(key) : nullptr, path + '.' + key, declaration + '.' + key,
                 level == Level::page ? Level::section : Level::nested));
         }
         if (level == Level::page) element = group; // Its heading or link is added later.
-        else element = grouping(page, path, title, group, !repeat_item);
+        else element = grouping(page, path, title, group, !repeat_item, reset());
     } else if (defaults.is_array()) {
         StackPanel list;
         list.Spacing(8);
@@ -982,7 +1396,8 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
                 auto match = settings_row_index(defaults, value[index], index);
                 fallback = merge_defaults(fallback, defaults[match]);
             }
-            row.Children().Append(field(page, item, value[index], fallback, path + '[' + std::to_string(index) + ']', declaration, Level::nested, true));
+            const bool known = declared && declared->is_array() && index < declared->size();
+            row.Children().Append(field(page, item, value[index], fallback, known ? &(*declared)[index] : nullptr, path + '[' + std::to_string(index) + ']', declaration, Level::nested, true));
             Button options;
             options.Content(glyph("\xEE\x9C\x92"));
             set_accessible_name(options, L"Item " + std::to_wstring(index + 1) + L" actions");
@@ -1030,9 +1445,10 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
         list_actions.Children().Append(add);
         list_actions.Children().Append(clear);
         if (!preview) list.Children().Append(list_actions);
-        element = grouping(page, path, title, list, true, false);
+        element = grouping(page, path, title, list, true, reset(), false);
     } else {
         FrameworkElement editor{nullptr};
+        auto default_name = defaults.is_string() ? wide(defaults.get<std::string>()) : defaults.is_boolean() ? (defaults.get<bool>() ? L"On" : L"Off") : wide(defaults.dump());
         auto commit = [this, &page, &value, edition = page.edition](Json next) {
             if (rendering || edition != page.edition || next == value) return;
             value = std::move(next);
@@ -1078,7 +1494,7 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
         } else if (schema.contains("options") || schema.value("dynamicSelect", false)) {
             ComboBox control;
             control.HorizontalAlignment(HorizontalAlignment::Stretch);
-            auto update_options = [this, &page, schema, &value, declaration](const ComboBox& combo) {
+            auto read_options = [this, &page, schema, declaration] {
                 Json options = Json::object();
                 for (const auto& option : schema.value("options", Json::array())) {
                     for (const auto& [key, label] : option.items()) options[key] = label;
@@ -1095,6 +1511,10 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
                         options[utf8(text.substr(prefix.size(), split - prefix.size()))] = utf8(text.substr(split + 1));
                     }
                 }
+                return options;
+            };
+            auto update_options = [&value, read_options](const ComboBox& combo) {
+                const auto options = read_options();
                 const auto current = value.is_string() ? value.get<std::string>() : std::string{};
                 combo.Items().Clear();
                 combo.PlaceholderText(label(current));
@@ -1110,6 +1530,7 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
                 }
             };
             update_options(control);
+            if (defaults.is_string()) default_name = wide(read_options().value(defaults.get<std::string>(), defaults.get<std::string>()));
             if (schema.value("dynamicSelect", false)) control.DropDownOpened([update_options](auto sender, auto&&) { update_options(sender.template as<ComboBox>()); });
             control.SelectionChanged([commit](auto sender, auto&&) {
                 if (auto item = sender.template as<ComboBox>().SelectedItem().template try_as<ComboBoxItem>()) {
@@ -1210,27 +1631,48 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
             hex_value.Text(label(string_value()));
             hex_value.TextChanged([commit](auto sender, auto&&) { commit(text(sender.template as<TextBox>().Text())); });
             set_accessible_name(hex_value, title);
-            Button control;
-            control.Content(glyph("\xEE\x9E\x90"));
+            DropDownButton control;
+            control.Padding({5, 5, 9, 5});
+            Border swatch;
+            swatch.Width(40);
+            swatch.Height(20);
+            swatch.CornerRadius({3, 3, 3, 3});
+            swatch.BorderThickness({1, 1, 1, 1});
+            set_brushes(swatch, {{L"BorderBrush", L"ControlStrongStrokeColorDefaultBrush"}});
+            control.Content(swatch);
             set_accessible_name(control, L"Choose color");
             ColorPicker picker;
             picker.IsAlphaEnabled(format == "colorArgb");
-            picker.IsHexInputVisible(true);
+            picker.IsColorChannelTextInputVisible(false); // The sliders and the hex value are enough.
+            picker.IsAlphaTextInputVisible(false);
             Flyout flyout;
+            flyout.Placement(Primitives::FlyoutPlacementMode::Bottom);
+            flyout.ShouldConstrainToRootBounds(false);
             flyout.Content(picker);
             control.Flyout(flyout);
             auto setting_picker_value = std::make_shared<bool>(false);
             auto is_hex = [digits = format == "colorArgb" ? 8u : 6u](const std::string& hex) {
                 return hex.size() == digits && hex.find_first_not_of("0123456789aAbBcCdDeEfF") == hex.npos;
             };
-            flyout.Opening([hex_value, picker, is_hex, setting_picker_value](auto&&, auto&&) {
-                auto written = text(hex_value.Text());
+            auto color_in = [is_hex](const TextBox& box) -> std::optional<Windows::UI::Color> {
+                auto written = text(box.Text());
                 auto hex = written.starts_with('#') ? written.substr(1) : written;
-                if (!is_hex(hex)) return;
+                if (!is_hex(hex)) return {};
                 auto rgba = std::stoul(hex, nullptr, 16);
+                return Windows::UI::Color{static_cast<uint8_t>(hex.size() == 8 ? rgba >> 24 : 255), static_cast<uint8_t>(rgba >> 16),
+                    static_cast<uint8_t>(rgba >> 8), static_cast<uint8_t>(rgba)};
+            };
+            auto show_color = [swatch, color_in](const TextBox& box) {
+                const auto color = color_in(box);
+                swatch.Background(color ? Media::SolidColorBrush(*color) : nullptr);
+            };
+            show_color(hex_value);
+            hex_value.TextChanged([show_color](auto const& sender, auto&&) { show_color(sender.template as<TextBox>()); });
+            flyout.Opening([hex_value, picker, color_in, setting_picker_value](auto&&, auto&&) {
+                const auto color = color_in(hex_value);
+                if (!color) return;
                 *setting_picker_value = true;
-                picker.Color({static_cast<uint8_t>(hex.size() == 8 ? rgba >> 24 : 255), static_cast<uint8_t>(rgba >> 16),
-                    static_cast<uint8_t>(rgba >> 8), static_cast<uint8_t>(rgba)});
+                picker.Color(*color);
                 *setting_picker_value = false;
             });
             picker.ColorChanged([hex_value, format, setting_picker_value](auto&&, ColorChangedEventArgs const& e) {
@@ -1242,14 +1684,14 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
                 hex_value.Text(label(hex));
             });
             Grid controls;
-            ColumnDefinition value_column, picker_column;
+            ColumnDefinition picker_column, value_column;
             picker_column.Width({0, GridUnitType::Auto});
-            controls.ColumnDefinitions().Append(value_column);
             controls.ColumnDefinitions().Append(picker_column);
+            controls.ColumnDefinitions().Append(value_column);
             controls.ColumnSpacing(6);
-            controls.Children().Append(hex_value);
-            Grid::SetColumn(control, 1);
             controls.Children().Append(control);
+            Grid::SetColumn(hex_value, 1);
+            controls.Children().Append(hex_value);
             add_hint(controls, hex_value, format == "colorArgb" ? L"Enter a color as #AARRGGBB, or leave it empty" : L"Enter a color as #RRGGBB, or leave it empty",
                 [is_hex](const std::string& written) { return written.starts_with('#') && is_hex(written.substr(1)); });
             editor = controls;
@@ -1280,154 +1722,8 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
             });
             editor = control;
         } else if (format == "hotkey") {
-            TextBox control;
-            const std::pair<int, std::string> modifiers[]{{VK_CONTROL, "ctrl+"}, {VK_MENU, "alt+"}, {VK_SHIFT, "shift+"}, {VK_LWIN, "win+"}};
-            const std::wstring_view names[]{L"Ctrl+", L"Alt+", L"Shift+", L"Win+"};
-            auto key_name = [](UINT key) -> std::wstring {
-                if (key >= '0' && key <= 'Z') return std::wstring(1, static_cast<wchar_t>(key));
-                wchar_t name[64];
-                UINT scan = MapVirtualKeyW(key, MAPVK_VK_TO_VSC_EX);
-                LONG code = ((scan & 0xff) << 16) | ((scan & 0xff00) ? 1 << 24 : 0);
-                if (GetKeyNameTextW(code, name, ARRAYSIZE(name))) return name;
-                return L"VK " + std::to_wstring(key);
-            };
-            auto stored = string_value();
-            std::string_view remaining = stored;
-            std::wstring display;
-            for (size_t index = 0; index < ARRAYSIZE(modifiers); ++index) {
-                if (!remaining.starts_with(modifiers[index].second)) continue;
-                remaining.remove_prefix(modifiers[index].second.size());
-                display += names[index];
-            }
-            try {
-                size_t parsed;
-                auto key = std::stoul(std::string(remaining), &parsed);
-                if (parsed != remaining.size() || key == 0 || key >= 255) throw std::invalid_argument("Invalid virtual key");
-                display += key_name(key);
-            } catch (...) { display = wide(stored); }
-            control.Text(display);
-            control.PlaceholderText(L"Press a shortcut");
-            control.IsReadOnly(true);
-            control.PreviewKeyDown([commit, modifiers, names, key_name](auto const& sender, Input::KeyRoutedEventArgs const& args) {
-                auto control = sender.template as<TextBox>();
-                UINT key = static_cast<UINT>(args.OriginalKey());
-                if (key == VK_TAB || key == VK_ESCAPE) return;
-                args.Handled(true);
-                if (key == VK_CONTROL || key == VK_SHIFT || key == VK_MENU || key == VK_LWIN || key == VK_RWIN ||
-                    (key >= VK_LSHIFT && key <= VK_RMENU) || key == 0 || key >= 255) return;
-                std::wstring hotkey;
-                std::string stored;
-                for (size_t index = 0; index < ARRAYSIZE(modifiers); ++index) {
-                    auto modifier = modifiers[index].first;
-                    if ((GetKeyState(modifier) & 0x8000) || (modifier == VK_LWIN && (GetKeyState(VK_RWIN) & 0x8000))) {
-                        hotkey += names[index];
-                        stored += modifiers[index].second;
-                    }
-                }
-                if (key == VK_BACK && hotkey.empty()) { control.Text(L""); commit(""); return; }
-                control.Text(hotkey + key_name(key));
-                commit(stored + std::to_string(key));
-            });
-            Button options;
-            options.Content(box_value(L"…"));
-            set_accessible_name(options, L"Shortcut options");
-            MenuFlyout menu;
-            MenuFlyoutItem manual;
-            manual.Text(L"Enter shortcut manually…");
-            manual.Click([this, &page, commit, control, &value, modifiers, names, key_name](auto&&, auto&&) {
-                ContentDialog dialog;
-                dialog.XamlRoot(view.XamlRoot());
-                dialog.Title(box_value(L"Enter shortcut"));
-                dialog.PrimaryButtonText(L"Use shortcut");
-                dialog.CloseButtonText(L"Cancel");
-                StackPanel contents, choices;
-                contents.Spacing(6);
-                choices.Orientation(Orientation::Horizontal);
-                std::array<CheckBox, 4> boxes;
-                auto current = value.is_string() ? value.get<std::string>() : std::string{};
-                for (size_t index = 0; index < boxes.size(); ++index) {
-                    boxes[index].Content(box_value(hstring(names[index].substr(0, names[index].size() - 1))));
-                    boxes[index].MinWidth(0);
-                    boxes[index].IsChecked(current.find(modifiers[index].second) != current.npos);
-                    choices.Children().Append(boxes[index]);
-                }
-                contents.Children().Append(choices);
-                AutoSuggestBox keys;
-                keys.Header(box_value(L"Key name or virtual-key code"));
-                auto last_modifier = current.rfind('+');
-                keys.Text(wide(current.substr(last_modifier == current.npos ? 0 : last_modifier + 1)));
-                auto valid_key = [](unsigned key) {
-                    return key >= 7 && key < 255 && key != VK_CONTROL && key != VK_SHIFT && key != VK_MENU &&
-                        key != VK_LWIN && key != VK_RWIN && (key < VK_LSHIFT || key > VK_RMENU);
-                };
-                for (const auto& box : boxes) box.Click([&page](auto&&, auto&&) { page.typed["dialog"]; });
-                follow_text(keys, [&page](const std::wstring& input) { page.typed["dialog"] = input; });
-                keys.TextChanged([valid_key, key_name](AutoSuggestBox const& sender, AutoSuggestBoxTextChangedEventArgs const& args) {
-                    if (args.Reason() != AutoSuggestionBoxTextChangeReason::UserInput) return;
-                    auto query = std::wstring(sender.Text());
-                    auto items = single_threaded_vector<Windows::Foundation::IInspectable>(); // ItemsSource fails with a list of strings.
-                    for (unsigned key = 7; key < 255; ++key) {
-                        if (!valid_key(key)) continue;
-                        auto name = key_name(key);
-                        auto code = std::to_wstring(key);
-                        if (query.empty() || code.starts_with(query) || FindStringOrdinal(FIND_FROMSTART, name.c_str(), -1, query.c_str(), -1, TRUE) >= 0) {
-                            items.Append(box_value(hstring(name + L" (" + code + L")")));
-                        }
-                    }
-                    sender.ItemsSource(items);
-                });
-                // The box keeps Escape for itself, also while it shows no suggestions.
-                keys.PreviewKeyDown([weak_dialog = weak_ref(dialog)](auto const& sender, Input::KeyRoutedEventArgs const& args) {
-                    if (args.Key() != Windows::System::VirtualKey::Escape || sender.template as<AutoSuggestBox>().IsSuggestionListOpen()) return;
-                    args.Handled(true);
-                    if (auto dialog = weak_dialog.get()) dialog.Hide();
-                });
-                auto error = paragraph(L"");
-                set_brushes(error, {{L"Foreground", L"SystemFillColorCriticalBrush"}});
-                contents.Children().Append(keys);
-                contents.Children().Append(error);
-                dialog.Content(contents);
-                dialog.PrimaryButtonClick([commit, control, boxes, keys, error, modifiers, names, key_name, valid_key](auto&&, ContentDialogButtonClickEventArgs const& args) {
-                    auto input = std::wstring(keys.Text());
-                    auto open = input.rfind(L'(');
-                    if (open != input.npos && input.ends_with(L')')) input = input.substr(open + 1, input.size() - open - 2);
-                    try {
-                        size_t consumed;
-                        auto key = std::stoul(input, &consumed);
-                        if (consumed != input.size() || !valid_key(key)) throw std::invalid_argument("Invalid virtual key code");
-                        std::wstring display;
-                        std::string stored;
-                        for (size_t index = 0; index < boxes.size(); ++index) {
-                            if (!boxes[index].IsChecked().GetBoolean()) continue;
-                            display += names[index];
-                            stored += modifiers[index].second;
-                        }
-                        control.Text(display + key_name(key));
-                        commit(stored + std::to_string(key));
-                    } catch (...) {
-                        error.Text(L"Choose a key from the suggestions or enter its virtual-key code.");
-                        args.Cancel(true);
-                    }
-                });
-                show(dialog, &page);
-            });
-            menu.Items().Append(manual);
-            MenuFlyoutItem clear;
-            clear.Text(L"Clear shortcut");
-            clear.Click([control, commit](auto&&, auto&&) { control.Text(L""); commit(""); });
-            menu.Items().Append(clear);
-            options.Flyout(menu);
-            Grid controls;
-            ColumnDefinition recording, actions;
-            actions.Width({0, GridUnitType::Auto});
-            controls.ColumnDefinitions().Append(recording);
-            controls.ColumnDefinitions().Append(actions);
-            controls.ColumnSpacing(5);
-            controls.Children().Append(control);
-            Grid::SetColumn(options, 1);
-            controls.Children().Append(options);
-            set_accessible_name(control, title);
-            editor = controls;
+            if (defaults.is_string()) default_name = shortcut_name(defaults.get<std::string>());
+            editor = shortcut_editor(title, string_value(), preview, [commit](const std::string& next) { commit(next); });
         } else {
             TextBox control;
             control.Text(label(string_value()));
@@ -1468,7 +1764,7 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
         row.ColumnSpacing(10);
         row.Padding({11, 4, 11, 4});
         if (level != Level::nested) row.Padding({14, 7, 14, 7});
-        auto labels = caption();
+        auto labels = caption(default_name);
         labels.VerticalAlignment(VerticalAlignment::Center);
         row.Children().Append(labels);
         editor.VerticalAlignment(VerticalAlignment::Center);
@@ -1493,16 +1789,7 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
         row.SizeChanged([arrange_row](auto&&, SizeChangedEventArgs const& event) {
             arrange_row(event.NewSize().Width < 420);
         });
-        MenuFlyout reset_menu;
-        MenuFlyoutItem reset;
-        reset.Text(L"Restore default");
         stops.emplace(place, editor);
-        reset.Click([this, &page, &value, defaults, place](auto&&, auto&&) {
-            focus_on(place);
-            value = defaults; page.notice.clear(); page.yaml_text.clear(); render();
-        });
-        reset_menu.Items().Append(reset);
-        if (!preview) row.ContextFlyout(reset_menu);
         if (level == Level::nested) element = row;
         else {
             row.VerticalAlignment(VerticalAlignment::Center);
@@ -1566,6 +1853,10 @@ void SettingsWindow::refresh_status() {
         control.IsEnabled(page->controller_state != "stopping");
     }
     const bool changed = std::ranges::any_of(entry.modules, [&](size_t index) { return pages[index].can_apply(); });
+    named<Button>(view, L"Restore").IsEnabled(section ? reset_section(pages[section->first]).needed() : std::ranges::any_of(entry.modules, [&](size_t index) {
+        const auto& page = pages[index];
+        return page.typed.contains("yaml") || (textual && !page.yaml_text.empty()) || !same_settings(page.draft, page.defaults);
+    }));
     auto apply_button = named<Button>(view, L"Apply");
     apply_button.IsEnabled(changed);
     apply_button.Visibility(changed || !advanced ? Visibility::Visible : Visibility::Collapsed);
@@ -1606,6 +1897,7 @@ void SettingsWindow::refresh_header() {
         owner.Text(page.name());
     }
     named<Button>(view, L"Restore").Visibility(shown(!advanced));
+    named<Button>(view, L"Restore").Content(box_value(section ? L"Reset section to defaults" : L"Reset all to defaults"));
     // Home introduces the app, so its name is larger and sits on the picture.
     for (auto name : {L"AppIcon", L"Backdrop"}) named<UIElement>(view, name).Visibility(shown(!current && (has_backdrop || name[0] == L'A')));
     named<TextBlock>(view, L"ModuleTitle").FontSize(current ? 26 : 32);
@@ -1623,6 +1915,7 @@ void SettingsWindow::render() {
     editors.clear();
     results.clear();
     stops.clear();
+    log_button = nullptr;
     if (section) stops.emplace("back", named<BreadcrumbBar>(view, L"Crumbs"));
     if (!current) render_home(panel);
     else if (advanced) render_advanced(entries[*current], panel);
@@ -1802,40 +2095,31 @@ void SettingsWindow::show_startup() {
     named<TextBlock>(view, L"StartupMode").Text(title);
     set_accessible_name(named<NavigationViewItem>(view, L"Startup"), L"Run at startup: " + title);
 
-    const std::wstring tray = start_in_tray() ? L"On" : L"Off";
+    const auto tray = start_in_tray_title() + (start_in_tray() ? L": On" : L": Off");
     auto item = named<NavigationViewItem>(view, L"StartInTray");
     item.IsEnabled(mode); // It only matters when the app starts with Windows.
     named<TextBlock>(view, L"StartInTrayTitle").Text(start_in_tray_title());
-    named<TextBlock>(view, L"StartInTrayMode").Text(tray);
-    ToolTipService::SetToolTip(item, box_value(start_in_tray_title()));
-    set_accessible_name(item, start_in_tray_title() + L": " + tray);
+    named<ToggleSwitch>(view, L"StartInTraySwitch").IsOn(start_in_tray());
+    ToolTipService::SetToolTip(item, box_value(tray)); // The switch is out of sight while the sidebar is narrow.
+    set_accessible_name(item, tray);
 }
 
 void SettingsWindow::open_startup_menu() {
-    std::vector<std::wstring> titles;
-    for (const auto& choice : startup_modes()) titles.push_back(choice.title);
-    open_choices(L"Startup", titles, startup_mode(), [this](int32_t index) {
-        if (const auto mode = startup_modes()[index].mode; mode != startup_task().current()) set_startup(mode);
-    });
-}
-
-// The menu of an option at the bottom of the sidebar.
-void SettingsWindow::open_choices(PCWSTR item, const std::vector<std::wstring>& titles, int32_t current, std::function<void(int32_t)> choose) {
+    const auto titles = startup_modes();
     MenuFlyout menu;
     for (int32_t index = 0; index < static_cast<int32_t>(titles.size()); ++index) {
         RadioMenuFlyoutItem choice;
-        choice.Text(titles[index]);
-        choice.IsChecked(index == current);
-        choice.Click([this, choose, index](auto&&, auto&&) {
-            choose(index);
+        choice.Text(titles[index].title);
+        choice.IsChecked(index == startup_mode());
+        choice.Click([this, index](auto&&, auto&&) {
+            if (const auto mode = startup_modes()[index].mode; mode != startup_task().current()) set_startup(mode);
             show_startup();
         });
         menu.Items().Append(choice);
     }
     menu.Placement(Primitives::FlyoutPlacementMode::TopEdgeAlignedRight);
-    menu.ShowAt(named<NavigationViewItem>(view, item));
+    menu.ShowAt(named<NavigationViewItem>(view, L"Startup"));
 }
-
 // Windhawk's Advanced tab for a mod. Combined modules share one set of options.
 void SettingsWindow::render_advanced(const Entry& entry, StackPanel panel) {
     const bool combined = entry.modules.size() > 1;
@@ -1976,7 +2260,9 @@ void SettingsWindow::render_advanced(const Entry& entry, StackPanel panel) {
         tell(saved ? L"Saved." : Notice(L"Could not save this option.", true));
         if (!saved) show_saved();
     });
-    row(L"Debug logging", L"Can be useful for troubleshooting issues with the mod.", buttons({button(L"Show log output", [this] { show_log(); }), logging}));
+    log_button = button(L"Show log output", [this] { show_log(); });
+    allow_log();
+    row(L"Debug logging", L"Can be useful for troubleshooting issues with the mod.", buttons({log_button, logging}));
 
     if (!combined) settings_text();
 
@@ -2105,7 +2391,8 @@ Button SettingsWindow::section_link(ModulePage& page, SettingsSection& item) {
     auto summary = secondary(item.summary);
     summary.TextWrapping(TextWrapping::NoWrap);
     summary.TextTrimming(TextTrimming::CharacterEllipsis);
-    texts.Children().Append(title);
+    const auto stop = "section " + std::to_string(&page - pages.data()) + ' ' + item.path;
+    texts.Children().Append(with_reset(page, title, stop, reset_keys(page, item.keys)));
     texts.Children().Append(summary);
     Shapes::Ellipse unsaved;
     unsaved.Width(8);
@@ -2126,6 +2413,7 @@ Button SettingsWindow::section_link(ModulePage& page, SettingsSection& item) {
     link.HorizontalAlignment(HorizontalAlignment::Stretch);
     link.HorizontalContentAlignment(HorizontalAlignment::Stretch);
     set_accessible_name(link, item.title);
+    stops.emplace(stop, link);
     item.unsaved = unsaved;
     return link;
 }
@@ -2136,10 +2424,11 @@ void SettingsWindow::render_fields(ModulePage& page, StackPanel panel, Layout la
     page.visibility.clear();
     page.containers.clear();
     page.sections.clear();
+    page.reset_links.clear();
     panel.Children().Clear();
     auto build_field = [&](const Json& schema, Level level) {
         auto key = schema.at("key").get<std::string>();
-        return field(page, schema, page.draft.at(key), page.defaults.at(key), key, key, level);
+        return field(page, schema, page.draft.at(key), page.defaults.at(key), &page.defaults.at(key), key, key, level);
     };
     auto add_name = [&](SettingsSection& item, const Json& schema, const std::string& declaration) {
         item.summary += (item.summary.empty() ? L"" : L", ") + setting_title(page, schema, declaration);
@@ -2152,17 +2441,19 @@ void SettingsWindow::render_fields(ModulePage& page, StackPanel panel, Layout la
         for (const auto& definition : arranged.at("cards")) {
             StackPanel fields;
             const auto card_title = definition.value("title", "");
+            std::vector<std::string> keys;
             for (const auto& key : definition.at("fields")) {
                 auto setting = std::ranges::find_if(page.schema, [&](auto const& schema) { return schema.at("key") == key; });
                 if (setting == page.schema.end()) continue;
                 fields.Children().Append(build_field(*setting, Level::nested));
                 item.keys.push_back(key.get<std::string>());
+                keys.push_back(item.keys.back());
                 page.visibility.at(item.keys.back()).text += L'\n' + wide(title) + L'\n' + wide(card_title);
                 add_name(item, *setting, item.keys.back());
                 placed.insert(item.keys.back());
             }
             FrameworkElement shown = card_title.empty() ? FrameworkElement(card(fields))
-                : grouping(page, item.path + '/' + card_title, wide(card_title), fields, definition.value("collapsed", true));
+                : grouping(page, item.path + '/' + card_title, wide(card_title), fields, definition.value("collapsed", true), reset_keys(page, keys));
             item.contents.Children().Append(shown);
             page.containers.emplace_back(shown, fields);
         }
@@ -2197,7 +2488,7 @@ void SettingsWindow::render_fields(ModulePage& page, StackPanel panel, Layout la
         }
         if (layout == Layout::links) item.shown = section_link(page, item);
         else {
-            auto expander = grouping(page, item.path, item.title, item.contents, false);
+            auto expander = grouping(page, item.path, item.title, item.contents, false, reset_keys(page, item.keys));
             expander.Style(heading_style());
             if (panel.Children().Size()) expander.Margin({0, 8, 0, 0});
             item.shown = expander;

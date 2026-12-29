@@ -117,31 +117,23 @@ def load_and_save_json(run):
 
 @scenario("talk")
 def log_of_a_tool_mod(run):
-    """Each kind of logging adds what it should to the log. Without a log, a message says why. The sidebar has the log while a module logs."""
+    """Each kind of logging adds what it should to the log. It can be opened once it exists. The sidebar has the log while a module logs."""
     app = run.app("talk")
     log = app.data / "log.txt"
     window = app.open_settings("talker")
     item, show = window.find(id="ShowLog"), window.find("Button", "Show log output")
     advanced(window)
     assert not item.exists
-    show.press()
-    window.expect_dialog("There is no log yet")
-    window.shows("Turn on debug logging first.")
-    window.answer(False)
-    equals("the open dialog", window.dialog, None)
+    assert not show.enabled
 
     hears(app, "talker", "quiet")
     assert not log.exists()
     log_modes(window).choose("Mod logs")
     until("the log in the sidebar", lambda: item.exists)
-    show.press()
-    window.expect_dialog("There is no log yet")
-    window.shows("Nothing has been logged so far.")
-    window.front()
-    window.keys("escape")
-    equals("the open dialog", window.dialog, None)
+    assert log.exists() or not (show.enabled or item.enabled)
     logs(window, app, "talker", "Mod logs")
     hears(app, "talker", "loud")
+    until("a log that can be opened", lambda: show.enabled and item.enabled)
     assert "changed loud" in app.log("talker") and "[talker] [WH]" not in app.log("talker"), app.log("talker")
 
     logs(window, app, "talker", "None")

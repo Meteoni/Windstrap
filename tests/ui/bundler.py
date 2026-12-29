@@ -663,7 +663,7 @@ def cancel_and_close(run):
     app.stop()
     before = contents(output)
 
-    # Stay goes on, also if the build ends while the question is open.
+    # Keep bundling goes on, also if the build ends while the question is open.
     start_build(bundler)
     compiling()
     window.close()
@@ -1102,29 +1102,44 @@ def home_background(run):
     folder = run.folder / "backgrounds"
     colors = pictures(folder)
     bundler = run.bundler(run.project("Background", modules=[{"source": str(TRAY)}, {"source": str(mod(folder, "other", "Other"))}]))
-    window, caption, preview = bundler.window, bundler.find("Text", id="BackdropLabel"), bundler.find(id="BackdropPreview")
+    window, control, preview = bundler.window, bundler.find("ComboBox", id="Backdrop"), bundler.find(id="BackdropPreview")
     build, lost = bundler.find("Button", id="Build"), "The file was moved or deleted."
     until("a compiler", lambda: build.enabled, 20)
-    assert caption.name == "None" and not preview.exists
+    chosen = lambda: control.read("choice", lambda element: control.need(element, "Selection").GetCurrentSelection().GetElement(0).CurrentName)
+    assert chosen() == "None" and not preview.exists
 
     def choose(item, file=None):
-        bundler.find("Button", id="Backdrop").expand()
-        if not file:
-            return window.menu(item)
-        bundler.find("MenuItem", item).press_and_go_on()
-        bundler.pick(folder / file)
-        window.front()
+        control.expand()
+        bundler.find("ListItem", item, inside=control).select()
+        if file:
+            bundler.pick(folder / file)
     choose("Live wallpaper")
-    equals("the caption", lambda: caption.name, "Live wallpaper")
+    equals("the choice", chosen, "Live wallpaper")
     equals("the background in the project", lambda: bundler.project().get("backdrop"), "wallpaper")
     until("the small picture", lambda: preview.exists)
+    # With the list closed, the arrow keys stop at the last choice that isn't a command.
+    picker = lambda: runtime.windows(window.pid, "#32770")
+    window.front()
+    control.focus()
+    window.keys("down")
+    stays("no file picker", lambda: not picker(), 1)
+    equals("the choice", chosen, "Live wallpaper")
+    control.expand()
+    window.keys("down", "enter")
+    user32.PostMessageW(window.wait_for_picker(), 0x111, 2, 0)  # Cancel
+    until("a closed file picker", lambda: not picker(), 10)
+    equals("the choice", chosen, "Live wallpaper")
     choose("Image…", "green.png")
-    equals("the caption", lambda: caption.name, "green.png")
+    equals("the choice", chosen, "green.png")
     equals("the background in the project", lambda: bundler.project().get("backdrop"), str(folder / "green.png"))
-    until("the small picture", lambda: color_near(window, caption, colors["green.png"]) > 200)
+    until("the small picture", lambda: color_near(window, control, colors["green.png"]) > 200)
+    choose("Image…")
+    user32.PostMessageW(window.wait_for_picker(), 0x111, 2, 0)  # Cancel
+    until("a closed file picker", lambda: not runtime.windows(window.pid, "#32770"), 10)
+    equals("the choice", chosen, "green.png")
     choose("Image…", "damaged.png")
     window.shows("Could not open damaged.png.")
-    assert caption.name == "green.png" and bundler.project()["backdrop"] == str(folder / "green.png")
+    assert chosen() == "green.png" and bundler.project()["backdrop"] == str(folder / "green.png")
 
     (folder / "green.png").rename(folder / "away.png")
     reopen(window)
@@ -1137,21 +1152,21 @@ def home_background(run):
     (folder / "green.png").unlink()
     bundler.stop()
     bundler = run.bundler(bundler.file)  # It went while the project was closed.
-    window, caption, preview, build = bundler.window, bundler.find("Text", id="BackdropLabel"), bundler.find(id="BackdropPreview"), bundler.find("Button", id="Build")
+    window, control, preview, build = bundler.window, bundler.find("ComboBox", id="Backdrop"), bundler.find(id="BackdropPreview"), bundler.find("Button", id="Build")
     window.shows(lost)
     equals("the status", lambda: status(bundler), "The Home page background is missing")
     choose("Image…", "blue.png")
-    until("another picture", lambda: lost not in window.texts() and color_near(window, caption, (0, 0, 255)) > 200)
+    until("another picture", lambda: lost not in window.texts() and color_near(window, control, (0, 0, 255)) > 200)
     until("Bundle to be enabled", lambda: build.enabled, 20)
     choose("None")
-    equals("the caption", lambda: caption.name, "None")
+    equals("the choice", chosen, "None")
     until("no small picture", lambda: not preview.exists)
     assert "backdrop" not in bundler.project()
 
     bundler.go("Other")
     bundler.find("Button", "Remove").press()
     bundler.go("App")
-    until("no card", lambda: not caption.exists and not bundler.find("Button", id="Backdrop").exists)
+    until("no card", lambda: not control.exists)
 
 
 @scenario()
@@ -1510,10 +1525,6 @@ def icon_picker(run):
             bundler.find("Button", "Choose module icon").press()
         until("the picker", lambda: search.exists)
 
-    def samples():
-        """The icon in the picker, and its light and dark samples."""
-        left, _, right, top = search.area
-        return look(window, left, top + 6, left + 20, top + 40), look(window, right - 65, top + 6, right - 35, top + 40), look(window, right - 30, top + 6, right, top + 40)
 
     def places(name):
         """The icon in the sidebar and on the page."""
@@ -1525,23 +1536,22 @@ def icon_picker(run):
     for name in ("Third", "Pair"):
         bundler.go(name)
         picker()
-        window.shows("36 common icons")
-        original, before = places(name), samples()
-        for text, count, wanted in (("volume", None, "Volume"), ("gear options", None, "Settings"), ("E74F", 1, "Mute"), ("U+E74F", 1, "Mute")):
+        until("the common icons", lambda: icon("Settings").exists and icon("Volume").exists)
+        reset = bundler.find("Button", "Reset module icon")
+        assert not reset.enabled
+        original = places(name)
+        for text, wanted, other in (("volume", "Volume", "Settings"), ("gear options", "Settings", "Volume"), ("E74F", "Mute", "Volume"), ("U+E74F", "Mute", "Volume")):
             search.set(text)
-            until(f"{wanted} for {text}", lambda: icon(wanted).exists and any(shown.endswith(" results") for shown in window.texts()))
-            assert not count or f"{count} results" in window.texts(), window.texts()
+            until(f"{wanted} for {text}", lambda: icon(wanted).exists and not icon(other).exists)
         search.set("no such icon")
         window.shows("No icons match your search.")
-        window.shows("0 results")
         bundler.find("Hyperlink", "Browse all").press()
         bundler.find("Hyperlink", "Show common").press()
-        window.shows("36 common icons")
+        until("the common icons", lambda: icon("Settings").exists and icon("Volume").exists)
         assert bundler.find("Hyperlink", "Browse all").exists and search.value == ""
 
         icon("Volume").select()
         equals("the icon in the project", lambda: entry(name).get("glyph"), "\ue767")
-        until("the icon in the picker", lambda: all(now != then for now, then in zip(samples(), before)))
         until("the icon in the window", lambda: all(now != then for now, then in zip(places(name), original)))
         window.shows("Volume")
         bundler.find("Button", "Import module image").press_and_go_on()
@@ -1550,19 +1560,18 @@ def icon_picker(run):
         equals("the image in the project", lambda: (entry(name).get("icon"), "glyph" in entry(name)), (str(folder / "red.svg"), False))
         until("the image in the window", lambda: all(red(part) > 100 for part in places(name)))
         picker()
-        until("the image in the picker", lambda: all(red(part) > 100 for part in samples()))
         bundler.find("Button", "Import module image").press_and_go_on()
         bundler.pick(folder / "damaged.png")
         window.front()
         window.shows("Could not open damaged.png.")
         assert entry(name)["icon"] == str(folder / "red.svg")
-        picker()
-        bundler.find("Button", "Reset module icon").press()
+        if search.exists:
+            window.keys("escape")
+            until("a closed picker", lambda: not search.exists)
+        reset.press()
         until("no icon in the project", lambda: not {"icon", "glyph"} & set(entry(name)))
-        until("the default icon", lambda: not any(red(part) for part in places(name)))
+        until("the default icon", lambda: not any(red(part) for part in places(name)) and not reset.enabled)
         window.shows("Default")
-        window.keys("escape")
-        until("a closed picker", lambda: not search.exists)
 
 
 class Tray:

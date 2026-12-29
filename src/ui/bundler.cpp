@@ -77,7 +77,7 @@ struct BundlerWindow {
     std::wstring shown_compiler, compiler_message, output_error;
     std::shared_ptr<void> compiler_check, build_cancel; // The events that stop the current check and build.
     bool compiler_failed = false, compiler_missing = false;
-    bool icon_missing = false, backdrop_missing = false;
+    bool icon_missing = false, backdrop_missing = false, showing_backdrop = false;
     bool output_was_edited = false;
     bool name_was_edited = false;
     bool busy = false, closing = false;
@@ -143,6 +143,10 @@ struct BundlerWindow {
             if (message == WM_SETTINGCHANGE && bundler.tray) bundler.tray->follow_taskbar();
             return DefSubclassProc(window, message, w, l);
         }, 1, reinterpret_cast<DWORD_PTR>(this));
+        window.Closed([this](auto&&, auto&&) {
+            if (compiler_check) SetEvent(compiler_check.get());
+            compiler_check.reset(); // Its result would come when the page is gone.
+        });
         view.Loaded([this](auto&&, auto&&) { show_icon(); });
         auto navigation = view.as<NavigationView>();
         navigation.SelectionChanged([this](auto&&, NavigationViewSelectionChangedEventArgs const& event) {
@@ -234,27 +238,17 @@ struct BundlerWindow {
             save_project();
             refresh_footer();
         });
-        auto set_backdrop = [this](const std::string& backdrop) {
-            if (backdrop.empty()) project.erase("backdrop");
-            else project["backdrop"] = backdrop;
-            show_backdrop_choice();
-            save_project();
-            refresh_footer();
-        };
-        named<MenuFlyoutItem>(view, L"BackdropNone").Click([set_backdrop](auto&&, auto&&) { set_backdrop(""); });
-        named<MenuFlyoutItem>(view, L"BackdropWallpaper").Click([set_backdrop](auto&&, auto&&) { set_backdrop("wallpaper"); });
-        named<MenuFlyoutItem>(view, L"BackdropImage").Click([this, set_backdrop](auto&&, auto&&) -> fire_and_forget {
-            fs::path path;
-            try {
-                auto paths = pick(hwnd(window), false, false, L"*.jpg;*.jpeg;*.png");
-                if (paths.empty()) co_return;
-                path = paths.front();
-            } catch (const hresult_error& error) { notice(error.message()); co_return; }
-            const auto owner = project_path;
-            bool readable = true;
-            try { co_await load_picture({path}); } catch (const hresult_error&) { readable = false; }
-            if (!readable) notice(L"Could not open " + path.filename().wstring() + L".");
-            else if (!busy && owner == project_path) set_backdrop(saved_path(path, project_path.parent_path()));
+        named<ComboBox>(view, L"Backdrop").SelectionChanged([this](auto const& sender, auto&&) {
+            auto control = sender.template as<ComboBox>();
+            const auto index = control.SelectedIndex();
+            if (showing_backdrop || index < 0 || index == 2) return; // 2 is the picture that is there already.
+            control.DispatcherQueue().TryEnqueue([this, control, index, open = control.IsDropDownOpen()] {
+                control.IsDropDownOpen(false);
+                if (index < 2) return set_backdrop(index ? "wallpaper" : "");
+                // "Image…" keeps the current choice unless a picture is chosen. The arrow keys also get there while the list is closed.
+                show_backdrop_choice();
+                if (open) choose_backdrop();
+            });
         });
         named<Button>(view, L"Browse").Click([this, output](auto&&, auto&&) {
             try {
@@ -884,14 +878,45 @@ struct BundlerWindow {
         }(preview, fallback, path.empty() ? nullptr : project_icon, path.empty() ? root / L"authoring/default.ico" : project_path.parent_path() / path);
     }
 
+    void set_backdrop(const std::string& backdrop) {
+        if (backdrop.empty()) project.erase("backdrop");
+        else project["backdrop"] = backdrop;
+        show_backdrop_choice();
+        save_project();
+        refresh_footer();
+    }
+    fire_and_forget choose_backdrop() {
+        fs::path path;
+        try {
+            auto paths = pick(hwnd(window), false, false, L"*.jpg;*.jpeg;*.png");
+            if (paths.empty()) co_return;
+            path = paths.front();
+        } catch (const hresult_error& error) { notice(error.message()); co_return; }
+        const auto owner = project_path;
+        bool readable = true;
+        try { co_await load_picture({path}); } catch (const hresult_error&) { readable = false; }
+        if (!readable) notice(L"Could not open " + path.filename().wstring() + L".");
+        else if (!busy && owner == project_path) set_backdrop(saved_path(path, project_path.parent_path()));
+    }
+    // None, the wallpaper, the current picture if there is one, and the command to choose one.
     void show_backdrop_choice() {
         const auto backdrop = project.value("backdrop", "");
         const auto path = fs::path(wide(backdrop));
         backdrop_missing = picture_missing(project, "backdrop");
         named<UIElement>(view, L"BackdropFeedback").Visibility(backdrop_missing ? Visibility::Visible : Visibility::Collapsed);
-        auto control = named<TextBlock>(view, L"BackdropLabel");
-        control.Text(backdrop.empty() ? L"None" : backdrop == "wallpaper" ? L"Live wallpaper" : path.filename().wstring());
-        ToolTipService::SetToolTip(control, box_value(control.Text()));
+        auto control = named<ComboBox>(view, L"Backdrop");
+        const bool image = !backdrop.empty() && backdrop != "wallpaper";
+        // Only this item changes: WinUI fails when the items are replaced while the list closes.
+        auto file = named<ComboBoxItem>(view, L"BackdropFile");
+        const auto name = image ? path.filename().wstring() : L"";
+        file.Visibility(image ? Visibility::Visible : Visibility::Collapsed);
+        file.IsEnabled(image); // The arrow keys skip it.
+        named<TextBlock>(view, L"BackdropFileName").Text(name);
+        set_accessible_name(file, name);
+        showing_backdrop = true;
+        control.SelectedIndex(image ? 2 : backdrop.empty() ? 0 : 1);
+        showing_backdrop = false;
+        ToolTipService::SetToolTip(control, image ? box_value(path.wstring()) : nullptr);
         auto preview = named<Image>(view, L"BackdropPreview");
         preview.Source(nullptr);
         preview.Visibility(Visibility::Collapsed);
@@ -1286,11 +1311,23 @@ struct BundlerWindow {
         icon_slot.VerticalAlignment(VerticalAlignment::Center);
         icon_slot.Content(sidebar_icon(entry.value("glyph", default_glyph)));
         if (!image.empty()) show_image(icon_slot, image);
+        auto reset = button(L"Reset", [this, owner, default_glyph, weak_slot = weak_ref(icon_slot)] {
+            auto entry = owner();
+            auto slot = weak_slot.get();
+            if (!entry || !slot) return;
+            entry->erase("glyph");
+            entry->erase("icon");
+            slot.Content(sidebar_icon(default_glyph));
+            save_project();
+        });
+        set_accessible_name(reset, L"Reset module icon");
+        reset.IsEnabled(entry.contains("glyph") || entry.contains("icon"));
         auto lost = secondary(L"The file was moved or deleted.");
         set_brushes(lost, {{L"Foreground", L"SystemFillColorCriticalBrush"}});
         lost.Visibility(picture_missing(entry, "icon") ? Visibility::Visible : Visibility::Collapsed);
-        icon_slot.RegisterPropertyChangedCallback(ContentPresenter::ContentProperty(), [this, item, owner, default_glyph, lost](auto const& sender, auto&&) {
+        icon_slot.RegisterPropertyChangedCallback(ContentPresenter::ContentProperty(), [this, item, owner, default_glyph, lost, reset](auto const& sender, auto&&) {
             auto entry = owner();
+            reset.IsEnabled(entry && (entry->contains("glyph") || entry->contains("icon")));
             lost.Visibility(entry && picture_missing(*entry, "icon") ? Visibility::Visible : Visibility::Collapsed);
             lost_icons = missing_icons();
             refresh_footer();
@@ -1304,13 +1341,14 @@ struct BundlerWindow {
         Button choose;
         choose.Content(box_value(L"Choose…"));
         set_accessible_name(choose, L"Choose module icon");
-        choose.Flyout(module_icon_picker(owner, icon_slot, icon_name, default_name, default_glyph));
+        choose.Flyout(module_icon_picker(owner, icon_slot, icon_name, default_glyph));
         StackPanel icon;
         icon.Orientation(Orientation::Horizontal);
         icon.Spacing(8);
         icon.Children().Append(icon_slot);
         icon.Children().Append(icon_name);
         icon.Children().Append(choose);
+        icon.Children().Append(reset);
         body.Children().Append(setting_card(L"Icon", {}, icon, lost));
     }
 
@@ -1408,6 +1446,7 @@ struct BundlerWindow {
         } else {
             add_moves(commands, order, block, std::nullopt);
             MenuFlyout others;
+            others.Placement(Primitives::FlyoutPlacementMode::BottomEdgeAlignedRight); // Not over the title bar.
             for (size_t other = 0; other < order.size(); ++other) {
                 const auto target = order[other].front();
                 if (other == block || module_id(target).empty()) continue;
@@ -1489,8 +1528,7 @@ struct BundlerWindow {
         catch (const std::exception& error) { problem(wide(error.what())); }
     }
 
-    Flyout module_icon_picker(Owner owner, ContentPresenter icon_slot, TextBlock selection_name, const std::string& source_name,
-        const std::string& default_glyph) {
+    Flyout module_icon_picker(Owner owner, ContentPresenter icon_slot, TextBlock selection_name, const std::string& default_glyph) {
         static constexpr wchar_t common[] = {
             0xe713, 0xe770, 0xe78b, 0xe8a7, 0xe8a9, 0xe89a, 0xe7f4, 0xe7f7,
             0xe765, 0xe8b0, 0xe767, 0xe74f, 0xe7f6, 0xe7f5, 0xe714, 0xe768,
@@ -1510,75 +1548,23 @@ struct BundlerWindow {
         set_accessible_name(search, L"Search icons");
         body.Children().Append(search);
 
-        Grid preview;
-        ColumnDefinition thumbnail, description, swatches;
-        thumbnail.Width({20, GridUnitType::Pixel});
-        swatches.Width({0, GridUnitType::Auto});
-        for (auto column : {thumbnail, description, swatches}) preview.ColumnDefinitions().Append(column);
-        preview.ColumnSpacing(6);
-        body.Children().Append(preview);
-        auto show_selection = [this, owner, weak_slot = weak_ref(icon_slot), selection_name, preview, source_name, default_glyph] {
-            auto slot = weak_slot.get();
+        auto show_selection = [this, owner, selection_name, default_glyph] {
             auto entry = owner();
-            if (!slot || !entry) return;
+            if (!entry) return;
             const auto& module = *entry;
-            auto image = slot.Content().try_as<ImageIcon>();
             auto code = module.value("glyph", default_glyph);
             auto path = fs::path(wide(module.value("icon", "")));
             auto symbol = wide(code);
             auto found = symbol.empty() ? fluent_icons.end() : fluent_icons.find(symbol.front());
             auto icon_name = !path.empty() ? path.filename().wstring() : !module.contains("glyph") ? L"Default" :
                 found != fluent_icons.end() ? found->second.name : L"Fluent icon";
-            auto image_source = image ? image.Source() : Media::ImageSource{nullptr};
-            preview.Children().Clear();
-            preview.Children().Append(sidebar_icon(code, image_source));
-            StackPanel captions;
-            captions.VerticalAlignment(VerticalAlignment::Center);
-            auto name = paragraph(wide(module.value("name", source_name)));
-            auto selected = paragraph(icon_name);
-            selected.FontSize(12);
-            for (auto caption : {name, selected}) {
-                caption.TextWrapping(TextWrapping::NoWrap);
-                caption.TextTrimming(TextTrimming::CharacterEllipsis);
-                captions.Children().Append(caption);
-            }
-            Grid::SetColumn(captions, 1);
-            preview.Children().Append(captions);
-            StackPanel samples;
-            samples.Orientation(Orientation::Horizontal);
-            samples.Spacing(5);
-            for (bool dark : {false, true}) {
-                Border sample;
-                sample.Width(30);
-                sample.Height(28);
-                sample.CornerRadius({4, 4, 4, 4});
-                sample.Background(Media::SolidColorBrush(dark ? Windows::UI::Color{255,32,32,32} : Windows::UI::Color{255,244,244,244}));
-                auto icon = sidebar_icon(code, image_source);
-                if (auto font = icon.try_as<FontIcon>()) {
-                    font.Foreground(Media::SolidColorBrush(dark ? Windows::UI::Color{255,255,255,255} : Windows::UI::Color{255,32,32,32}));
-                }
-                icon.VerticalAlignment(VerticalAlignment::Center);
-                icon.HorizontalAlignment(HorizontalAlignment::Center);
-                sample.Child(icon);
-                ToolTipService::SetToolTip(sample, box_value(dark ? L"Dark preview" : L"Light preview"));
-                samples.Children().Append(sample);
-            }
-            Grid::SetColumn(samples, 2);
-            preview.Children().Append(samples);
             selection_name.Text(icon_name);
             ToolTipService::SetToolTip(selection_name, box_value(path.empty() ? icon_name : path.wstring()));
         };
         icon_slot.RegisterPropertyChangedCallback(ContentPresenter::ContentProperty(), [show_selection](auto&&, auto&&) { show_selection(); });
 
-        Grid list_header;
-        TextBlock count;
-        count.VerticalAlignment(VerticalAlignment::Center);
         HyperlinkButton browse;
         browse.HorizontalAlignment(HorizontalAlignment::Right);
-        browse.Padding({6, 3, 2, 3});
-        list_header.Children().Append(count);
-        list_header.Children().Append(browse);
-        body.Children().Append(list_header);
         auto grid = Markup::XamlReader::Load(LR"(
 <GridView xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
           SelectionMode="Single" SingleSelectionFollowsFocus="False" MaxHeight="170">
@@ -1606,11 +1592,6 @@ struct BundlerWindow {
         auto no_results = paragraph(L"No icons match your search.");
         no_results.Margin({4, 8, 4, 8});
         body.Children().Append(no_results);
-        TextBlock focused_name;
-        focused_name.MinHeight(18);
-        focused_name.FontSize(12);
-        focused_name.TextTrimming(TextTrimming::CharacterEllipsis);
-        body.Children().Append(focused_name);
 
         grid.ContainerContentChanging([this](auto&&, ContainerContentChangingEventArgs const& args) {
             if (args.InRecycleQueue()) return;
@@ -1621,19 +1602,6 @@ struct BundlerWindow {
             set_accessible_name(item, display);
             ToolTipService::SetToolTip(item, box_value(display));
             item.IsEnabled(icon.available);
-        });
-        auto name_at = [focused_name](DependencyObject node) {
-            while (node) {
-                if (auto item = node.try_as<GridViewItem>()) {
-                    focused_name.Text(Automation::AutomationProperties::GetName(item));
-                    break;
-                }
-                node = Media::VisualTreeHelper::GetParent(node);
-            }
-        };
-        grid.GettingFocus([name_at](auto&&, Input::GettingFocusEventArgs const& args) { name_at(args.NewFocusedElement()); });
-        grid.PointerMoved([name_at](auto&&, Input::PointerRoutedEventArgs const& args) {
-            name_at(args.OriginalSource().try_as<DependencyObject>());
         });
 
         auto sync_selection = [owner, state, default_glyph, weak_grid = weak_ref(grid)] {
@@ -1667,7 +1635,7 @@ struct BundlerWindow {
             slot.Content(sidebar_icon(code));
             save_project();
         });
-        auto render = [this, state, grid, count, weak_browse = weak_ref(browse), no_results, focused_name, sync_selection](std::wstring query) {
+        auto render = [this, state, grid, weak_browse = weak_ref(browse), no_results, sync_selection](std::wstring query) {
             for (auto& ch : query) ch = std::iswalnum(ch) ? static_cast<wchar_t>(std::towlower(ch)) : L' ';
             std::wistringstream input(query);
             std::vector<std::wstring> terms;
@@ -1701,9 +1669,7 @@ struct BundlerWindow {
                     if (current && current.ItemsSource() == items) current.ScrollIntoView(items.GetAt(0), ScrollIntoViewAlignment::Leading);
                 });
             }
-            count.Text(std::to_wstring(items.Size()) + (filtering ? L" results" : state->all ? L" icons" : L" common icons"));
             if (auto link = weak_browse.get()) link.Content(box_value(!filtering && state->all ? L"Show common" : L"Browse all"));
-            focused_name.Text(L"");
         };
         search.TextChanged([render](auto sender, auto&&) { render(std::wstring(sender.template as<TextBox>().Text())); });
         browse.Click([render, state, search](auto&&, auto&&) {
@@ -1711,16 +1677,13 @@ struct BundlerWindow {
             if (search.Text().empty()) render({});
             else search.Text(L"");
         });
-        flyout.Opening([render, state, search, show_selection](auto&&, auto&&) {
+        flyout.Opening([render, state, search](auto&&, auto&&) {
             state->all = false;
             if (search.Text().empty()) render({});
             else search.Text(L"");
-            show_selection();
         });
 
-        StackPanel commands;
-        commands.Orientation(Orientation::Horizontal);
-        commands.Spacing(6);
+        Grid commands;
         Button import;
         import.Content(box_value(L"Import image\u2026"));
         set_accessible_name(import, L"Import module image");
@@ -1749,17 +1712,7 @@ struct BundlerWindow {
             control.IsEnabled(true);
         });
         commands.Children().Append(import);
-        auto reset = button(L"Reset", [this, owner, default_glyph, icon_slot, sync_selection] {
-            auto entry = owner();
-            if (!entry) return;
-            entry->erase("glyph");
-            entry->erase("icon");
-            icon_slot.Content(sidebar_icon(default_glyph));
-            sync_selection();
-            save_project();
-        });
-        set_accessible_name(reset, L"Reset module icon");
-        commands.Children().Append(reset);
+        commands.Children().Append(browse);
         body.Children().Append(commands);
         flyout.Content(body);
         show_selection();
@@ -1816,7 +1769,7 @@ struct BundlerWindow {
         refresh_footer();
     }
     fire_and_forget close_while_building() {
-        if (closing || !co_await confirm(view.XamlRoot(), L"Stop bundling?", {}, L"Stop", L"Stay")) co_return;
+        if (closing || !co_await confirm(view.XamlRoot(), L"Stop bundling?", L"The app won't be bundled.", L"Stop bundling", L"Keep bundling")) co_return;
         closing = true;
         if (busy) cancel_build(); // The window closes once the build has cleaned up.
         else window.Close();

@@ -12,10 +12,10 @@
     <NavigationViewItem x:Name="StartInTray" SelectsOnInvoked="False" HorizontalContentAlignment="Stretch">
       <NavigationViewItem.Icon><FontIcon Glyph="&#xE90E;"/></NavigationViewItem.Icon>
       <Grid ColumnSpacing="6" Margin="0,3">
-        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-        <TextBlock x:Name="StartInTrayTitle" TextTrimming="CharacterEllipsis"/>
-        <TextBlock x:Name="StartInTrayMode" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
-        <FontIcon Grid.Column="2" Glyph="&#xE70D;" FontSize="10" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+        <TextBlock x:Name="StartInTrayTitle" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+        <!-- A click anywhere on the item turns this. -->
+        <ToggleSwitch x:Name="StartInTraySwitch" Grid.Column="1" MinWidth="0" OnContent="" OffContent="" Margin="0,-9,-12,-9" IsHitTestVisible="False" IsTabStop="False" AutomationProperties.AccessibilityView="Raw"/>
       </Grid>
     </NavigationViewItem>
     <NavigationViewItem x:Name="Startup" SelectsOnInvoked="False" HorizontalContentAlignment="Stretch" ToolTipService.ToolTip="Run at startup">
@@ -130,7 +130,7 @@
                           HorizontalContentAlignment="Center" VerticalContentAlignment="Center"/>
         <TextBlock x:Name="Status" Grid.Column="1" Margin="1,0,0,0" VerticalAlignment="Center" TextWrapping="Wrap" MaxLines="3"/>
       </Grid>
-      <Button x:Name="Restore" Grid.Column="1" Content="Restore defaults"/>
+      <Button x:Name="Restore" Grid.Column="1"/>
       <Button x:Name="Apply" Grid.Column="2" MinWidth="85" Content="Apply" Style="{StaticResource AccentButtonStyle}"/>
     </Grid>
   </Grid>

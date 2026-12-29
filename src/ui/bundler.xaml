@@ -66,7 +66,7 @@
           </Grid>
           <Grid x:Name="BackdropCard" Style="{StaticResource Card}">
             <Grid.ColumnDefinitions>
-              <ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/>
+              <ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/>
             </Grid.ColumnDefinitions>
             <StackPanel Spacing="2" VerticalAlignment="Center">
               <TextBlock Style="{StaticResource Label}" Text="Home page background"/>
@@ -75,16 +75,12 @@
             <Border Grid.Column="1" CornerRadius="3" VerticalAlignment="Center">
               <Image x:Name="BackdropPreview" Width="40" Height="24" Stretch="UniformToFill" Visibility="Collapsed" AutomationProperties.Name="Home page background preview"/>
             </Border>
-            <TextBlock x:Name="BackdropLabel" Grid.Column="2" MaxWidth="180" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
-            <DropDownButton x:Name="Backdrop" Grid.Column="3" Content="Choose…" AutomationProperties.Name="Choose Home page background">
-              <DropDownButton.Flyout>
-                <MenuFlyout Placement="BottomEdgeAlignedRight">
-                  <MenuFlyoutItem x:Name="BackdropNone" Text="None"/>
-                  <MenuFlyoutItem x:Name="BackdropWallpaper" Text="Live wallpaper"/>
-                  <MenuFlyoutItem x:Name="BackdropImage" Text="Image…"/>
-                </MenuFlyout>
-              </DropDownButton.Flyout>
-            </DropDownButton>
+            <ComboBox x:Name="Backdrop" Grid.Column="2" Width="190" VerticalAlignment="Center" AutomationProperties.Name="Home page background">
+              <ComboBoxItem Content="None"/>
+              <ComboBoxItem Content="Live wallpaper"/>
+              <ComboBoxItem x:Name="BackdropFile"><TextBlock x:Name="BackdropFileName" TextTrimming="CharacterEllipsis"/></ComboBoxItem>
+              <ComboBoxItem Content="Image…"/>
+            </ComboBox>
           </Grid>
           <Grid Style="{StaticResource Card}">
             <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>

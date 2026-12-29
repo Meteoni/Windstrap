@@ -13,7 +13,7 @@ from .apps import EDITORS, LONG, MENU, SYMBOL_TARGET, TARGET, groups, mod
 from .driver import CLOSE, KINDS, ROOT, UIA, C, NotYet, Window, class_name, equals, passing, pattern, picture, process_of, runtime, send, stays, uia, until, user32, W, write_picture
 from .home import CMD, OFF, PROBE, progress, symbol_server
 from .scenario import scenario
-from .settings import as_text
+from .settings import as_text, edit_shortcut, key, shortcut
 
 
 def keys(window, *combinations):
@@ -88,30 +88,29 @@ def keys_in_questions(run):
 
 @scenario("editors")
 def keys_in_editors(run):
-    """Escape cancels the shortcut dialog, but closes open suggestions first. In settings as text, Enter adds a line and Escape does nothing. Real keyboard."""
+    """In the list of keys, Enter takes the closest one and Escape closes the list. In settings as text, Enter adds a line and Escape does nothing. Real keyboard."""
     app = run.app("editors")
     window = app.open_settings()
     status = lambda: window.find("Text", id="Status").name
     before = status()
-    shortcut, box = window.find("Edit", "Key"), window.find("Edit", "Key name or virtual-key code")
-    old = shortcut.value
-    for typed in (False, True):
-        window.find("Button", "Shortcut options").press()
-        window.menu("Enter shortcut manually…")
-        window.expect_dialog("Enter shortcut")
-        if typed:
-            window.replace(box, "65")
-            until("the suggestions", lambda: window.find("ListItem", "A (65)").exists)
-            keys(window, "escape")
-            until("no suggestions", lambda: not window.find("ListItem", "A (65)").exists)
-            stays("the dialog", lambda: window.dialog() == "Enter shortcut" and box.value == "65", 0.4)
-        else:
-            box.click()
-            until("the focus in the box", lambda: box.focused)
+    old = shortcut(window)
+    for typed in ("", "f5"):
+        search = edit_shortcut(window)
+        until("the focus in the box", lambda: search.focused)
+        window.type(typed)
+        until("the typed name", lambda: search.value == typed)
         keys(window, "escape")
-        no_dialog(window)
-        assert shortcut.value == old and status() == before, (shortcut.value, status())
-
+        until("no list of keys", lambda: not search.exists)
+        assert shortcut(window) == old and status() == before, (shortcut(window), status())
+    edit_shortcut(window)
+    keys(window, "enter")
+    stays("the shortcut is unchanged", lambda: shortcut(window) == old, 0.4)
+    window.type("f5")
+    until("the key", lambda: key(window, "F5").exists)
+    keys(window, "enter", "escape")
+    equals("the shortcut", lambda: shortcut(window), "Ctrl+Alt+F5")
+    window.find("Hyperlink", starts="Reset Key to default").press()
+    equals("the status", status, before)
 
     yaml = as_text(window)
     yaml.set("Color: blue")
@@ -148,15 +147,10 @@ def request_during_a_dialog(run):
     window.find("RadioButton", "Visual").select()
     another_page("second", "Pair", None)
 
-    key = window.find("Edit", "Key")
-    window.find("Button", "Shortcut options").press()
-    window.menu("Enter shortcut manually…")
-    box = window.find("Edit", "Key name or virtual-key code")
-    box.set("65")
-    another_page("paged", "Paged", "Enter shortcut")
-    assert box.value == "65"
-    window.answer(True)
-    no_dialog(window)
+    search = edit_shortcut(window)
+    key(window, "A").select()
+    another_page("paged", "Paged", None)
+    until("no list of keys", lambda: not search.exists)
     assert not window.find("Button", id="Apply").enabled
 
     for ask, question in ((window.close, "Unsaved settings"), (lambda: app.tray_menu("Quit"), "Quit Several?")):
@@ -167,7 +161,7 @@ def request_during_a_dialog(run):
         no_dialog(window)
         equals("the draft from the YAML", lambda: window.find("Edit", "Text").value, "from YAML")
         app.request_settings("second")
-        equals("the draft of the shortcut", lambda: key.exists and key.value, "Ctrl+Alt+A")
+        equals("the draft of the shortcut", lambda: shortcut(window), "Ctrl+Alt+A")
     assert app.alive and app.saved("inside")["Text"] == "here" and app.saved("second")["Key"] == "ctrl+alt+75"
 
 
@@ -234,7 +228,7 @@ def escape_in_menus(run):
     menu = lambda: window.find("Menu").exists
     mode = window.find("ComboBox", "Mode")
     escape_closes(window, mode, "space", lambda: mode.expanded)
-    escape_closes(window, window.find("Button", "Shortcut options"), "enter", menu)
+    escape_closes(window, window.find("Button", "Edit shortcut"), "enter", lambda: window.find("Edit", "Search keys").exists)
     for name in ("Rgb", "Argb"):
         escape_closes(window, window.find("Button", "Choose color", inside=window.find("Group", name)), "enter", lambda: window.find("Edit", id="HexTextBox").exists)
     window.find("Button", "Words").expand()
@@ -264,7 +258,8 @@ def escape_in_menus_of_the_bundler(run):
     menu = lambda: window.find("Menu").exists
     before = bundler.file.read_bytes()
     escape_closes(window, bundler.find("Button", starts="Project: "), "enter", menu)
-    escape_closes(window, bundler.find("Button", id="Backdrop"), "enter", menu)
+    backdrop = bundler.find("ComboBox", id="Backdrop")
+    escape_closes(window, backdrop, "space", lambda: backdrop.expanded)
     bundler.go("Alpha")
     escape_closes(window, bundler.find("Button", "Combine with"), "space", menu)
     layout = bundler.find("ComboBox", "Settings layout")
@@ -519,8 +514,15 @@ def focus_after_a_change(run):
     use(window.find("Button", "Clear list"), "enter")
     equals("the list", items, [])
     focus_goes("Clear list")
+    use(window.find("Hyperlink", "Reset Words to default"), "enter")
+    equals("the list, which stays open", items, ["one", "two", "three"])
+    focus_goes("Words")
+    window.find("Edit", "Item 1").set("changed")
+    window.find("Hyperlink", "Reset Words to default").click()
+    equals("the list, which stays open", items, ["one", "two", "three"])
+    focus_goes("Words")
     window.find("Button", "On").turn(False)
-    use(window.find("Button", "On"), "shift+f10", "Restore default")
+    use(window.find("Hyperlink", "Reset On to default: On"), "enter")
     until("the switch", lambda: window.find("Button", "On").on)
     focus_goes("On")
 
@@ -667,8 +669,11 @@ def sidebar_with_the_keyboard(run):
     choose(startup, "enter", "Normal")
     equals("Startup", lambda: startup.name, "Run at startup: Normal")
     until("Start in tray", lambda: tray.enabled)
-    choose(tray, "space", "Off")
-    equals("Start in tray", lambda: tray.name, "Start in tray: Off")
+    tray.focus()
+    until("the focus on Start in tray", lambda: tray.focused)
+    for pressed, on in (("space", "Off"), ("enter", "On"), ("space", "Off")):
+        window.keys(pressed)
+        equals("Start in tray", lambda: tray.name, f"Start in tray: {on}")
     choose(startup, "space", "Off")
     equals("Startup", lambda: startup.name, "Run at startup: Off")
     assert title.name == "Pair" and app.alive
@@ -1196,9 +1201,8 @@ def close_right_after_a_dialog(run):
     """A dialog that was just canceled doesn't come back after the question about unsaved settings, which can come while it still fades out."""
     window = run.app("editors").open_settings()
     window.find("Edit", "Color").set("UNSAVED")
-    window.find("Button", "Shortcut options").press()
-    window.menu("Enter shortcut manually…")
-    window.expect_dialog("Enter shortcut")
+    window.find("Button", id="Restore").press()
+    window.expect_dialog("Reset all settings to defaults?")
     window.answer(False)
     window.close()
     window.expect_dialog("Unsaved settings")
@@ -1230,22 +1234,16 @@ def names_in_dialogs(run):
     window.find("Button", "Words").expand()
     window.find("Button", "Item 2 actions").press()
     opened("menu of an item")
-    window.find("Text", "Mode").context_menu()
-    opened("menu of a setting")
-    options = window.find("Button", "Shortcut options")
-    options.press()
-    opened("menu of the shortcut")
-    options.press()
-    window.menu("Enter shortcut manually…")
-    dialog_with_names(window, "Enter shortcut")
+    search = edit_shortcut(window)
+    opened("list of keys", lambda: search.exists)
     window.find("Edit", "Color").set("UNSAVED")
+    window.find("Button", id="Restore").press()
+    dialog_with_names(window, "Reset all settings to defaults?")
     window.close()
     dialog_with_names(window, "Unsaved settings")
     as_text(window)
     all_named(window, "settings as text")
     window.find("ListItem", "Advanced").select()
-    window.find("Button", "Show log output").press()
-    dialog_with_names(window, "There is no log yet")
     window.find("ComboBox", "Debug logging").expand()
     opened("list of logging options", lambda: window.find("ComboBox", "Debug logging").expanded)
     app.stop()
@@ -1276,8 +1274,8 @@ def names_in_dialogs_of_the_bundler(run):
         until(f"no {what}", lambda: not is_open())
     bundler.find("Button", starts="Project: ").expand()
     opened("project menu")
-    bundler.find("Button", id="Backdrop").expand()
-    opened("menu of the background")
+    backdrop = bundler.find("ComboBox", id="Backdrop").expand()
+    opened("list of backgrounds", lambda: backdrop.expanded)
     bundler.find("Button", starts="Project: ").expand()
     window.menu("Delete…")
     dialog_with_names(window, "Delete Named?")
@@ -1336,7 +1334,7 @@ def names_of_editors(run):
         window.find("Button", name).expand(False)
     window.find("Button", "Rows").expand()
     controls = [(line[1], line[2]) for line in window.tree()]
-    for kind, name in (("Edit", "Color"), ("Edit", "Size"), ("Edit", "Ratio"), ("Slider", "Slide"), ("Button", "On"), ("Edit", "Extra"), ("ComboBox", "Mode"), ("Edit", "Key"), ("Group", "Rgb"),
+    for kind, name in (("Edit", "Color"), ("Edit", "Size"), ("Edit", "Ratio"), ("Slider", "Slide"), ("Button", "On"), ("Edit", "Extra"), ("ComboBox", "Mode"), ("Button", "Key: "), ("Group", "Rgb"),
                        ("Edit", "Rgb"), ("Group", "Argb"), ("Edit", "Argb"), ("Edit", "File"), ("Edit", "Folder"), ("Edit", "Face"), ("Edit", "Title"), ("ComboBox", "Kind")):
         assert any(found == kind and shown.startswith(name) for found, shown in controls), f"There is no {kind} named {name}"
 
@@ -1377,6 +1375,8 @@ class Picture:
             if focused.CurrentProcessId == process_of(handle):
                 left, top, right, bottom = rectangle(focused)
                 self.focus = [(left - 7, top - 7, right + 7, top + 3), (left - 7, bottom - 3, right + 7, bottom + 7), (left - 7, top, left + 3, bottom), (right - 3, top, right + 7, bottom)]
+                if bottom - top < 60:  # The outline of a switch or of the way back is partly inside.
+                    self.focus = [(left - 7, top - 7, right + 7, bottom + 7)]
 
     def pixels_of(self, area):
         return [int((value - self.frame[side % 2]) * self.scale) for side, value in enumerate(area)]
@@ -1431,7 +1431,7 @@ def readable(window, shown, what, scroller=None):
 
     def whole(area):
         """Not cut off by the edge of the page."""
-        return not (page and page[0] <= area[0] and area[2] <= page[2] + 1 and (area[1] <= page[1] + 1 < area[3] or area[1] < page[3] - 1 <= area[3]))
+        return not (page and page[0] <= area[0] and area[2] <= page[2] + 1 and (area[1] <= page[1] + 1 < area[3] or page[3] - 1 <= area[3]))
     texts = 0
     for element in window.find("Text", inside=inside).matches():
         area = rectangle(element)
@@ -1536,10 +1536,10 @@ def light_and_dark_in_settings(run):
         window.find("Edit", "Color").set("UNSAVED")
         until("the draft as text", lambda: "UNSAVED" in as_text(window).value)
 
-    def shortcut(window):
-        window.find("Button", "Shortcut options").press()
-        window.menu("Enter shortcut manually…")
-        window.expect_dialog("Enter shortcut")
+    def reset(window):
+        window.find("Edit", "Color").set("UNSAVED")
+        window.find("Button", id="Restore").press()
+        window.expect_dialog("Reset all settings to defaults?")
 
     def question(window):
         window.find("Edit", "Color").set("UNSAVED")
@@ -1554,7 +1554,7 @@ def light_and_dark_in_settings(run):
     follow_the_theme(run, [("Home", opened("several", None, home), close_anyway), ("links to sections", opened("several", "paged", nothing), close_anyway),
                            ("a section", opened("several", "paged", section), close_anyway), ("a page with an error", opened("several", "second", nothing), close_anyway),
                            ("Advanced", opened("several", "inside", advanced), close_anyway), ("a page with hints", opened("editors", None, hints), kept),
-                           ("settings as text", opened("editors", None, yaml), close_anyway), ("the shortcut dialog", opened("editors", None, shortcut), close_anyway),
+                           ("settings as text", opened("editors", None, yaml), close_anyway), ("the question before a reset", opened("editors", None, reset), close_anyway),
                            ("a question", opened("editors", None, question), close_anyway)], "SettingsScroll")
 
 
@@ -1724,10 +1724,13 @@ def large_texts_in_settings(run):
                 until("Advanced", lambda: window.find("ComboBox", "Debug logging").exists)
                 fits_with_large_texts(window, "SettingsScroll", line)
         go(window, "Editors Mod")
-        window.find("Button", "Shortcut options").press()
-        window.menu("Enter shortcut manually…")
-        window.expect_dialog("Enter shortcut")
-        dialog_fits(window, "Enter shortcut")
+        window.find("Edit", "Color").set("UNSAVED")
+        window.find("Button", id="Restore").press()
+        dialog_fits(window, "Reset all settings to defaults?")
+        search = edit_shortcut(window)
+        left, _, right, _ = search.area
+        modifiers = [window.find("CheckBox", name).area for name in ("Ctrl", "Alt", "Shift", "Win")]
+        assert left <= modifiers[0][0] and modifiers[-1][2] <= right + 1 and all(a[2] <= b[0] for a, b in zip(modifiers, modifiers[1:])), (modifiers, search.area)
         as_text(window)
         fits_with_large_texts(window, "SettingsScroll", line)
         window.find("RadioButton", "Visual").select()
@@ -1783,7 +1786,7 @@ def large_texts_in_the_bundler_and_the_progress_window(run):
     assert all(b > a * 1.4 for a, b in zip(small, large)), (small, large)
 
     run.change_windows(text_size=100)
-    bundler = sized_bundler(run, tray=MENU)
+    bundler = sized_bundler(run, "Large", tray=MENU)
     window = bundler.window
     line = window.find("Text", inside=window.find("Button", starts="Project: ")).area
     line, depth = line[3] - line[1], below_the_line(window, "App", "Gamma")

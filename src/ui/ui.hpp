@@ -87,7 +87,7 @@ inline void set_mica_content(const Window& window, const FrameworkElement& conte
         const Media::TranslateTransform offset;
         title_content.RenderTransform(offset);
         const auto input = Microsoft::UI::Input::InputNonClientPointerSource::GetForWindowId(window.AppWindow().Id());
-        title_bar.LayoutUpdated([offset, input, weak_bar = weak_ref(title_bar), weak_content = weak_ref(title_content.as<FrameworkElement>())](auto&&, auto&&) {
+        const auto centering = title_bar.LayoutUpdated([offset, input, weak_bar = weak_ref(title_bar), weak_content = weak_ref(title_content.as<FrameworkElement>())](auto&&, auto&&) {
             const auto bar = weak_bar.get();
             const auto content = weak_content.get();
             if (!bar || !content || !content.ActualWidth()) return;
@@ -103,6 +103,7 @@ inline void set_mica_content(const Window& window, const FrameworkElement& conte
             const auto known = input.GetRegionRects(NonClientRegionKind::Passthrough);
             if (known.size() != 1 || known[0] != area) input.SetRegionRects(NonClientRegionKind::Passthrough, {area});
         });
+        window.Closed([title_bar, centering](auto&&, auto&&) { title_bar.LayoutUpdated(centering); }); // The layout still changes while the window goes away.
         window.AppWindow().TitleBar().PreferredHeightOption(Microsoft::UI::Windowing::TitleBarHeightOption::Tall);
     }
     window.AppWindow().TitleBar().PreferredTheme(Microsoft::UI::Windowing::TitleBarTheme::UseDefaultAppMode); // The caption buttons keep their colors otherwise.
