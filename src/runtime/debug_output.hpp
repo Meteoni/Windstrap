@@ -20,10 +20,10 @@ class DebugOutput {
         const std::unique_ptr<void, decltype(&LocalFree)> owner(access, LocalFree);
         SECURITY_ATTRIBUTES attributes{sizeof(attributes), access, FALSE};
         for (bool told = false;; told = true) {
-            const Handle written(CreateEventW(&attributes, FALSE, FALSE, L"DBWIN_DATA_READY"));
+            Handle written(CreateEventW(&attributes, FALSE, FALSE, L"DBWIN_DATA_READY"));
             if (written && GetLastError() != ERROR_ALREADY_EXISTS) {
-                const Handle ready(CreateEventW(&attributes, FALSE, FALSE, L"DBWIN_BUFFER_READY"));
-                const Handle buffer(CreateFileMappingW(INVALID_HANDLE_VALUE, &attributes, PAGE_READWRITE, 0, sizeof(Message), L"DBWIN_BUFFER"));
+                Handle ready(CreateEventW(&attributes, FALSE, FALSE, L"DBWIN_BUFFER_READY"));
+                Handle buffer(CreateFileMappingW(INVALID_HANDLE_VALUE, &attributes, PAGE_READWRITE, 0, sizeof(Message), L"DBWIN_BUFFER"));
                 const auto message = buffer ? static_cast<const Message*>(MapViewOfFile(buffer.get(), FILE_MAP_READ, 0, 0, 0)) : nullptr;
                 if (!ready || !message) return;
                 const HANDLE events[]{stopping, written.get()};
@@ -33,7 +33,17 @@ class DebugOutput {
                     SetEvent(ready.get()); // The program that wrote it waits for this.
                     receive(text);
                 }
+                // Stop between two messages. A program in the middle of one would wait 10 seconds for an answer, and so would
+                // every other one that writes, because each holds this mutex for as long as it writes.
+                const Handle writing(OpenMutexW(SYNCHRONIZE, FALSE, L"DBWinMutex"));
+                const HANDLE rest[]{writing.get(), written.get()};
+                const auto began = GetTickCount64();
+                while (writing && GetTickCount64() - began < 1000 && WaitForMultipleObjects(2, rest, FALSE, 1000) == WAIT_OBJECT_0 + 1) SetEvent(ready.get());
                 UnmapViewOfFile(message);
+                buffer.reset();
+                ready.reset();
+                written.reset();
+                if (writing) ReleaseMutex(writing.get());
                 return;
             }
             if (!told) receive({});

@@ -826,6 +826,38 @@ def timing_locked_options(app):
     passed("a module logs again after its options were in use when the app started")
 
 
+def timing_debug_flood(app):
+    """A program that writes debug output without a pause must not stand still when logging changes. This floods the whole session, but briefly."""
+    log = app.data / "log.txt"
+    blamed = lambda: log.read_text(encoding="utf-8").count("Another program") if log.exists() else 0
+    assert app.ask(LOGGING, f"{INJECTED} mod") == 1
+    time.sleep(0.5)
+    before, longest = blamed(), {}
+    for mode in ("detailed", "mod", "off"):
+        stop, calls = threading.Event(), []
+
+        def write():
+            while not stop.is_set():
+                began = time.monotonic()
+                kernel32.OutputDebugStringA(f"[WH] [{INJECTED}] flood".encode())
+                calls.append(time.monotonic() - began)
+        writers = [threading.Thread(target=write) for _ in range(2)]
+        for writer in writers:
+            writer.start()
+        time.sleep(0.1)
+        try:
+            assert app.ask(LOGGING, f"{INJECTED} {mode}") == 1
+            time.sleep(0.1)
+        finally:
+            stop.set()
+            for writer in writers:
+                writer.join()
+        longest[mode] = round(max(calls), 2)
+    assert max(longest.values()) < 1, f"Seconds that writing took: {longest}"
+    assert blamed() == before, "The app took a program that writes for one that reads"
+    passed("changing logging doesn't stop programs that write debug output")
+
+
 def timing_damaged_options(app):
     app.quit()
     until("the old copy unloaded", lambda: not app.enters(INJECTED), 15)  # Its program may still wait to write debug output.
