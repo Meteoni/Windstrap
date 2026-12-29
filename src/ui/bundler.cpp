@@ -111,7 +111,8 @@ struct BundlerWindow {
         MenuFlyout profile_menu;
         profile_menu.Opening([this](auto const& sender, auto&&) { fill_profiles(sender.template as<MenuFlyout>()); });
         profile.Flyout(profile_menu);
-        profile.Height(32);
+        profile.MinHeight(32);
+        profile.Padding({11, 0, 11, 1}); // Leaves the title bar's height to large texts.
         profile.HorizontalAlignment(HorizontalAlignment::Center);
         set_accessible_name(profile, L"Profile");
         set_mica_content(window, view, profile);
