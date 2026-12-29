@@ -10,8 +10,8 @@ import threading
 import time
 
 from .apps import EDITORS, LONG, MENU, SYMBOL_TARGET, TARGET, groups, mod
-from .driver import CLOSE, KINDS, ROOT, UIA, C, NotYet, Window, class_name, equals, passing, pattern, picture, process_of, runtime, send, stays, uia, until, user32, W, write_picture
-from .home import CMD, OFF, PROBE, progress, symbol_server
+from .driver import CLOSE, KINDS, ROOT, UIA, C, NotYet, Window, class_name, equals, passing, pattern, picture, process_of, runtime, send, stays, task, uia, until, user32, W, write_picture
+from .home import CMD, OFF, PROBE, choose, progress, symbol_server
 from .scenario import scenario
 from .settings import as_text, edit_shortcut, key, shortcut
 
@@ -89,6 +89,45 @@ def keys_in_questions(run):
     window.expect_dialog("Quit Editors?")
     keys(window, "enter")
     until("the end of the app", lambda: not app.alive and not window.open, 15)
+
+
+@scenario("editors")
+def keys_before_a_reset(run):
+    """In the question of Reset all to defaults, Escape changes nothing and Enter resets, which only Apply saves. Real keyboard."""
+    app = run.app("editors")
+    window = app.open_settings()
+    color, restore = window.find("Edit", "Color"), window.find("Button", id="Restore")
+    color.set("blue")
+    window.find("Button", id="Apply").press()
+    equals("the saved color", lambda: app.saved("editors")["Color"], "blue")
+    color.set("UNSAVED")
+    for pressed, wanted in (("escape", "UNSAVED"), ("enter", "red")):
+        restore.press()
+        window.expect_dialog("Reset all settings to defaults?")
+        keys(window, pressed)
+        no_dialog(window)
+        equals("the color", lambda: color.value, wanted)
+        stays("nothing else happened", lambda: color.value == wanted and app.saved("editors")["Color"] == "blue", 0.4)
+
+
+@scenario("several")
+def keys_before_administrator(run):
+    """Before the app would start as administrator although other programs can change it, both Escape and Enter keep the earlier choice. Real keyboard."""
+    name = run.startup_task("Several")
+    try:
+        window = run.app("several").open_settings()
+        startup = window.find(id="Startup")
+        choose(window, "Startup", "Normal")
+        definition = until("the task", lambda: task(name))
+        equals("the choice", lambda: startup.name, "Run at startup: Normal")
+        for pressed in ("escape", "enter"):
+            choose(window, "Startup", "Administrator")
+            window.expect_dialog("Other programs can change this app")
+            keys(window, pressed)
+            no_dialog(window)
+            stays("the choice from before", lambda: startup.name == "Run at startup: Normal" and task(name) == definition)
+    finally:
+        run.remove_tasks()
 
 
 @scenario("editors")
