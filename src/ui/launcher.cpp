@@ -737,7 +737,13 @@ struct SettingsWindow {
         view.DispatcherQueue().TryEnqueue(Microsoft::UI::Dispatching::DispatcherQueuePriority::Low, [this, key = std::move(key)] {
             const auto stop = stops.find(key);
             if (stop == stops.end() || open_dialog) return; // The page is behind a dialog that was opened meanwhile.
-            const auto inside = Input::FocusManager::FindFirstFocusableElement(stop->second).try_as<Control>();
+            auto inside = Input::FocusManager::FindFirstFocusableElement(stop->second).try_as<Control>();
+            // The first item of a breadcrumb is its "…", which can have the focus even while it's hidden because everything fits.
+            if (const auto links = inside.try_as<BreadcrumbBarItem>() ? Media::VisualTreeHelper::GetParent(inside) : nullptr) {
+                for (int index = 0; index < Media::VisualTreeHelper::GetChildrenCount(links) && !Primitives::LayoutInformation::GetLayoutSlot(inside).Width; ++index) {
+                    inside = Media::VisualTreeHelper::GetChild(links, index).as<Control>();
+                }
+            }
             if (const auto control = inside ? inside : stop->second.try_as<Control>()) control.Focus(FocusState::Programmatic);
         });
     }

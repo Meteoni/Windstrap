@@ -28,7 +28,7 @@ def no_dialog(window):
 
 @scenario("several")
 def back_to_the_overview(run):
-    """The mouse's Back button and Alt+Left go from a section's page to the link that opened it, wherever the focus is."""
+    """The mouse's Back button and Alt+Left go from a section's page to the link that opened it, wherever the focus is. So does Enter, because the way back has the focus."""
     app = run.app("several")
     window = app.open_settings("paged")
     title, link, box = window.find("Text", id="ModuleTitle"), window.find("Button", "Group B"), window.find("Edit", "Text B")
@@ -39,8 +39,13 @@ def back_to_the_overview(run):
     link.press()
     box.click(button="back")
     until("the overview, with the focus on the link", returned)
+    link.click()
+    until("the focus on the way back", lambda: crumb.focused)
+    window.keys("enter")
+    until("the overview, with the focus on the link", returned)
     for control in (box, crumb):
         link.press()
+        until("the focus on the way back", lambda: crumb.focused)  # It comes a moment after the page.
         control.focus()
         until(f"the focus on {control!r}", lambda: control.focused)
         window.deliver("alt+left", "the overview, with the focus on the link", returned)
