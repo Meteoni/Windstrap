@@ -516,6 +516,9 @@ def mistakes_in_json_and_yaml(run):
         window.answer(True)
         window.shows(message)
         assert window.dialog() == "Edit settings as YAML"
+        dialog = window.find("Window", "Edit settings as YAML")
+        page, shown = window.find(id="ContentScrollViewer", inside=dialog), lambda: next(element.CurrentBoundingRectangle for element in window.find("Text", inside=dialog).matches() if message in element.CurrentName)
+        until("the whole message inside the dialog", lambda: page.area[1] < shown().top < shown().bottom <= page.area[3])
     window.answer(False)
     equals("the open dialog", window.dialog, None)
     assert untouched()

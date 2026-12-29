@@ -2217,8 +2217,9 @@ void SettingsWindow::edit_yaml(ModulePage& page) {
     });
     TextBlock error = paragraph(L"");
     set_brushes(error, {{L"Foreground", L"SystemFillColorCriticalBrush"}});
+    error.Visibility(Visibility::Collapsed);
+    contents.Children().Append(error); // Above the editor, whose lower end a dialog cuts off in a low window.
     contents.Children().Append(editor);
-    contents.Children().Append(error);
     dialog.Content(contents);
     dialog.PrimaryButtonClick([this, &page, editor, error](auto&&, ContentDialogButtonClickEventArgs const& args) {
         try {
@@ -2229,6 +2230,7 @@ void SettingsWindow::edit_yaml(ModulePage& page) {
             render();
         } catch (const std::exception& failure) {
             error.Text(wide(failure.what()));
+            error.Visibility(Visibility::Visible);
             args.Cancel(true);
         }
     });
