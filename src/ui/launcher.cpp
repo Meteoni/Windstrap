@@ -579,6 +579,8 @@ struct SettingsWindow {
     // Show a dialog. A question about closing the window can take its place, and brings it back if the user stays.
     // Dialogs with an editor keep its unsaved text in page.typed["dialog"] until then.
     fire_and_forget show(ContentDialog dialog, ModulePage* page = nullptr) {
+        bool replaced = false; // Rather than closed by the user, after which it still fades out for a moment.
+        const auto closing_starts = dialog.Closing(auto_revoke, [&](auto&&, auto&&) { replaced = question != nullptr; });
         try {
             do {
                 const auto closed = dialog.ShowAsync();
@@ -588,7 +590,7 @@ struct SettingsWindow {
                 open_dialog = nullptr;
                 if (!question) break;
                 co_await std::exchange(question, nullptr)();
-            } while (!closing);
+            } while (replaced && !closing);
         } catch (const hresult_error&) {} // Another dialog is open.
         if (page) page->typed.erase("dialog");
     }
