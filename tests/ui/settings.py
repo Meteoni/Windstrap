@@ -1,5 +1,7 @@
 """Scenarios for the settings of a module: editors, Apply, resetting to defaults, lists, section pages, and unsaved edits."""
 
+import json
+
 from .apps import MANY
 from .driver import equals, kernel32, runtime, stays, until, user32
 from .scenario import scenario
@@ -206,7 +208,7 @@ def close_with_shortcut_or_message_open(run):
 
 @scenario("editors")
 def format_hints(run):
-    """Finding 9: a color or path setting says when its text isn't one, and still saves it."""
+    """As in Windhawk, a color or path setting tidies its text, or says what it expects and keeps its value."""
     app = run.app("editors")
     window = app.open_settings()
     window.find("Button", "Many").expand()
@@ -214,25 +216,72 @@ def format_hints(run):
     hints = lambda: [text for text in window.texts() if text.startswith("Enter a")]
     until("the list", lambda: items(window) == ["#112233", "#445566"])
     assert hints() == []
-    for name, text, hint in (("Rgb", "red", rgb), ("Rgb", "4090E0", rgb), ("Rgb", "#FF4090E0", rgb), ("Rgb", "#4090e0", None), ("Rgb", "", None),
-                             ("Argb", "#4090E0", argb), ("Argb", "#804090E0", None),
-                             ("File", "a.txt", path), ("File", r"C:\Windows\a.txt", None), ("File", r"\\pc\share", None),
-                             ("Item 2", "blue", rgb), ("Item 2", "#445566", None)):
-        window.find("Edit", name).set(text)
+    # The last one is what is there once the user leaves the setting.
+    for name, text, hint, left in (
+            ("Rgb", "red", rgb, "#4090E0"), ("Rgb", "#FF4090E0", rgb, "#4090E0"), ("Rgb", " 4090e1 ", None, "#4090E1"), ("Rgb", "1a3", None, "#11AA33"),
+            ("Rgb", "#1a3f", rgb, "#11AA33"), ("Rgb", "", None, ""), ("Rgb", "red", rgb, ""),
+            ("Argb", "red", argb, "#FF4090E0"), ("Argb", "#123456", None, "#FF123456"), ("Argb", "123", None, "#FF112233"), ("Argb", "8123", None, "#88112233"),
+            ("Argb", "#804090E0", None, "#804090E0"),
+            ("File", "a.txt", path, ""), ("File", ' "C:/Windows/a.txt" ', None, r"C:\Windows\a.txt"), ("File", r"%TEMP%\a.txt", path, r"C:\Windows\a.txt"),
+            ("File", r"C:\a?.txt", path, r"C:\Windows\a.txt"), ("File", r"C:a.txt", path, r"C:\Windows\a.txt"), ("File", r"\\pc\share", None, r"\\pc\share"),
+            ("Item 2", "blue", rgb, "#445566"), ("Item 2", "abc", None, "#AABBCC"), ("Item 2", "#445566", None, "#445566")):
+        box = window.find("Edit", name)
+        box.focus()
+        box.set(text)
         equals(f"the hint for {name} = {text!r}", hints, [hint] if hint else [])
+        window.find("Edit", "Color").focus()
+        equals(f"what is left of {name} = {text!r}", lambda: box.value, left)
+        equals(f"the hint after leaving {name}", hints, [])
 
-    window.find("Edit", "Argb").set("red")
     window.find("Button", "Choose color", inside=window.find("Group", "Argb")).press()
     window.find("Edit", id="HexTextBox").set("#FF102030")
     equals("the picked color", lambda: window.find("Edit", "Argb").value, "#FF102030")
     equals("the hints", hints, [])
 
-    window.find("Edit", "Rgb").set("red")
-    window.find("Button", id="Apply").press()
-    equals("the saved color", lambda: app.saved("editors")["Rgb"], "red")
-    app.close_settings()
+    box = window.find("Edit", "Rgb")
+    box.focus()
+    box.set("#0a0b0c")
+    box.set("#0a0b0c0")
+    window.find("Button", id="Apply").press()  # Without leaving the box
+    equals("the saved values", lambda: [app.saved("editors")[name] for name in ("Rgb", "File")], ["", r"\\pc\share"])
+
+    # In the text, the same rules apply, but nothing is tidied.
+    yaml = as_text(window)
+    for text, problem in (("Rgb: 4090E0", "Rgb expects a color as #RRGGBB, or nothing"), ("Argb: '#123456'", "Argb expects a color as #AARRGGBB, or nothing"),
+                          ("File: a.txt", "File expects an absolute path, or nothing"), ("Many: ['#112233', blue]", "Many[1] expects a color as #RRGGBB, or nothing")):
+        yaml.set(text)
+        apply(window)
+        window.shows(problem)
+
+
+@scenario("editors")
+def values_from_before_a_format(run):
+    """A color that was saved before the mod asked for one stays until the user changes it, and doesn't keep other settings from being saved."""
+    app = run.app("editors")
     window = app.open_settings()
-    equals("the hint after opening Settings again", hints, [rgb])
+    window.find("Edit", "Color").set("first")
+    apply(window)
+    app.close_settings()
+    file = app.data / "editors/settings.json"
+    stored = json.loads(file.read_text(encoding="utf-8"))
+    stored["values"]["Rgb"] = stored["draft"]["Rgb"] = "red"
+    stored["values"]["Argb"] = stored["draft"]["Argb"] = "#ff4090e0"
+    file.write_text(json.dumps(stored), encoding="utf-8")
+    window = app.open_settings()
+    window.shows("Enter a color as #RRGGBB, or leave it empty")
+    assert status(window) != "Unsaved changes" and window.find("Edit", "Argb").value == "#ff4090e0"
+    box = window.find("Edit", "Rgb")
+    box.focus()
+    box.set("blue")
+    window.find("Edit", "Color").focus()
+    equals("the color from before", lambda: box.value, "red")
+    window.find("Edit", "Color").set("second")
+    apply(window)
+    equals("the saved values", lambda: [app.saved("editors")[name] for name in ("Color", "Rgb", "Argb")], ["second", "red", "#ff4090e0"])
+    yaml = as_text(window)
+    yaml.set(yaml.value.replace("second", "third"))
+    apply(window)
+    equals("the saved values", lambda: [app.saved("editors")[name] for name in ("Color", "Rgb", "Argb")], ["third", "red", "#ff4090e0"])
 
 
 @scenario("editors")

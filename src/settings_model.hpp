@@ -2,6 +2,9 @@
 #pragma once
 #include "common.hpp"
 #include <algorithm>
+#include <cctype>
+#include <cstring>
+#include <optional>
 #include <tuple>
 
 namespace kit {
@@ -49,6 +52,46 @@ inline size_t settings_row_index(const Json& rows, const Json& item, size_t posi
         if (candidate < best) { index = i; best = candidate; }
     }
     return index;
+}
+
+// What a setting that holds a color or a path expects, or nothing for the other formats.
+inline std::string expected_text(const std::string& format) {
+    return format == "colorRgb" ? "a color as #RRGGBB" : format == "colorArgb" ? "a color as #AARRGGBB"
+        : format == "filePath" || format == "folderPath" ? "an absolute path" : "";
+}
+
+// Whether text is a value of such a format. The rules are Windhawk's. Empty text is no color, or no path.
+inline bool fits_format(const std::string& format, const std::string& text) {
+    if (text.empty() || expected_text(format).empty()) return true;
+    if (format.starts_with("color")) {
+        return text.size() == (format == "colorArgb" ? 9 : 7) && text[0] == '#' && text.find_first_not_of("0123456789abcdefABCDEF", 1) == text.npos;
+    }
+    const bool drive = text.size() > 2 && std::isalpha(static_cast<unsigned char>(text[0])) && text[1] == ':' && text[2] == '\\';
+    if (!drive && !(text.size() > 2 && text.starts_with("\\\\"))) return false;
+    return std::none_of(text.begin() + 2, text.end(), [](unsigned char character) { return character < 0x20 || std::strchr("\"*/<>:|?", character); });
+}
+
+// What the user typed for such a setting, tidied as Windhawk does, or nothing if it is no value of the format.
+inline std::optional<std::string> read_format(const std::string& format, std::string text) {
+    text.erase(0, text.find_first_not_of(" \t\r\n"));
+    text.erase(text.find_last_not_of(" \t\r\n") + 1);
+    if (format.starts_with("color")) {
+        if (text.starts_with('#')) text.erase(0, 1);
+        const bool alpha = format == "colorArgb";
+        if (text.size() == 3 || (alpha && text.size() == 4)) { // Each digit stands for two.
+            std::string digits;
+            for (auto digit : text) digits.append(2, digit);
+            text = std::move(digits);
+        }
+        if (alpha && text.size() == 6) text = "FF" + text;
+        for (auto& digit : text) digit = static_cast<char>(std::toupper(static_cast<unsigned char>(digit)));
+        if (!text.empty()) text.insert(0, 1, '#');
+    } else {
+        // "Copy as path" in Explorer adds quotes.
+        if (text.size() > 1 && text.front() == '"' && text.back() == '"') text = text.substr(1, text.size() - 2);
+        std::ranges::replace(text, '/', '\\');
+    }
+    return fits_format(format, text) ? std::optional(std::move(text)) : std::nullopt;
 }
 
 // A mistake in settings that were written as text.

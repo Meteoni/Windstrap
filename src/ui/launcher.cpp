@@ -25,7 +25,7 @@
 
 namespace kit {
 std::string settings_as_yaml(const Json&, unsigned depth = 0);
-Json settings_from_yaml(std::string_view, const Json&);
+Json settings_from_yaml(std::string_view, const Json&, const Json& accepted = {});
 }
 
 namespace kit::ui {
@@ -1470,9 +1470,10 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
         // Digit-only editors need a little more space above their visible text.
         constexpr Thickness numeric_padding{8, 5.5, 8, 4.5};
         auto string_value = [&]() { return value.is_string() ? value.get<std::string>() : std::string{}; };
-        // Say below the controls when the text isn't what the format asks for, as Windhawk does. It is still saved.
-        auto add_hint = [](const Grid& controls, const TextBox& box, std::wstring_view expected, auto valid) {
-            auto hint = paragraph(expected);
+        // As in Windhawk, a color or a path is tidied while the user types it. With other text, the setting keeps the value from before,
+        // and the box shows that again once the user leaves it.
+        auto hold_format = [&page, &value, commit, format](const Grid& controls, const TextBox& box) {
+            auto hint = paragraph(L"Enter " + wide(expected_text(format)) + L", or leave it empty");
             hint.FontSize(13);
             hint.Margin({0, 4, 0, 0});
             set_brushes(hint, {{L"Foreground", L"SystemFillColorCautionBrush"}});
@@ -1484,12 +1485,29 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
             Grid::SetRow(hint, 1);
             Grid::SetColumnSpan(hint, 2);
             controls.Children().Append(hint);
-            auto check = [hint, valid](const TextBox& box) {
+            auto before = std::make_shared<Json>(value);
+            auto current = [&value] { return value.is_string() ? value.get<std::string>() : std::string{}; };
+            auto read = [&value, commit, format, hint, before, current](const TextBox& box) {
                 const auto written = text(box.Text());
-                hint.Visibility(written.empty() || valid(written) ? Visibility::Collapsed : Visibility::Visible);
+                bool fits = fits_format(format, written);
+                if (written != current()) {
+                    const auto tidied = read_format(format, written);
+                    fits = tidied.has_value();
+                    if (box.FocusState() == FocusState::Unfocused) *before = value;
+                    commit(tidied ? Json(*tidied) : *before);
+                }
+                hint.Visibility(fits ? Visibility::Collapsed : Visibility::Visible);
             };
-            check(box);
-            box.TextChanged([check](auto const& sender, auto&&) { check(sender.template as<TextBox>()); });
+            read(box);
+            auto usable = [&page, edition = page.edition] { return page.edition == edition; }; // Else, the value has moved.
+            box.TextChanged([read, usable](auto const& sender, auto&&) { if (usable()) read(sender.template as<TextBox>()); });
+            box.GotFocus([&value, before, usable](auto&&, auto&&) { if (usable()) *before = value; });
+            box.LostFocus([read, usable, current](auto const& sender, auto&&) {
+                if (!usable()) return;
+                const auto control = sender.template as<TextBox>();
+                read(control); // Its last change may not have been told yet.
+                if (text(control.Text()) != current()) control.Text(label(current()));
+            });
         };
         if (defaults.is_boolean()) {
             ToggleSwitch control;
@@ -1639,7 +1657,6 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
             TextBox hex_value;
             hex_value.Padding(numeric_padding);
             hex_value.Text(label(string_value()));
-            hex_value.TextChanged([commit](auto sender, auto&&) { commit(text(sender.template as<TextBox>().Text())); });
             set_accessible_name(hex_value, title);
             DropDownButton control;
             control.Padding({5, 5, 9, 5});
@@ -1661,15 +1678,11 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
             flyout.Content(picker);
             control.Flyout(flyout);
             auto setting_picker_value = std::make_shared<bool>(false);
-            auto is_hex = [digits = format == "colorArgb" ? 8u : 6u](const std::string& hex) {
-                return hex.size() == digits && hex.find_first_not_of("0123456789aAbBcCdDeEfF") == hex.npos;
-            };
-            auto color_in = [is_hex](const TextBox& box) -> std::optional<Windows::UI::Color> {
-                auto written = text(box.Text());
-                auto hex = written.starts_with('#') ? written.substr(1) : written;
-                if (!is_hex(hex)) return {};
-                auto rgba = std::stoul(hex, nullptr, 16);
-                return Windows::UI::Color{static_cast<uint8_t>(hex.size() == 8 ? rgba >> 24 : 255), static_cast<uint8_t>(rgba >> 16),
+            auto color_in = [format](const TextBox& box) -> std::optional<Windows::UI::Color> {
+                const auto hex = read_format(format, text(box.Text()));
+                if (!hex || hex->empty()) return {};
+                auto rgba = std::stoul(hex->substr(1), nullptr, 16);
+                return Windows::UI::Color{static_cast<uint8_t>(format == "colorArgb" ? rgba >> 24 : 255), static_cast<uint8_t>(rgba >> 16),
                     static_cast<uint8_t>(rgba >> 8), static_cast<uint8_t>(rgba)};
             };
             auto show_color = [swatch, color_in](const TextBox& box) {
@@ -1702,8 +1715,7 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
             controls.Children().Append(control);
             Grid::SetColumn(hex_value, 1);
             controls.Children().Append(hex_value);
-            add_hint(controls, hex_value, format == "colorArgb" ? L"Enter a color as #AARRGGBB, or leave it empty" : L"Enter a color as #RRGGBB, or leave it empty",
-                [is_hex](const std::string& written) { return written.starts_with('#') && is_hex(written.substr(1)); });
+            hold_format(controls, hex_value);
             editor = controls;
         } else if (format == "fontFamily") {
             AutoSuggestBox control;
@@ -1737,7 +1749,6 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
         } else {
             TextBox control;
             control.Text(label(string_value()));
-            control.TextChanged([commit](auto sender, auto&&) { commit(text(sender.template as<TextBox>().Text())); });
             if (format == "filePath" || format == "folderPath") {
                 Grid controls;
                 ColumnDefinition path, browse;
@@ -1754,10 +1765,13 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
                 controls.Children().Append(control);
                 Grid::SetColumn(choose, 1);
                 controls.Children().Append(choose);
-                add_hint(controls, control, L"Enter an absolute path, or leave it empty", [](const std::string& written) { return fs::path(wide(written)).is_absolute(); });
+                hold_format(controls, control);
                 set_accessible_name(control, title);
                 editor = controls;
-            } else editor = control;
+            } else {
+                control.TextChanged([commit](auto sender, auto&&) { commit(text(sender.template as<TextBox>().Text())); });
+                editor = control;
+            }
         }
         set_accessible_name(editor, title);
         Grid row;
@@ -2540,7 +2554,10 @@ bool SettingsWindow::read_texts(bool open_mistake) {
         std::optional<size_t> line;
         try {
             auto source = utf8(typed->second);
-            page.replace_draft(merge_defaults(page.defaults, settings_from_yaml(source, page.schema), true));
+            Json accepted = Json::array({Json::object(), Json::object()});
+            flatten_values(page.committed, accepted[0]);
+            flatten_values(page.defaults, accepted[1]);
+            page.replace_draft(merge_defaults(page.defaults, settings_from_yaml(source, page.schema, accepted), true));
             page.yaml_text = std::move(source);
             page.typed.erase(typed);
             page.notice.clear();

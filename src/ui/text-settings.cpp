@@ -42,8 +42,9 @@ std::string settings_as_yaml(const Json& value, unsigned depth) {
     return output;
 }
 
-// Parse settings with the same declaration-based types used by the form.
-Json settings_from_yaml(std::string_view source, const Json& schema) {
+// Parse settings with the same declaration-based types used by the form. Colors and paths are only checked if there are `accepted` values,
+// a list of flat settings. As in Windhawk, what a setting has there is fine, such as a value from before the mod asked for a color.
+Json settings_from_yaml(std::string_view source, const Json& schema, const Json& accepted) {
     if (source.size() > 4 * 1024 * 1024) throw std::runtime_error("Settings text exceeds 4 MiB");
     yaml_parser_t parser{};
     if (!yaml_parser_initialize(&parser)) throw std::bad_alloc();
@@ -152,6 +153,11 @@ Json settings_from_yaml(std::string_view source, const Json& schema) {
                 return invalid("a number within its declared range");
             }
             return decimal ? Json(text) : Json(static_cast<int>(numeric));
+        }
+        const auto format = declaration.value("format", "");
+        if (!accepted.empty() && !declaration.contains("options") && !declaration.value("dynamicSelect", false) && !fits_format(format, text)
+            && std::ranges::none_of(accepted, [&](const Json& flat) { return flat.contains(path) && flat[path] == text; })) {
+            return invalid(expected_text(format) + ", or nothing");
         }
         return text;
     };
