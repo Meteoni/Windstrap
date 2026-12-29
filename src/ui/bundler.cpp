@@ -99,7 +99,9 @@ struct BundlerWindow {
         int argc;
         auto args = CommandLineToArgvW(GetCommandLineW(), &argc);
         if (args && argc == 2) project_path = fs::absolute(args[1]);
-        else if (auto last = window_layout.values.value("profile", ""); fs::is_regular_file(data / wide(last))) project_path = data / wide(last);
+        else if (const auto last = window_layout.values.find("profile"); last != window_layout.values.end() && last->is_string()) {
+            if (const auto file = data / wide(last->get<std::string>()); fs::is_regular_file(file)) project_path = file;
+        }
         if (args) LocalFree(args);
         std::error_code read_only;
         fs::create_directories(project_path.parent_path(), read_only);
