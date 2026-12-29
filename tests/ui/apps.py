@@ -6,6 +6,7 @@ from .driver import ROOT
 
 FIXTURES = ROOT / "tests" / "fixtures"
 TARGET = "windstrap-ui-target.exe"  # A program that only the test starts.
+SYMBOL_TARGET = "windstrap-symbol-target.exe"
 MENU = {"leftClick": "settings", "rightClick": "menu", "items": [{"action": "settings"}, {"action": "quit"}]}
 
 
@@ -242,4 +243,13 @@ def icons(folder):
             "tray": MENU | {"icon": "fallback", "menus": {"tray-menu": added}}}
 
 
-APPS = {recipe.__name__: recipe for recipe in (editors, several, forms, talk, states, icons)}
+def symbols(folder):
+    """Two modules that load symbols from the test's own server, each inside a program of its own, and one that needs none."""
+    probe = (FIXTURES / "symbol-probe.wh.cpp").read_text(encoding="utf-8")
+    other = folder / "symbol-other.wh.cpp"
+    other.write_text(probe.replace("symbol-probe", "symbol-other").replace("Symbol Probe", "Symbol Other").replace(SYMBOL_TARGET, TARGET), encoding="utf-8")
+    return {"name": "Symbols", "modules": [{"source": str(FIXTURES / "symbol-probe.wh.cpp")}, {"source": str(other)}, {"source": str(mod(folder, "plain", "Plain"))}],
+            "tray": MENU}
+
+
+APPS = {recipe.__name__: recipe for recipe in (editors, several, forms, talk, states, icons, symbols)}

@@ -1,14 +1,18 @@
 """Scenarios for Home, the sidebar, the tray menu, and the progress window."""
 
+import contextlib
+import http.server
 import json
 import os
 import pathlib
 import stat
 import subprocess
+import sys
+import threading
 import time
 
-from .apps import TARGET
-from .driver import C, CLOSE, LEFT_CLICK, RIGHT_CLICK, TRAY_MESSAGE, equals, kernel32, picture, runtime, send, stays, until, user32, write_picture
+from .apps import SYMBOL_TARGET, TARGET
+from .driver import C, CLOSE, LEFT_CLICK, RIGHT_CLICK, TRAY_MESSAGE, W, Window, equals, kernel32, picture, runtime, send, stays, until, user32, write_picture
 from .scenario import scenario
 
 CMD = pathlib.Path(os.environ["SystemRoot"]) / "System32/cmd.exe"
@@ -651,3 +655,221 @@ def icon_and_menu_of_a_module(run):
     until("the app's icon", app.has_icon)
     assert app.tray_menu("Quit") == ["Settings", "Quit"]
     until("the end of every process", lambda: not run.processes.running(), 15)
+
+
+class SymbolServer(http.server.ThreadingHTTPServer):
+    """Sends a file slowly until finish() is called, and then gives up. With slow = False it says at once that it has none."""
+    slow, requests = True, 0
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            server = self.server
+            if not self.path.endswith(".pdb"):
+                return self.send_error(404)
+            server.requests += 1
+            if not server.slow:
+                return self.send_error(404)
+            self.send_response(200)
+            self.send_header("Content-Length", "1000000")
+            self.end_headers()
+            finished = server.finished
+            with contextlib.suppress(OSError):  # The mod was turned off.
+                for step in range(900):
+                    self.wfile.write(bytes(10000 if step < 60 else 100))
+                    if finished.wait(0.1):
+                        break
+
+        def log_message(self, *_):
+            pass
+
+    def __init__(self):
+        super().__init__(("127.0.0.1", 0), self.Handler)
+        self.finished = threading.Event()
+
+    def finish(self):
+        self.finished.set()
+        self.finished = threading.Event()
+
+    def settings(self, required):
+        """The saved settings of a module that uses this server."""
+        values = {"Server": f"http://127.0.0.1:{self.server_port}", "Required": int(required)}
+        return {"version": 1, "values": values, "draft": values, "yaml": ""}
+
+
+@contextlib.contextmanager
+def symbol_server():
+    server = SymbolServer()
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield server
+    finally:
+        server.finish()
+        server.shutdown()
+        server.server_close()
+
+
+def activity():
+    """What Windows says about the user: 1 is away, 2 and 3 are busy with something that fills the screen."""
+    state = C.c_int()
+    C.windll.shell32.SHQueryUserNotificationState(C.byref(state))
+    return state.value
+
+
+def window_of(handle):
+    owner = W.DWORD()
+    user32.GetWindowThreadProcessId(handle, C.byref(owner))
+    return Window(owner.value, handle)
+
+
+def progress(app, limit=8):
+    """The progress window, once it is there."""
+    assert activity() not in (1, 2, 3), "Someone's program fills the screen, or nobody is signed in, so the app doesn't show this window"
+    return window_of(until("the progress window", app.progress_window, limit)[0])
+
+
+PROBE, OTHER = "Symbol Probe Test", "Symbol Other Test"
+OFF = {"symbol-other/preferences.json": {"enabled": False}}
+
+
+@scenario("symbols")
+def progress_of_a_long_download(run):
+    """A long download shows a small window in the corner. Settings takes its place while it is open. At the end it says so and closes itself."""
+    with symbol_server() as server:
+        programs = [run.program(CMD, SYMBOL_TARGET), run.program(CMD, TARGET)]
+        before = user32.GetForegroundWindow()
+        app = run.app("symbols", files={f"{id}/settings.json": server.settings(False) for id in ("symbol-probe", "symbol-other")})
+        until("the downloads", lambda: server.requests)
+        assert not app.progress_window(), "It came at once"
+        window = progress(app)
+        window.shows("Loading symbols")
+        # The engine loads them for one module at a time, in any order.
+        until("a bar that grows", lambda: any(bar.exists and bar.value > 0 for bar in (window.find("ProgressBar", name) for name in (PROBE, OTHER))), 10)
+        window.shows("Waiting for symbols")
+        assert {PROBE, OTHER} <= set(window.texts()) and len(window.find("ProgressBar").matches()) == 2
+        assert "Plain" not in window.texts() and not window.in_front and user32.GetForegroundWindow() == before, "It took the focus"
+        assert not window.find("Button", f"Restart {PROBE}").exists
+        place, free, taskbar = W.RECT(), W.RECT(), W.RECT()
+        user32.GetWindowRect(C.c_void_p(window.handle), C.byref(place))
+        user32.SystemParametersInfoW(0x30, 0, C.byref(free), 0)
+        user32.GetWindowRect(C.c_void_p(user32.FindWindowExW(None, None, "Shell_TrayWnd", None)), C.byref(taskbar))
+        bottom = min(free.bottom, user32.GetSystemMetrics(1) - (taskbar.bottom - taskbar.top))  # The taskbar can be hidden until it is needed.
+        assert 0 < free.right - place.right < 40 and 0 < bottom - place.bottom < 40, (place.right, place.bottom, free.right, bottom)
+
+        busy = next(name for name in (PROBE, OTHER) if window.find("ProgressBar", name).exists)
+        window.find("Button", "Open settings").press()
+        settings = app.open_settings()
+        until("no progress window", lambda: not app.progress_window())
+        shown = status(settings, busy)
+        ring = settings.find("ProgressBar", inside=settings.find(id="Footer")) if settings.find(id="Footer").exists else settings.find("ProgressBar")
+
+        def follows():
+            text = shown()
+            return "symbols" in text and "%" in text and ring.value == float(text.split("%")[0].split()[-1].strip("(")) > 0
+        until("a ring that follows the percentage", follows, 10)
+        settings.close()
+        until("Settings closed", lambda: not settings.open)
+        window = progress(app)
+        window.shows("Loading symbols")
+
+        server.slow = False
+        server.finish()
+        window.shows("Everything is loaded", 10)
+        began = time.monotonic()
+        until("the window closes itself", lambda: not app.progress_window())
+        assert 1 < time.monotonic() - began < 4
+        assert app.reported() >= {"symbol-probe", "symbol-other"} and all(program.poll() is None for program in programs)
+
+
+@scenario("symbols")
+def close_the_progress_window(run):
+    """Close keeps the window away for this download, which goes on. A short download shows no window at all."""
+    with symbol_server() as server:
+        program = run.program(CMD, SYMBOL_TARGET)
+        app = run.app("symbols", files=OFF | {"symbol-probe/settings.json": server.settings(False)})
+        window = progress(app)
+        window.find("Button", "Close").press()
+        until("no progress window", lambda: not app.progress_window())
+        stays("the window stays away", lambda: not app.progress_window(), 3)
+        assert "symbol-probe" not in app.reported() and server.requests == 1
+        server.finish()
+        until("the module in its program", lambda: "symbol-probe" in app.reported(), 10)
+        stays("the window stays away", lambda: not app.progress_window(), 1)
+
+        server.slow = False
+        assert app.ask(runtime.RESTART, "symbol-probe") == 1
+        until("another try", lambda: server.requests > 1, 10)
+        until("the module in its program", lambda: "symbol-probe" in app.reported() and app.state("symbol-probe") == "running", 10)
+        stays("no window", lambda: not app.progress_window(), 2.5)
+        assert program.poll() is None
+
+
+@scenario("symbols")
+def failed_download(run):
+    """If a module can't load without its symbols, the window says why and stays. Restart tries again, also after the host didn't answer."""
+    failed, reason = "Not everything could be loaded", f"Couldn't load into {SYMBOL_TARGET}"
+    with symbol_server() as server:
+        program = run.program(CMD, SYMBOL_TARGET)
+        app = run.app("symbols", files=OFF | {"symbol-probe/settings.json": server.settings(True)})
+        window = progress(app)
+        server.finish()
+        window.shows(failed, 10)
+        window.shows(reason)
+        stays("the window", lambda: window.open and failed in window.texts(), 3)
+        window.find("Button", "Open settings").press()
+        until("Settings", app.settings_window, 15)
+        settings = window_of(app.settings_window()[0])
+        equals("the module that failed", lambda: settings.find("Text", id="ModuleTitle").name, PROBE)
+        equals("the status", lambda: settings.find("Text", id="Status").name, reason)
+        until("no progress window", lambda: not app.progress_window())
+        go(settings, "Home")
+        settings.shows(reason)
+        settings.close()
+        until("Settings closed", lambda: not settings.open)
+
+        assert app.ask(runtime.RESTART, "symbol-probe") == 1
+        window = progress(app, 12)
+        # The window can see the failure before the host reports it, and must not say that everything is loaded.
+        with app.hanging():
+            server.finish()
+            window.shows(reason, 10)
+            stays("the title fits", lambda: window.open and failed in window.texts(), 2.5)
+        window.shows(failed, 10)
+        restart = window.find("Button", f"Restart {PROBE}")
+        with app.hanging():
+            restart.press()
+            window.shows("Could not restart the module.")
+        tries = server.requests
+        restart.press()
+        until("another try", lambda: server.requests > tries, 10)
+        window.shows("Loading symbols")
+        until("no message", lambda: "Could not restart the module." not in window.texts() and not restart.exists)
+        server.finish()
+        window.shows(failed, 10)
+
+        app.apply("symbol-probe", Required=0)
+        server.slow = False
+        restart.press()
+        until("the module in its program", lambda: "symbol-probe" in app.reported() and app.state("symbol-probe") == "running", 10)
+        until("the window closes itself", lambda: not app.progress_window(), 8)
+        assert program.poll() is None
+
+
+@scenario("symbols")
+def progress_behind_a_full_screen(run):
+    """If the app started with Windows, the progress window waits until no program fills the screen."""
+    with symbol_server() as server:
+        program = run.program(CMD, SYMBOL_TARGET)
+        assert activity() not in (1, 2, 3), "Another program fills the screen"
+        cover = subprocess.Popen([sys._base_executable, "-c", "import tkinter; window = tkinter.Tk(); window.attributes('-fullscreen', True); window.mainloop()"])
+        handle = until("a window that fills the screen", lambda: [found for found in runtime.windows(cover.pid, "TkTopLevel") if user32.IsWindowVisible(C.c_void_p(found))], 15)[0]
+        Window(cover.pid, handle).front()
+        until("Windows to notice it", lambda: activity() in (2, 3), 10)
+        app = run.app("symbols", "-tray-only", files=OFF | {"symbol-probe/settings.json": server.settings(False)})
+        until("the download", lambda: server.requests, 10)
+        stays("no window", lambda: not app.progress_window(), 4)
+        assert "symbol-probe" not in app.reported()
+        cover.kill()
+        cover.wait(5)
+        until("an uncovered screen", lambda: activity() not in (1, 2, 3), 10)
+        progress(app).shows("Loading symbols")
+        assert program.poll() is None
