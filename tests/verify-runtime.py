@@ -665,8 +665,8 @@ class TimingApp(App):
         """What is saved, reported, and told to the engine, and which halves of the module really run."""
         report, preferences = self.read(module, "controller.json"), self.data / module / "preferences.json"
         saved = not preferences.exists() or json.loads(preferences.read_text(encoding="utf-8")).get("enabled", True)
-        ini = (self.data / "engine/Mods" / f"{module}.ini").read_text(encoding="utf-16")
-        return {"saved": saved, "reported": report["state"], "detail": report["detail"], "told": "Disabled=0" in ini,
+        ini = self.data / "engine/Mods" / f"{module}.ini"  # A module that couldn't be installed has none.
+        return {"saved": saved, "reported": report["state"], "detail": report["detail"], "told": ini.exists() and "Disabled=0" in ini.read_text(encoding="utf-16"),
                 "inside": self.enters(module), "own": bool(report["pid"])}
 
     def runs(self, module):
@@ -838,6 +838,35 @@ def timing_damaged_options(app):
     app.wait("starting over", app.runs, INJECTED)
     assert preferences.with_name("preferences-damaged.json").read_text() == damaged
     passed("a module with damaged options stays out of programs while starting over fails")
+
+
+def timing_library_in_use(app):
+    """An antivirus can have a new DLL open for a moment, or for longer than the app waits."""
+    app.quit()
+    installed = {module: next((app.data / "engine/Mods/64").glob(f"{module}_*.dll")) for module in (INJECTED, TOOL, HYBRID)}
+    for library in installed.values():
+        until("the DLL unloaded", lambda: library.write_bytes(b"damaged"))
+    with app.held(*installed.values()):
+        starting = threading.Thread(target=app.start_again)
+        starting.start()
+        time.sleep(1)
+    starting.join()
+    for module in installed:
+        app.wait("running once its DLL is free", app.runs, module)
+    app.quit()
+    blocked = [library.with_name(f"{library.name}.tmp") for library in installed.values()]
+    for library, file in zip(installed.values(), blocked):
+        until("the DLL unloaded", lambda: library.write_bytes(b"damaged"))
+        library.unlink()
+        file.write_bytes(b"")
+    with app.held(*blocked, share=0):
+        app.start_again()
+        for module in installed:
+            until("a module that can't be installed", lambda: app.state(module) == "stopped" and app.read(module, "controller.json")["detail"])
+    for module in installed:
+        assert app.ask_until_answered(RESTART, module) == (1, 0)
+        app.wait("running after Restart", app.runs, module)
+    passed("modules whose new DLL was in use run once it is free, at the latest after Restart")
 
 
 def timing_group(app):

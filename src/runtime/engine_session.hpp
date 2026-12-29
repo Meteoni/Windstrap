@@ -127,7 +127,11 @@ public:
                 auto temporary = destination;
                 temporary += L".tmp";
                 fs::copy_file(source / from, temporary, fs::copy_options::overwrite_existing);
-                fs::rename(temporary, destination);
+                for (int attempt = 0; !MoveFileExW(temporary.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING); ++attempt) {
+                    DWORD error = GetLastError();
+                    if (attempt == 40 || (error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED)) win_error("Install the module", error);
+                    Sleep(50); // An antivirus may be reading the new file.
+                }
             };
             copy(wide(id) + L".dll", target.library);
             // Mods find the DLLs they bring beside them, as in Windhawk.

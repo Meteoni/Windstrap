@@ -28,6 +28,7 @@ struct TrayHost {
         bool active = false;   // Whether the engine was last told to load it.
         bool symbols = false, failed = false; // It is loading symbols, or it couldn't load after that.
         std::string problem;   // Why it could not be installed.
+        Json definition;       // What to install when it is started again after that.
         std::string refused;   // Why the engine could not be told about its last change.
         Json preferences = Json::object(); // Only this program changes them, so it reads them once.
         bool unreadable = false; // They can't be read, so nobody knows whether and where the module may run.
@@ -201,10 +202,8 @@ struct TrayHost {
                 }
             } catch (const std::exception&) {} // Leave a damaged snapshot available for repair in Settings.
             module.own_menu = definition.value("trayMenu", false) && (shown_icon != "always" || !added_items(module).empty());
-            if (engine) try {
-                module.target = engine->install(app / L"modules", definition);
-                engine_files.merge(std::set(module.target.files));
-            } catch (const std::exception& failure) { module.problem = failure.what(); }
+            if (engine) install(module, definition);
+            engine_files.merge(std::set(module.target.files));
             if (engine && module.own_process) try { engine->adopt_storage(module.id, module.state); }
             catch (const std::exception& failure) { module.log_error(failure.what()); } // The mod starts without its earlier data.
         }
@@ -225,6 +224,16 @@ struct TrayHost {
             DispatchMessageW(&event);
         }
         return 0;
+    }
+
+    void install(Module& module, Json definition) {
+        try {
+            module.target = engine->install(app / L"modules", definition);
+            module.problem.clear();
+        } catch (const std::exception& failure) {
+            module.problem = failure.what();
+            module.definition = std::move(definition);
+        }
     }
 
     Json load_host_state() const {
@@ -525,6 +534,7 @@ struct TrayHost {
             return;
         }
         module.stopping = false;
+        if (!module.problem.empty()) install(module, module.definition);
         if (!module.own_process) { apply_engine({}, &module); return; }
         try { apply_engine({}, &module); }
         catch (const std::exception&) { return; } // Already reported.
@@ -587,7 +597,7 @@ struct TrayHost {
     void stop(Module& module, bool restart) {
         if (restart && (!module.enabled || module.unreadable)) return;
         if (!module.process) {
-            if (restart && !module.injected) { start(module); return; }
+            if (restart && (!module.injected || !module.problem.empty())) { start(module); return; }
             // Unload first. The timer loads the module again once its hooks are gone.
             module.stopping = restart;
             if (restart) SetTimer(window, module.index + 1, 1500, nullptr);
