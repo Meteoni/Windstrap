@@ -866,6 +866,20 @@ def timing_lost_report(app):
     passed("a report that couldn't be saved arrives later")
 
 
+def timing_needless_reports(app):
+    """Saving a report waits for the disk, so one change mustn't save those of all modules again."""
+    saved = lambda: {module: (app.data / module / "controller.json").stat().st_mtime_ns for module in (HYBRID, TOOL, INJECTED, OTHER)}
+    before = saved()
+    assert app.apply(INJECTED, Answer=3) == 5 and app.ask(LOGGING, f"{TOOL} mod") == 1 and app.ask(LOGGING, f"{TOOL} off") == 1
+    assert saved() == before, "Reports were saved again although nothing in them changed"
+    assert app.ask(DISABLE, OTHER) == 1
+    app.wait("off", app.rests, OTHER)
+    assert {module for module, time in saved().items() if time != before[module]} == {OTHER}
+    assert app.ask(ENABLE, OTHER) == 1
+    app.wait("on again", app.runs, OTHER)
+    passed("a change of one module saves only its own report")
+
+
 def timing_locked_options(app):
     assert app.ask(LOGGING, f"{INJECTED} mod") == 1
     app.quit()

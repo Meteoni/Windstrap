@@ -47,8 +47,8 @@ struct TrayHost {
         Json reported;           // The last report.
         bool unsaved = false;    // It could not be saved.
         void report(std::string_view status, std::string_view detail = {}) {
-            reported = {{"state", status}, {"pid", pid}, {"enabled", enabled}, {"detail", detail}};
-            save_report();
+            const auto earlier = std::exchange(reported, {{"state", status}, {"pid", pid}, {"enabled", enabled}, {"detail", detail}});
+            if (reported != earlier) save_report(); // Each file waits for the disk.
         }
         void save_report() {
             // This is only what Settings shows, so go on without it and try again later, for example when the file is in use.
