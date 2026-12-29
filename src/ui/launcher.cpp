@@ -916,6 +916,7 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
                     if (!direction) value.erase(value.begin() + index);
                     else std::swap(value[index], value[direction < 0 ? index - 1 : index + 1]);
                     ++page.edition;
+                    page.notice.clear();
                     page.yaml_text.clear();
                     render();
                 });
@@ -936,7 +937,7 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
             render();
         }));
         list_actions.Children().Append(button(L"Clear list", [this, &page, &value] {
-            value = Json::array(); ++page.edition; page.yaml_text.clear(); render();
+            value = Json::array(); ++page.edition; page.notice.clear(); page.yaml_text.clear(); render();
         }));
         if (!preview) list.Children().Append(list_actions);
         element = grouping(page, path, title, list, true, false);
@@ -1399,7 +1400,7 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
         MenuFlyout reset_menu;
         MenuFlyoutItem reset;
         reset.Text(L"Restore default");
-        reset.Click([this, &page, &value, defaults](auto&&, auto&&) { value = defaults; page.yaml_text.clear(); render(); });
+        reset.Click([this, &page, &value, defaults](auto&&, auto&&) { value = defaults; page.notice.clear(); page.yaml_text.clear(); render(); });
         reset_menu.Items().Append(reset);
         if (!preview) row.ContextFlyout(reset_menu);
         if (level == Level::nested) element = row;
