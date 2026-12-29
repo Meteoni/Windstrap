@@ -1442,6 +1442,14 @@ struct BundlerWindow {
         StackPanel fields;
         fields.Spacing(6);
         body.Children().Append(fields);
+        // A disabled ToggleSwitch keeps the outline of the theme that it was made in, which can't be seen in the other one.
+        fields.ActualThemeChanged([this, module](auto const& sender, auto&&) {
+            view.DispatcherQueue().TryEnqueue([this, module, fields = sender.template as<StackPanel>()] {
+                if (!fields.IsLoaded()) return;
+                fields.Children().Clear();
+                preview = preview_settings(fields, module);
+            });
+        });
         try { preview = preview_settings(fields, std::move(module)); }
         catch (const std::exception& error) { problem(wide(error.what())); }
     }
