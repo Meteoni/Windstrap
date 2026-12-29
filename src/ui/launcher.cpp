@@ -226,7 +226,9 @@ struct SettingsWindow {
     ContentDialog open_dialog{nullptr};
     std::function<Windows::Foundation::IAsyncAction()> question; // What to ask in place of the open dialog.
     bool remember_pane = false;
-    Microsoft::UI::Dispatching::DispatcherQueueTimer timer{nullptr};
+    Microsoft::UI::Dispatching::DispatcherQueueTimer timer{nullptr}, second_click{nullptr};
+    POINT opened_at{};
+    ULONGLONG pressed_at = 0; // With a mouse button, a pen, or a finger.
 
     SettingsWindow() : window(), catalog(load_json(root / L"resources/app-catalog.json")) {
         if (catalog.value("version", 0) != 1 || catalog.at("modules").empty()) throw std::runtime_error("Invalid app catalog");
@@ -437,7 +439,14 @@ struct SettingsWindow {
         view.KeyboardAcceleratorPlacementMode(Input::KeyboardAcceleratorPlacementMode::Hidden);
         view.KeyboardAccelerators().Append(back);
         view.AddHandler(UIElement::PointerPressedEvent(), box_value(Input::PointerEventHandler([this](auto&&, Input::PointerRoutedEventArgs const& event) {
+            pressed_at = GetTickCount64();
             if (event.GetCurrentPoint(view).Properties().IsXButton1Pressed()) event.Handled(go_back());
+        })), true);
+        view.AddHandler(UIElement::PointerMovedEvent(), box_value(Input::PointerEventHandler([this](auto&&, auto&&) {
+            POINT now;
+            if (GetCursorPos(&now) && (std::abs(now.x - opened_at.x) > GetSystemMetrics(SM_CXDOUBLECLK) / 2 || std::abs(now.y - opened_at.y) > GetSystemMetrics(SM_CYDOUBLECLK) / 2)) {
+                named<UIElement>(view, L"FieldsArea").IsHitTestVisible(true);
+            }
         })), true);
         named<Button>(view, L"Restore").Click([this](auto&&, auto&&) {
             for (auto index : entries[*current].modules) {
@@ -642,6 +651,18 @@ struct SettingsWindow {
     void clear_search() {
         query.clear();
         named<AutoSuggestBox>(view, L"Search").Text(L"");
+    }
+    // The second click of a double click would use what the first one opened. A click in another place counts.
+    void ignore_second_click() {
+        if (GetTickCount64() - pressed_at > GetDoubleClickTime() || !GetCursorPos(&opened_at)) return;
+        named<UIElement>(view, L"FieldsArea").IsHitTestVisible(false);
+        if (!second_click) {
+            second_click = view.DispatcherQueue().CreateTimer();
+            second_click.IsRepeating(false);
+            second_click.Tick([this](auto&&, auto&&) { named<UIElement>(view, L"FieldsArea").IsHitTestVisible(true); });
+        }
+        second_click.Interval(std::chrono::milliseconds(GetDoubleClickTime()));
+        second_click.Start();
     }
     void open_section(size_t module, const std::string& path) {
         const auto scroll = named<ScrollViewer>(view, L"SettingsScroll");
@@ -1640,7 +1661,7 @@ void SettingsWindow::render_home(StackPanel panel) {
         auto footer = columns({GridUnitType::Star, GridUnitType::Auto});
         footer.ColumnSpacing(9);
         footer.Margin({0, 8, 0, 0});
-        auto open = button(L"Settings", [this, index] { go_to(index); });
+        auto open = button(L"Settings", [this, index] { go_to(index); ignore_second_click(); });
         set_accessible_name(open, L"Open " + wide(entry.name));
         enabled.Margin({0, 0, -4, 0});
         Grid::SetColumn(enabled, 1);
@@ -2020,7 +2041,7 @@ Button SettingsWindow::section_link(ModulePage& page, SettingsSection& item) {
     Grid::SetColumn(unsaved, 1);
     Grid::SetColumn(chevron, 2);
     for (UIElement part : {UIElement(texts), UIElement(unsaved), UIElement(chevron)}) row.Children().Append(part);
-    auto link = button(L"", [this, module = static_cast<size_t>(&page - pages.data()), path = item.path] { open_section(module, path); });
+    auto link = button(L"", [this, module = static_cast<size_t>(&page - pages.data()), path = item.path] { open_section(module, path); ignore_second_click(); });
     link.Content(row);
     set_brushes(link, {{L"Background", L"CardBackgroundFillColorDefaultBrush"}, {L"BorderBrush", L"CardStrokeColorDefaultBrush"}});
     link.CornerRadius({7, 7, 7, 7});
