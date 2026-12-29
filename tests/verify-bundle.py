@@ -42,9 +42,6 @@ def build(kit, artifacts, project, expected_failure=None):
     return pathlib.Path(project["output"])
 
 
-
-
-
 def verify_source_encoding(kit, artifacts, example, fixture):
     cli = kit / "app" / "Bundle.exe"
     source_bytes = fixture.read_bytes()
@@ -186,6 +183,8 @@ def verify_combined(kit, artifacts):
         ({"icon": str(picture)}, "Could not convert the app icon"),
         ({"modules": [{**with_icon[0], "icon": str(unsupported)}, *with_icon[1:]]}, "Icons must be SVG, PNG, or ICO files"),
         ({"output": str(artifacts)}, "This folder already has other files"),
+        ({"output": str(artifacts / "long".ljust(220 - len(str(artifacts)), "-"))}, "with a shorter path"),
+        ({"output": str(artifacts / "100% mine" / "app")}, "with % in its name"),
         ({"compiler": str(artifacts)}, "compiler was not found"),
         ({"compiler": str(pathlib.Path(sys.executable))}, "compiler was not found"),
     ):
@@ -280,6 +279,11 @@ def main():
     assert (bundle / "Settings Fixture.exe").is_file()
     collision.unlink()
     print("Rebundling kept user files and portable preferences and rolled back a filename collision")
+
+    with user_file.open("rb"):
+        build(kit, artifacts, fixture_project, "Close programs that use files in it")
+    assert user_file.is_file() and json.loads(preferences.read_text(encoding="utf-8"))["enabled"] is False
+    print("A file in use kept the last bundle in place, with the reason")
 
     invalid_tray = {"leftClick": "none", "rightClick": "menu", "items": [{"action": "toggle", "module": "missing"}]}
     build(kit, artifacts, {**fixture_project, "tray": invalid_tray}, "Select an included module")

@@ -50,7 +50,7 @@ public:
         tray = named<ListView>(stage, L"Icons");
 
         error.TextWrapping(TextWrapping::Wrap);
-        error.Foreground(theme_brush(L"SystemFillColorCriticalBrush"));
+        set_brushes(error, {{L"Foreground", L"SystemFillColorCriticalBrush"}});
         error.Visibility(Visibility::Collapsed);
         details.Spacing(6);
         palette_title = heading(L"Add to menu", 18);
@@ -93,13 +93,11 @@ public:
 
         tray.ItemClick(on([](TrayEditor& self, auto&&, ItemClickEventArgs const& event) { self.choose(tag(event.ClickedItem())); }));
         area_changed = area.SizeChanged(auto_revoke, on([](TrayEditor& self, auto&&, SizeChangedEventArgs const& event) { self.place(event.NewSize().Width); }));
-        stage.ActualThemeChanged(on([](TrayEditor& self, auto&&, auto&&) { self.render_menu(); }));
-
-        // The taskbar has a light or dark setting of its own.
-        DWORD light = 0, size = sizeof(light);
-        RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"SystemUsesLightTheme",
-            RRF_RT_REG_DWORD, nullptr, &light, &size);
-        named(stage, L"Taskbar").RequestedTheme(light ? ElementTheme::Light : ElementTheme::Dark);
+        stage.ActualThemeChanged(on([](TrayEditor& self, auto&&, auto&&) {
+            self.follow_taskbar();
+            self.render_menu();
+        }));
+        follow_taskbar();
         wchar_t time[64]{}, date[64]{};
         GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, nullptr, nullptr, time, ARRAYSIZE(time));
         GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, DATE_SHORTDATE, nullptr, nullptr, date, ARRAYSIZE(date), nullptr);
@@ -108,6 +106,14 @@ public:
         place(area.ActualWidth());
         render_icons();
         render();
+    }
+
+    // The taskbar has a light or dark setting of its own.
+    void follow_taskbar() {
+        DWORD light = 0, size = sizeof(light);
+        RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"SystemUsesLightTheme",
+            RRF_RT_REG_DWORD, nullptr, &light, &size);
+        named(stage, L"Taskbar").RequestedTheme(light ? ElementTheme::Light : ElementTheme::Dark);
     }
 
     // Dropping an item away from the menu removes it.
@@ -340,7 +346,7 @@ private:
             row.Children().Append(name);
             auto grip = glyph("\xEE\x9D\xAF");
             grip.FontSize(14);
-            grip.Foreground(theme_brush(L"TextFillColorTertiaryBrush"));
+            set_brushes(grip, {{L"Foreground", L"TextFillColorTertiaryBrush"}});
             Grid::SetColumn(grip, 2);
             row.Children().Append(grip);
             row.Tag(box_value(label(action)));
@@ -480,7 +486,8 @@ private:
         const int chosen = selected_row();
         for (uint32_t index = 0; index < menu.Items().Size(); ++index) {
             auto row = menu.Items().GetAt(index).as<ListViewItem>().Content().as<Border>();
-            row.BorderBrush(static_cast<int>(index) == chosen ? theme_brush(L"AccentFillColorDefaultBrush") : nullptr);
+            if (static_cast<int>(index) == chosen) set_brushes(row, {{L"BorderBrush", L"AccentFillColorDefaultBrush"}});
+            else row.Style(nullptr);
         }
     }
 

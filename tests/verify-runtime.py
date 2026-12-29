@@ -1,19 +1,23 @@
 """Run a generated app: tool mods, injected mods, both in one, combined modules, and Settings inside a module's tray menu.
 
 This shows real tray icons and Settings windows for about a minute. Injected mods only enter the test's own process.
+The timing checks run on a desktop of their own, where nobody sees their windows. --timing runs only those.
 """
 
 import argparse
 import concurrent.futures
+import contextlib
 import ctypes as C
 import ctypes.wintypes as W
 import http.server
 import importlib.util
 import json
+import msvcrt
 import os
 import pathlib
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -29,7 +33,7 @@ user32 = C.WinDLL("user32", use_last_error=True)
 shell32 = C.WinDLL("shell32")
 kernel32 = C.WinDLL("kernel32", use_last_error=True)
 psapi = C.WinDLL("psapi", use_last_error=True)
-user32.FindWindowExW.restype = user32.SendMessageW.restype = C.c_void_p
+user32.FindWindowExW.restype = user32.SendMessageW.restype = user32.GetDlgItem.restype = C.c_void_p
 user32.FindWindowExW.argtypes = [C.c_void_p, C.c_void_p, C.c_wchar_p, C.c_wchar_p]
 user32.SendMessageW.argtypes = user32.PostMessageW.argtypes = [C.c_void_p, W.UINT, C.c_size_t, C.c_ssize_t]
 user32.GetWindowThreadProcessId.argtypes = [C.c_void_p, C.c_void_p]
@@ -63,6 +67,13 @@ def windows(pid, name=None):
         if owner.value == pid:
             found.append(window)
     return found
+
+
+def message_of(box):
+    """The text of a message box."""
+    text = C.create_unicode_buffer(2048)
+    user32.SendMessageW(user32.GetDlgItem(C.c_void_p(box), 0xFFFF), 0xD, len(text), C.addressof(text))
+    return text.value
 
 
 def until(what, check, limit=10):
@@ -424,6 +435,27 @@ def verify_log(app):
     passed("one log for every module, which waits for other readers and starts over when it is full")
 
 
+def verify_damaged_preferences(bundle):
+    """A module whose saved options can't be read might be off, or kept out of a program. It must not run, and nothing may replace the file."""
+    module, folder = "header-lifecycle", bundle / "data" / "header-lifecycle"
+    damaged = '{"enabled": false, "exclude": ["other.exe"'
+    (folder / "preferences.json").write_text(damaged)
+    app = App(bundle, "Runtime Test")
+    try:
+        until("damaged options", lambda: "can't be read" in app.read(module, "controller.json")["detail"])
+        until("the other modules", lambda: app.state("legacy-tool") == "running")
+        assert app.state(module) == "stopped" and not app.ask(LOGGING, f"{module} mod") and not app.ask(RESTART, module)
+        assert (folder / "preferences.json").read_text() == damaged
+        assert app.ask(DISABLE, module) == 1 and app.ask(ENABLE, module) == 1
+        until("starting over", lambda: app.state(module) == "running")
+        assert (folder / "preferences-damaged.json").read_text() == damaged and app.read(module, "preferences.json") == {"enabled": True}
+        assert app.ask(QUIT) == 1 and app.process.wait(15) == 0
+    finally:
+        if app.process.poll() is None:
+            app.process.kill()
+    passed("a module with damaged options stays stopped until the user turns it off and on")
+
+
 def verify_32_bit(artifacts, bundle):
     """The same module also enters a 32-bit program, with its own engine and build."""
     folder = artifacts / "32"
@@ -582,12 +614,678 @@ def verify_symbols(kit, artifacts):
         server.shutdown()
 
 
+class StartupInfo(C.Structure):
+    _fields_ = [("size", W.DWORD), ("reserved", W.LPWSTR), ("desktop", W.LPWSTR), ("title", W.LPWSTR), ("place", W.DWORD * 7), ("flags", W.DWORD),
+                ("show", W.WORD), ("reserved_size", W.WORD), ("reserved_data", C.c_void_p), ("handles", C.c_void_p * 3)]
+
+
+class ProcessInfo(C.Structure):
+    _fields_ = [("process", C.c_void_p), ("thread", C.c_void_p), ("pid", W.DWORD), ("thread_id", W.DWORD)]
+
+
+def run_unseen(command, log, limit):
+    """Run a command on a desktop of its own, so that nothing it opens shows or takes the focus. Whatever it starts ends with it."""
+    user32.CreateDesktopW.restype = kernel32.CreateJobObjectW.restype = C.c_void_p
+    name = f"windstrap-test-{os.getpid()}"
+    desktop = C.c_void_p(user32.CreateDesktopW(name, None, None, 0, 0x10000000, None))
+    job = C.c_void_p(kernel32.CreateJobObjectW(None, None))
+    limits = (C.c_byte * 144)()  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+    C.c_uint32.from_buffer(limits, 16).value = 0x2000  # End everything in the job when its handle is closed.
+    assert desktop and job and kernel32.SetInformationJobObject(job, 9, limits, len(limits)), C.WinError(C.get_last_error())
+    with open(log, "w+b") as output, open(os.devnull, "rb") as nothing:
+        handles = [msvcrt.get_osfhandle(file.fileno()) for file in (nothing, output, output)]
+        for handle in handles:
+            os.set_handle_inheritable(handle, True)
+        startup = StartupInfo(size=C.sizeof(StartupInfo), desktop=name, flags=0x100, handles=(C.c_void_p * 3)(*handles))
+        child, line = ProcessInfo(), C.create_unicode_buffer(subprocess.list2cmdline(map(str, command)))
+        try:
+            # Suspended until it is in the job, and without a console window.
+            assert kernel32.CreateProcessW(None, line, None, None, True, 0x08000004, None, None, C.byref(startup), C.byref(child)), C.WinError(C.get_last_error())
+            process, code = C.c_void_p(child.process), W.DWORD(1)
+            assert kernel32.AssignProcessToJobObject(job, process), C.WinError(C.get_last_error())
+            kernel32.ResumeThread(C.c_void_p(child.thread))
+            if not kernel32.WaitForSingleObject(process, limit * 1000):
+                kernel32.GetExitCodeProcess(process, C.byref(code))
+            else:
+                output.write(b"\nStopped, because it took too long\n")
+        finally:
+            kernel32.CloseHandle(job)
+            user32.CloseDesktop(desktop)
+        output.seek(0)
+        return code.value, output.read().decode("utf-8", "replace")
+
+
+HYBRID, TOOL, INJECTED, OTHER = "timing-hybrid", "timing-tool", "timing-injected", "timing-other"
+
+
+class TimingApp(App):
+    """An app with a module of each kind, and the program that they enter."""
+
+    def __init__(self, bundle, target):
+        super().__init__(bundle, "Timing Test", "-tray-only")
+        self.target = target
+
+    def enters(self, module):
+        return any(pathlib.Path(name).name.startswith(f"{module}_") for name in loaded(self.target.pid, self.data))
+
+    def situation(self, module):
+        """What is saved, reported, and told to the engine, and which halves of the module really run."""
+        report, preferences = self.read(module, "controller.json"), self.data / module / "preferences.json"
+        saved = not preferences.exists() or json.loads(preferences.read_text(encoding="utf-8")).get("enabled", True)
+        ini = self.data / "engine/Mods" / f"{module}.ini"  # A module that couldn't be installed has none.
+        return {"saved": saved, "reported": report["state"], "detail": report["detail"], "told": ini.exists() and "Disabled=0" in ini.read_text(encoding="utf-16"),
+                "inside": self.enters(module), "own": bool(report["pid"])}
+
+    def runs(self, module):
+        return self.situation(module) == {"saved": True, "reported": "running", "detail": "", "told": True,
+                                          "inside": module != TOOL, "own": module in (HYBRID, TOOL)}
+
+    def rests(self, module):
+        return self.situation(module) == {"saved": False, "reported": "stopped", "detail": "", "told": False, "inside": False, "own": False}
+
+    def wait(self, what, check, module, limit=12):
+        try:
+            until(what, lambda: check(module), limit)
+        except AssertionError as error:
+            raise AssertionError(f"{error}: {self.situation(module)}") from None
+
+    @contextlib.contextmanager
+    def held(self, *files, share=3):
+        """Keep the host from replacing these files, as a program that has them open does. Without sharing, it can't read them either."""
+        kernel32.CreateFileW.restype = C.c_void_p
+        handles = [C.c_void_p(kernel32.CreateFileW(str(self.data / file), 0x80000000, share, None, 3, 0, None)) for file in files]
+        assert all(handle.value != C.c_void_p(-1).value for handle in handles), C.WinError(C.get_last_error())
+        try:
+            yield
+        finally:
+            for handle in handles:
+                kernel32.CloseHandle(handle)
+
+    def ask_until_answered(self, action, body=""):
+        """Like ask, but close the message boxes that the host shows about it. Returns the answer and the number of boxes."""
+        answers, boxes = [], 0
+        request = threading.Thread(target=lambda: answers.append(self.ask(action, body)), daemon=True)
+        request.start()
+        while request.is_alive():
+            for box in windows(self.process.pid, "#32770"):
+                user32.PostMessageW(box, 0x10, 0, 0)
+                boxes += 1
+                until("message box closed", lambda: not user32.IsWindow(C.c_void_p(box)))
+            request.join(0.05)
+        return answers[0], boxes
+
+    def start_again(self):
+        """After the app has ended, in the same folder."""
+        self.__init__(self.data.parent, self.target)
+
+    def quit(self):
+        assert self.ask(QUIT) == 1 and self.process.wait(15) == 0
+
+    def pause(self):
+        for _ in range(2):
+            user32.PostMessageW(self.host, EXPLORER_CRASHED, 0, 0)
+
+
+def timing_resume(app):
+    app.apply(HYBRID, Delay=2000)
+    for delay in (0, 0.1, 1):
+        app.pause()
+        until("stopping", lambda: app.state(HYBRID) == "stopping")
+        time.sleep(delay)
+        assert app.ask(RESUME) == 1
+        app.wait(f"running after resuming {delay} s after the pause", app.runs, HYBRID)
+    app.apply(HYBRID, Delay=0)
+    passed("a hybrid mod that was still stopping when its pause ended runs again")
+
+
+def timing_host_file(app):
+    with app.held("host.json"):
+        for module in (TOOL, INJECTED, HYBRID):
+            assert app.ask(DISABLE, module) == 1, f"{module}: {app.situation(module)}"
+            app.wait("off while host.json is in use", app.rests, module)
+            assert app.ask(ENABLE, module) == 1
+            app.wait("on while host.json is in use", app.runs, module)
+            assert app.ask_until_answered(RESTART, module) == (1, 0)
+            app.wait("restarted while host.json is in use", app.runs, module)
+            assert app.apply(module, Answer=2) == 5
+    passed("modules start, stop, and change while another program has host.json open")
+
+
+def timing_failed_restart(app):
+    ini = f"engine/Mods/{INJECTED}.ini"
+    with app.held(ini):
+        app.ask_until_answered(RESTART, INJECTED)
+    app.wait("running after a restart that failed", app.runs, INJECTED)
+    count = pathlib.Path(os.environ["WINDSTRAP_TIMING_OUTPUT"]).read_text().count(f"{INJECTED} inside loaded")
+    assert app.ask(RESTART, INJECTED) == 1
+    until("the next restart", lambda: pathlib.Path(os.environ["WINDSTRAP_TIMING_OUTPUT"]).read_text().count(f"{INJECTED} inside loaded") > count)
+    app.wait("running after the next restart", app.runs, INJECTED)
+    passed("an injected mod runs again after a restart that failed")
+
+
+def timing_busy_restart(app):
+    """The engine unloads and loads one module after the other, so a slow one holds up the rest in the same program."""
+    loads = lambda: pathlib.Path(os.environ["WINDSTRAP_TIMING_OUTPUT"]).read_text().count(f"{INJECTED} inside loaded")
+    app.apply(OTHER, Delay=2500)
+    time.sleep(1)
+    count = loads()
+    assert app.ask(DISABLE, OTHER) == 1
+    time.sleep(1)
+    assert app.ask(RESTART, INJECTED) == 1
+    until("loaded anew", lambda: loads() > count)
+    app.wait("running after the restart", app.runs, INJECTED)
+    app.apply(OTHER, Delay=0)
+    assert app.ask(ENABLE, OTHER) == 1
+    app.wait("the slow module again", app.runs, OTHER)
+    passed("an injected mod restarts in a program that is busy with another one")
+
+
+def timing_start_while_quitting(app):
+    app.apply(TOOL, Delay=1000)
+    time.sleep(0.5)
+    first = app.process
+    assert app.ask(QUIT) == 1
+    app.process = subprocess.Popen([app.data.parent / "Timing Test.exe"])
+    assert first.wait(15) == 0
+    app.host = until("the app that was started last", lambda: windows(app.process.pid, "Windstrap.TrayHost"))[0]
+    for module in (INJECTED, TOOL, HYBRID):
+        app.wait("running after the new start", app.runs, module)
+    until("Settings, because it has no icon", app.settings_window)
+    app.close_settings()
+    app.apply(TOOL, Delay=0)
+    passed("the app runs if it is started while it quits")
+
+
+def timing_end_of_session(app):
+    """Windows may end the app as soon as it has answered, and the processes of its tool mods end with it."""
+    ended = lambda module: pathlib.Path(os.environ["WINDSTRAP_TIMING_OUTPUT"]).read_text().count(f"{module} own unloaded")
+    for module in (TOOL, HYBRID):
+        app.apply(module, Delay=700)
+    time.sleep(1)
+    before = {module: ended(module) for module in (TOOL, HYBRID)}
+    began = time.monotonic()
+    user32.SendMessageW(app.host, 0x16, 1, 0)  # WM_ENDSESSION
+    took = time.monotonic() - began
+    app.process.kill()
+    app.process.wait(5)
+    time.sleep(1.5)
+    assert {module: ended(module) - count for module, count in before.items()} == {TOOL: 1, HYBRID: 1}, "Tool mods were ended before they had stopped"
+    assert took < 4.5, f"Windows calls a program hung after 5 s, and the app took {took:.1f}"
+    app.start_again()
+    for module in (TOOL, HYBRID):
+        app.apply(module, Delay=0)
+        app.wait("running at the next start", app.runs, module)
+    passed("tool mods stop properly when the session ends")
+
+
+def timing_other_error(app):
+    for module in (INJECTED, HYBRID):
+        app.apply(module, Label="line\nbreak")
+        assert "line breaks" in app.situation(module)["detail"]
+        assert app.ask(LOGGING, f"{OTHER} mod") == 1 and app.ask(LOGGING, f"{OTHER} off") == 1
+        assert "line breaks" in app.situation(module)["detail"], f"A change of another module hid the error: {app.situation(module)}"
+        if module == HYBRID:
+            app.pause()
+            until("paused", lambda: app.situation(module)["detail"] == "Paused")
+            assert app.ask(RESUME) == 1
+            until("its own process", lambda: app.pid(module))
+            assert "line breaks" in app.situation(module)["detail"], "Starting the module hid the error"
+        app.apply(module, Label="")
+        app.wait("running with usable settings", app.runs, module)
+    passed("a change of one module keeps the error of another")
+
+
+def timing_failed_disable(app):
+    with app.held(f"engine/Mods/{INJECTED}.ini"):
+        assert not app.ask(DISABLE, INJECTED)
+        assert "Write engine settings" in app.situation(INJECTED)["detail"]
+    app.wait("off once its file is free", app.rests, INJECTED)
+    assert app.ask(ENABLE, INJECTED) == 1
+    app.wait("on again", app.runs, INJECTED)
+    with app.held(f"engine/Mods/{INJECTED}.ini", f"engine/Mods/{HYBRID}.ini"):
+        app.pause()
+        until("Settings after the pause", app.settings_window)
+    paused = {"saved": True, "reported": "stopped", "detail": "Paused", "told": False, "inside": False, "own": False}
+    for module in (INJECTED, HYBRID):
+        app.wait("paused once its file is free", lambda module: app.situation(module) == paused, module)
+    app.close_settings()
+    assert app.ask(RESUME) == 1
+    for module in (INJECTED, HYBRID):
+        app.wait("resumed", app.runs, module)
+    passed("modules that couldn't be turned off or paused because of a file in use are unloaded once it is free")
+
+
+def timing_lost_report(app):
+    with app.held(f"{TOOL}/controller.json"):
+        assert app.ask(DISABLE, TOOL) == 1
+        time.sleep(1)  # It has stopped by now.
+        assert app.state(TOOL) == "running"
+    app.wait("the report once its file is free", app.rests, TOOL)
+    assert app.ask(ENABLE, TOOL) == 1
+    app.wait("on again", app.runs, TOOL)
+    passed("a report that couldn't be saved arrives later")
+
+
+def timing_needless_reports(app):
+    """Saving a report waits for the disk, so one change mustn't save those of all modules again."""
+    saved = lambda: {module: (app.data / module / "controller.json").stat().st_mtime_ns for module in (HYBRID, TOOL, INJECTED, OTHER)}
+    before = saved()
+    assert app.apply(INJECTED, Answer=3) == 5 and app.ask(LOGGING, f"{TOOL} mod") == 1 and app.ask(LOGGING, f"{TOOL} off") == 1
+    assert saved() == before, "Reports were saved again although nothing in them changed"
+    assert app.ask(DISABLE, OTHER) == 1
+    app.wait("off", app.rests, OTHER)
+    assert {module for module, time in saved().items() if time != before[module]} == {OTHER}
+    assert app.ask(ENABLE, OTHER) == 1
+    app.wait("on again", app.runs, OTHER)
+    passed("a change of one module saves only its own report")
+
+
+def timing_locked_options(app):
+    assert app.ask(LOGGING, f"{INJECTED} mod") == 1
+    app.quit()
+    with app.held(f"{INJECTED}/preferences.json", share=0):
+        app.start_again()
+        until("options in use", lambda: "can't be read" in app.read(INJECTED, "controller.json")["detail"])
+    assert app.ask(DISABLE, INJECTED) == 1 and app.ask(ENABLE, INJECTED) == 1
+    app.wait("running with its options", app.runs, INJECTED)
+    app.apply(INJECTED, Answer=5)
+    log = app.data / "log.txt"
+    until("messages in the log", lambda: "inside changed" in app.log(INJECTED) or "Another program" in log.read_text(encoding="utf-8"))
+    assert app.ask(LOGGING, f"{INJECTED} off") == 1
+    passed("a module logs again after its options were in use when the app started")
+
+
+def timing_debug_flood(app):
+    """A program that writes debug output without a pause must not stand still when logging changes. This floods the whole session, but briefly."""
+    log = app.data / "log.txt"
+    blamed = lambda: log.read_text(encoding="utf-8").count("Another program") if log.exists() else 0
+    assert app.ask(LOGGING, f"{INJECTED} mod") == 1
+    time.sleep(0.5)
+    before, longest = blamed(), {}
+    for mode in ("detailed", "mod", "off"):
+        stop, calls = threading.Event(), []
+
+        def write():
+            while not stop.is_set():
+                began = time.monotonic()
+                kernel32.OutputDebugStringA(f"[WH] [{INJECTED}] flood".encode())
+                calls.append(time.monotonic() - began)
+        writers = [threading.Thread(target=write) for _ in range(2)]
+        for writer in writers:
+            writer.start()
+        time.sleep(0.1)
+        try:
+            assert app.ask(LOGGING, f"{INJECTED} {mode}") == 1
+            time.sleep(0.1)
+        finally:
+            stop.set()
+            for writer in writers:
+                writer.join()
+        longest[mode] = round(max(calls), 2)
+    assert max(longest.values()) < 1, f"Seconds that writing took: {longest}"
+    assert blamed() == before, "The app took a program that writes for one that reads"
+    passed("changing logging doesn't stop programs that write debug output")
+
+
+def timing_damaged_options(app):
+    app.quit()
+    until("the old copy unloaded", lambda: not app.enters(INJECTED), 15)  # Its program may still wait to write debug output.
+    preferences = app.data / INJECTED / "preferences.json"
+    damaged = '{"enabled": true, "exclude": ["windstrap-timing-target.exe"'
+    preferences.write_text(damaged)
+    app.start_again()
+    until("damaged options", lambda: "can't be read" in app.read(INJECTED, "controller.json")["detail"])
+    blocked = preferences.with_name("preferences.json.tmp")
+    blocked.mkdir()  # Saving fails.
+    assert not app.ask(DISABLE, INJECTED)
+    app.ask(RESTART, INJECTED)
+    time.sleep(2.5)
+    assert not app.enters(INJECTED), "It entered a program that it may be kept out of"
+    assert preferences.read_text() == damaged
+    blocked.rmdir()
+    assert app.ask(DISABLE, INJECTED) == 1 and app.ask(ENABLE, INJECTED) == 1
+    app.wait("starting over", app.runs, INJECTED)
+    assert preferences.with_name("preferences-damaged.json").read_text() == damaged
+    passed("a module with damaged options stays out of programs while starting over fails")
+
+
+def exclude(app, *programs):
+    assert app.ask(PROCESSES, f"{INJECTED} " + json.dumps({"exclude": programs})) == 1
+
+
+def timing_excluded_in_use(app):
+    with app.held(f"engine/Mods/{INJECTED}.ini"):
+        exclude(app, "windstrap-timing-target.exe")
+    app.wait("out of the program once its file is free", lambda module: not app.enters(module), INJECTED)
+    exclude(app)
+    app.wait("back in the program", app.runs, INJECTED)
+    passed("a module leaves a program that was excluded while its file was in use")
+
+
+def timing_excluded_unusable(app):
+    app.apply(INJECTED, Label="line\nbreak")
+    time.sleep(1)
+    assert app.enters(INJECTED), "It must go on with the settings that it had"
+    exclude(app, "windstrap-timing-target.exe")
+    app.wait("out of the program despite unusable settings", lambda module: not app.enters(module), INJECTED)
+    app.quit()
+    app.start_again()
+    until("the reason", lambda: "line breaks" in app.situation(INJECTED)["detail"])
+    time.sleep(2.5)
+    assert not app.enters(INJECTED), "It entered a program that it is excluded from"
+    exclude(app)
+    app.apply(INJECTED, Label="")
+    app.wait("back in the program with usable settings", app.runs, INJECTED)
+    passed("a module leaves a program that is excluded while its settings can't be used")
+
+
+def timing_library_in_use(app):
+    """An antivirus can have a new DLL open for a moment, or for longer than the app waits."""
+    app.quit()
+    installed = {module: next((app.data / "engine/Mods/64").glob(f"{module}_*.dll")) for module in (INJECTED, TOOL, HYBRID)}
+    for library in installed.values():
+        until("the DLL unloaded", lambda: library.write_bytes(b"damaged"))
+    with app.held(*installed.values()):
+        starting = threading.Thread(target=app.start_again)
+        starting.start()
+        time.sleep(1)
+    starting.join()
+    for module in installed:
+        app.wait("running once its DLL is free", app.runs, module)
+    app.quit()
+    blocked = [library.with_name(f"{library.name}.tmp") for library in installed.values()]
+    for library, file in zip(installed.values(), blocked):
+        until("the DLL unloaded", lambda: library.write_bytes(b"damaged"))
+        library.unlink()
+        file.write_bytes(b"")
+    with app.held(*blocked, share=0):
+        app.start_again()
+        for module in installed:
+            until("a module that can't be installed", lambda: app.state(module) == "stopped" and app.read(module, "controller.json")["detail"])
+    for module in installed:
+        assert app.ask_until_answered(RESTART, module) == (1, 0)
+        app.wait("running after Restart", app.runs, module)
+    passed("modules whose new DLL was in use run once it is free, at the latest after Restart")
+
+
+def timing_damaged_settings(app):
+    """Settings offers to start over, and applying that must be enough."""
+    app.quit()
+    saved = {module: app.data / module / "settings.json" for module in (TOOL, HYBRID, INJECTED)}
+    before = {module: file.read_bytes() for module, file in saved.items()}
+    for file in saved.values():
+        file.write_bytes(bytes(300))  # What losing power during a save can leave.
+    app.start_again()
+    for module, file in saved.items():
+        until("the reason", lambda: app.state(module) == "stopped" and "saved settings can't be read" in app.read(module, "controller.json")["detail"])
+    time.sleep(1.5)  # A process that has nothing to load ends by now.
+    for module, file in saved.items():
+        assert "saved settings can't be read" in app.read(module, "controller.json")["detail"], app.situation(module)
+        assert file.read_bytes() == bytes(300)
+        file.write_bytes(before[module])
+        assert app.ask(APPLY, module) == 5
+        app.wait("running with usable settings", app.runs, module)
+    passed("modules with damaged settings say so, and run once usable ones are applied")
+
+
+def timing_wrong_types(app):
+    """Valid JSON that no version of the app has saved. The options are damaged then, and the rest doesn't matter."""
+    app.quit()
+    preferences = app.data / TOOL / "preferences.json"
+    preferences.write_text('{"enabled": true, "logging": 1}')
+    (app.data / "host.json").write_text('{"enginePaused": 1}')
+    app.start_again()
+    until("damaged options", lambda: "can't be read" in app.read(TOOL, "controller.json")["detail"])
+    app.wait("running beside it", app.runs, INJECTED)
+    assert app.ask(DISABLE, TOOL) == 1 and app.ask(ENABLE, TOOL) == 1
+    app.wait("starting over", app.runs, TOOL)
+    passed("saved values of the wrong type don't keep the app from starting")
+
+
+def timing_host_file_at_start(app):
+    app.quit()
+    with app.held("host.json"):
+        app.start_again()
+        app.wait("running while host.json is in use", app.runs, INJECTED)
+    passed("the app starts while another program has host.json open")
+
+
+def timing_incomplete_app(app):
+    app.quit()
+    catalog = app.data.parent / "app/resources/app-catalog.json"
+    contents = catalog.read_bytes()
+    for damaged in (None, contents[:200]):
+        catalog.unlink() if damaged is None else catalog.write_bytes(damaged)
+        process = subprocess.Popen([app.data.parent / "Timing Test.exe", "-tray-only"])
+        box = until("message box", lambda: windows(process.pid, "#32770"))[0]
+        text = until("its text", lambda: message_of(box))
+        user32.PostMessageW(box, 0x10, 0, 0)
+        assert process.wait(10) == 1 and "app-catalog.json" in text and "json.exception" not in text, text
+    catalog.write_bytes(contents)
+    app.start_again()
+    app.wait("running once it is complete", app.runs, INJECTED)
+    passed("an app without its catalog says which file is the problem")
+
+
+def cpu_time(pid):
+    process, times = C.c_void_p(kernel32.OpenProcess(0x1000, False, pid)), [W.FILETIME() for _ in range(4)]
+    kernel32.GetProcessTimes(process, *map(C.byref, times))
+    kernel32.CloseHandle(process)
+    return sum(time.dwHighDateTime << 32 | time.dwLowDateTime for time in times[2:]) / 1e7
+
+
+def timing_cost_of_waiting(app):
+    """Settings looks for the programs of modules that wait for one. Listing them is slow, so it must not depend on the number of modules."""
+    app.quit()
+    bundle = app.data.parent
+    file = bundle / "app/resources/app-catalog.json"
+    contents = file.read_bytes()
+    catalog = json.loads(contents)
+    module = next(module for module in catalog["modules"] if module["id"] == OTHER)
+    added = [f"timing-waiting-{index}" for index in range(12)]
+    for name in added:
+        catalog["modules"].append(module | {"id": name, "name": name, "targets": ["windstrap-nowhere.exe"]})
+        shutil.copy(bundle / f"app/modules/{OTHER}.dll", bundle / f"app/modules/{name}.dll")
+    pipeline.write_json(file, catalog)
+    app.start_again()
+    until("modules without a program", lambda: all(app.state(name) == "running" for name in added), 20)
+    kernel32.CreateToolhelp32Snapshot.restype = C.c_void_p
+    began = time.process_time()
+    for _ in range(20):
+        kernel32.CloseHandle(kernel32.CreateToolhelp32Snapshot(2, 0))
+    listing = (time.process_time() - began) / 20
+    user32.PostMessageW(app.host, user32.RegisterWindowMessageW("Windstrap.OpenSettings"), 0, 0)
+    window, owner = C.c_void_p(until("Settings", app.settings_window)[0]), W.DWORD()
+    user32.GetWindowThreadProcessId(window, C.byref(owner))
+    used = {}
+    for state, command in (("open", 9), ("minimized", 6)):
+        user32.ShowWindow(window, command)
+        time.sleep(3)
+        before = cpu_time(owner.value)
+        time.sleep(6)
+        used[state] = (cpu_time(owner.value) - before) / 15  # For each of the 15 times that it looks.
+    costs = f"Listing the programs takes {listing * 1000:.0f} ms. Each look took " + ", ".join(f"{cost * 1000:.0f} ms {state}" for state, cost in used.items())
+    assert used["open"] < 4 * listing + 0.015 and used["minimized"] < listing / 2 + 0.015, costs
+    app.close_settings()
+    app.quit()
+    file.write_bytes(contents)
+    app.start_again()
+    app.wait("running without the added modules", app.runs, INJECTED)
+    passed("Settings lists the running programs once for all modules, and not while it is minimized. " + costs)
+
+
+def timing_open_while_closing(app):
+    open_page = user32.RegisterWindowMessageW("Windstrap.OpenSettings")
+    user32.PostMessageW(app.host, open_page, 0, 0)
+    for attempt in range(6):
+        window = until("Settings", app.settings_window)[0]
+        time.sleep(1)
+        user32.PostMessageW(window, 0x10, 0, 0)
+        user32.PostMessageW(app.host, open_page, 0, 0)
+        until(f"Settings again at try {attempt + 1}", lambda: any(new != window for new in app.settings_window()))
+    app.close_settings()
+    passed("Settings opens again if it is asked for while it closes")
+
+
+def timing_long_path(app):
+    app.quit()
+    bundle, target = app.data.parent, app.target
+    distant = bundle.with_name("app".ljust(212 - len(str(bundle.parent)), "-"))
+    until("the DLLs unloaded", lambda: bundle.rename(distant))
+    app.__init__(distant, target)
+    until("the reason", lambda: "path of the app's folder is too long" in app.read(INJECTED, "controller.json")["detail"])
+    app.quit()
+    until("the app at its place", lambda: distant.rename(bundle))
+    app.__init__(bundle, target)
+    for module in (INJECTED, TOOL, HYBRID):
+        app.wait("running in a folder with a shorter path", app.runs, module)
+    passed("an app in a folder with a long path says so, and works once it is moved")
+
+
+class Taskbar:
+    """Stands in for Explorer's taskbar, which isn't on this desktop, and refuses icons when it is told to."""
+    accepts, added = True, 0
+
+    def __init__(self):
+        assert not user32.FindWindowW("Shell_TrayWnd", None), "This would take the place of the real taskbar"
+        self.ready = threading.Event()
+        threading.Thread(target=self.run, daemon=True).start()
+        assert self.ready.wait(5)
+
+    def run(self):
+        procedure = C.WINFUNCTYPE(C.c_ssize_t, C.c_void_p, W.UINT, C.c_size_t, C.c_ssize_t)
+        user = C.WinDLL("user32")
+        user.DefWindowProcW.argtypes, user.DefWindowProcW.restype = [C.c_void_p, W.UINT, C.c_size_t, C.c_ssize_t], C.c_ssize_t
+        user.CreateWindowExW.argtypes = [W.DWORD, W.LPCWSTR, W.LPCWSTR, W.DWORD] + [C.c_int] * 4 + [C.c_void_p] * 4
+
+        class Kind(C.Structure):
+            _fields_ = [("style", W.UINT), ("procedure", procedure), ("extra", C.c_int * 2), ("instance", C.c_void_p), ("icon", C.c_void_p),
+                        ("cursor", C.c_void_p), ("brush", C.c_void_p), ("menu", W.LPCWSTR), ("name", W.LPCWSTR)]
+
+        def answer(window, message, w, l):
+            if message != 0x4A:
+                return user.DefWindowProcW(window, message, w, l)
+            data = C.cast(l, C.POINTER(CopyData)).contents
+            contents = C.cast(C.c_void_p.from_address(l + CopyData.data.offset), C.POINTER(W.DWORD))
+            if data.action == 1 and contents[1] == 0 and self.accepts:  # NIM_ADD
+                self.added += 1
+            return self.accepts
+        self.answer = procedure(answer)
+        assert user.RegisterClassW(C.byref(Kind(procedure=self.answer, name="Shell_TrayWnd")))
+        user.CreateWindowExW(0, "Shell_TrayWnd", None, 0x80000000, 0, 0, 0, 0, None, None, None, None)
+        self.ready.set()
+        message = W.MSG()
+        while user.GetMessageW(C.byref(message), None, 0, 0) > 0:
+            user.DispatchMessageW(C.byref(message))
+
+
+def timing_refused_icon(app):
+    """The taskbar may not take icons yet right after signing in, or after Explorer has restarted."""
+    app.quit()
+    file = app.data.parent / "app/resources/app-catalog.json"
+    contents = file.read_bytes()
+    catalog = json.loads(contents)
+    catalog["tray"]["icon"] = "always"
+    pipeline.write_json(file, catalog)
+    taskbar = Taskbar()
+
+    def close_settings(what):
+        app.close_settings()
+        time.sleep(0.5)
+        assert app.process.poll() is None, f"Closing Settings quit the app {what}"
+    taskbar.accepts = False
+    app.start_again()  # As Windows does.
+    user32.PostMessageW(app.host, user32.RegisterWindowMessageW("Windstrap.OpenSettings"), 0, 0)
+    until("Settings", app.settings_window)
+    close_settings("before it had an icon")
+    taskbar.accepts = True
+    until("the icon at a later try", lambda: taskbar.added)
+    app.quit()
+
+    App.__init__(app, app.data.parent, "Timing Test")
+    until("the icon at the start", lambda: taskbar.added == 2)
+    taskbar.accepts = False
+    user32.PostMessageW(app.host, user32.RegisterWindowMessageW("TaskbarCreated"), 0, 0)
+    time.sleep(1)
+    taskbar.accepts = True
+    until("the icon after Explorer restarted", lambda: taskbar.added == 3)
+    assert not app.settings_window() and app.process.poll() is None
+    app.quit()
+    file.write_bytes(contents)
+    app.start_again()
+    app.wait("running without an icon", app.runs, INJECTED)
+    passed("the app tries again when the taskbar refuses its icon, and runs meanwhile")
+
+
+def timing_group(app):
+    with app.held(f"engine/Mods/{INJECTED}.ini"):
+        user32.PostMessageW(app.host, 0x8000 + 8, 0, 0x205)
+        popup = until("tray menu", lambda: windows(app.process.pid, "#32768"))[0]
+        for key in (DOWN, ENTER):
+            user32.PostMessageW(popup, 0x100, key, 0)
+        box = until("message box", lambda: windows(app.process.pid, "#32770"))[0]
+        user32.PostMessageW(box, 0x10, 0, 0)
+    for module in (OTHER, INJECTED):
+        app.wait("off", app.rests, module)
+        assert app.ask(ENABLE, module) == 1
+        app.wait("on again", app.runs, module)
+    passed("a module that can't be turned off from the tray menu doesn't keep the rest of its group on")
+
+
+TIMING = {name.removeprefix("timing_"): check for name, check in list(globals().items()) if name.startswith("timing_")}
+
+
+def verify_timing(kit, artifacts, names):
+    """Requests that overlap, or that come while something else goes wrong."""
+    fixture = (ROOT / "tests/fixtures/timing-hybrid.wh.cpp").read_text(encoding="utf-8")
+    sources = []
+    for module, unwanted in ((HYBRID, None), (TOOL, "windstrap-timing-target.exe"), (INJECTED, "windhawk-mod.exe"), (OTHER, "windhawk-mod.exe")):
+        text = "\n".join(line for line in fixture.split("\n") if not (unwanted and line.startswith("// @include") and line.endswith(unwanted)))
+        sources.append(artifacts / f"{module}.wh.cpp")
+        sources[-1].write_text(text.replace(HYBRID, module), encoding="utf-8")
+    bundle = pipeline.build(kit, artifacts, {
+        "version": 1, "appId": str(uuid.uuid4()), "name": "Timing Test", "output": str(artifacts / "app"),
+        "modules": [{"source": str(source)} for source in sources],
+        "groups": [{"id": "group:pair", "name": "Pair", "description": "", "modules": [INJECTED, OTHER]}],
+        "tray": {"icon": "never", "leftClick": "settings", "rightClick": "menu", "items": [{"action": "toggle", "module": "group:pair"}]}})
+    os.environ["WINDSTRAP_TIMING_OUTPUT"] = str(artifacts / "timing.txt")
+    executable = artifacts / "windstrap-timing-target.exe"
+    shutil.copy(pathlib.Path(os.environ["SystemRoot"]) / "System32/cmd.exe", executable)
+    target = subprocess.Popen([executable, "/k"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
+    app = TimingApp(bundle, target)
+    try:
+        for module in (HYBRID, TOOL, INJECTED, OTHER):
+            app.wait("first start", app.runs, module)
+        for name in names or TIMING:
+            TIMING[name](app)
+        app.quit()
+    finally:
+        if app.process.poll() is None:
+            app.process.kill()
+        target.kill()
+
+
+def verify_timing_unseen(kit, artifacts, names=()):
+    command = [sys.executable, "-X", "utf8", __file__, kit, "--on-this-desktop", artifacts, "--timing", *names]
+    code, output = run_unseen(command, artifacts / "timing.log", 300)
+    print(output, end="", flush=True)
+    assert code == 0, "The timing checks failed"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kit", nargs="?", type=pathlib.Path, default=ROOT / "dist" / "Windstrap")
-    kit = parser.parse_args().kit.resolve()
+    parser.add_argument("--timing", nargs="*", choices=TIMING, metavar="CHECK", help=f"run only the timing checks, or only some: {', '.join(TIMING)}")
+    parser.add_argument("--on-this-desktop", type=pathlib.Path, help=argparse.SUPPRESS)  # How the test starts itself.
+    options = parser.parse_args()
+    kit = options.kit.resolve()
+    if options.on_this_desktop:
+        return verify_timing(kit, options.on_this_desktop, options.timing)
     artifacts = pathlib.Path(tempfile.mkdtemp(prefix="windstrap-runtime-")).resolve()
     print(f"Test output: {artifacts}")
+    (artifacts / "timing").mkdir()
+    if options.timing is not None:
+        return verify_timing_unseen(kit, artifacts / "timing", options.timing)
     fixtures = ROOT / "tests" / "fixtures"
     project = {
         "version": 1, "appId": str(uuid.uuid4()), "name": "Runtime Test", "output": str(artifacts / "app"), "exportWindhawk": True,
@@ -694,7 +1392,9 @@ def main():
         until("Settings when starting with Windows", app.settings_window)
         app.close_settings()
         assert app.process.poll() is None and json.loads(layout.read_text(encoding="utf-8"))["startInTray"] is False
-        assert app.ask(QUIT) == 1 and app.process.wait(15) == 0
+        user32.PostMessageW(app.host, user32.RegisterWindowMessageW("Windstrap.OpenSettings"), 0, 0)
+        until("Settings again", app.settings_window)
+        assert app.ask(QUIT) == 1 and app.process.wait(15) == 0, "Settings without unsaved changes must not hold up quitting"
         passed("starting with Windows opens Settings only if the user wants that")
 
         # Without any icon, starting the app opens Settings, and closing Settings leaves the app running.
@@ -714,6 +1414,7 @@ def main():
         passed("an app without its own icon stays usable, and quits from the module's menu")
         pipeline.build(kit, artifacts, project)
         passed("rebundled over the used app")
+        verify_damaged_preferences(bundle)
     finally:
         if app and app.process.poll() is None:
             app.process.kill()
@@ -721,6 +1422,7 @@ def main():
     verify_32_bit(artifacts, bundle)
     two_apps.result()
     symbols.result()
+    verify_timing_unseen(kit, artifacts / "timing")  # Not at the same time, because only one program can read the debug output.
     print("All runtime checks passed")
 
 

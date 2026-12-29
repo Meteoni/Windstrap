@@ -8,6 +8,7 @@
 #include <shcore.h>
 #include <microsoft.ui.xaml.window.h>
 #undef GetCurrentTime
+#include <winrt/Microsoft.UI.Input.h>
 #include <winrt/Microsoft.UI.Xaml.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.h>
@@ -27,6 +28,7 @@
 #include <winrt/Windows.UI.Text.h>
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include <memory>
 
 namespace kit::ui {
@@ -53,6 +55,7 @@ inline void set_mica_content(const Window& window, const FrameworkElement& conte
     shell.RowDefinitions().Append(header);
     shell.RowDefinitions().Append(body);
     TitleBar title_bar;
+    title_bar.IsTabStop(false); // The focus would be invisible there.
     title_bar.Title(window.Title());
     const auto handle = hwnd(window);
     const auto dpi = GetDpiForWindow(handle);
@@ -73,33 +76,36 @@ inline void set_mica_content(const Window& window, const FrameworkElement& conte
     window.SetTitleBar(title_bar);
     if (title_content) {
         title_bar.Content(title_content);
-        // The title bar centers its content beside the title. Center it in the window instead where there's room.
-        title_bar.LayoutUpdated([handle, app_window = window.AppWindow(), weak_bar = weak_ref(title_bar), weak_content = weak_ref(title_content.as<FrameworkElement>())](auto&&, auto&&) {
-            auto bar = weak_bar.get();
-            auto content = weak_content.get();
+        // The title bar leaves less room than there is. It cuts off content that needs more, and shows and hides the title in turns while the window is resized.
+        window.SizeChanged([title_bar, content = title_content.as<FrameworkElement>(), title = window.Title()](auto&&, WindowSizeChangedEventArgs const& event) {
+            const bool narrow = event.Size().Width < 660;
+            title_bar.Title(narrow ? hstring() : title);
+            content.Width(std::clamp(event.Size().Width - (narrow ? 402.0 : 496.0), 150.0, 300.0));
+        });
+        // The title bar centers its content beside the title. Move it to the center of the window where there's room.
+        // A margin would do that too, but the title bar counts it as content, and hides the title for it.
+        const Media::TranslateTransform offset;
+        title_content.RenderTransform(offset);
+        const auto input = Microsoft::UI::Input::InputNonClientPointerSource::GetForWindowId(window.AppWindow().Id());
+        title_bar.LayoutUpdated([offset, input, weak_bar = weak_ref(title_bar), weak_content = weak_ref(title_content.as<FrameworkElement>())](auto&&, auto&&) {
+            const auto bar = weak_bar.get();
+            const auto content = weak_content.get();
             if (!bar || !content || !content.ActualWidth()) return;
-            const auto margin = content.Margin();
-            double left = 0;
-            try { left = content.TransformToVisual(bar).TransformPoint({0, 0}).X; }
+            Windows::Foundation::Rect place;
+            try { place = content.TransformToVisual(bar).TransformBounds({0, 0, static_cast<float>(content.ActualWidth()), static_cast<float>(content.ActualHeight())}); }
             catch (const hresult_error&) { return; } // The window is closing, and its parts are no longer connected.
-            const double shift = (bar.ActualWidth() - content.ActualWidth()) / 2 - left;
-            const auto parent = Media::VisualTreeHelper::GetParent(content);
-            if (!parent) return; // The window is closing.
-            auto space = Media::VisualTreeHelper::GetParent(parent).try_as<FrameworkElement>();
-            if (!space) return;
-            // WinUI reserves room for the caption buttons in pixels as if they were scaled units, too much on a scaled display.
-            if (auto layout = space.Parent().try_as<Grid>(); layout && layout.ColumnDefinitions().Size()) {
-                const auto buttons = layout.ColumnDefinitions().GetAt(layout.ColumnDefinitions().Size() - 1);
-                const double width = app_window.TitleBar().RightInset() * 96.0 / GetDpiForWindow(handle);
-                if (std::abs(buttons.Width().Value - width) > 0.5) buttons.Width({width, GridUnitType::Pixel});
-            }
-            // Without room for the title, the title bar aligns its content to the left.
-            const double moves = parent.as<FrameworkElement>().HorizontalAlignment() == HorizontalAlignment::Left ? 1 : 2;
-            const double wanted = std::clamp(margin.Left + moves * shift, 0.0, (std::max)(0.0, space.ActualWidth() - content.ActualWidth()));
-            if (std::abs(shift) > 1 && std::abs(wanted - margin.Left) > 1) content.Margin({wanted, 0, 0, 0});
+            const double left = place.X - offset.X(), wanted = (std::max)(left, (bar.ActualWidth() - place.Width) / 2);
+            if (std::abs(wanted - place.X) > 0.5) offset.X(wanted - left);
+            // The title bar only lets the mouse through to where its content was before.
+            using Microsoft::UI::Input::NonClientRegionKind;
+            const auto pixels = [scale = bar.XamlRoot().RasterizationScale()](double value) { return static_cast<int32_t>(std::lround(value * scale)); };
+            const Windows::Graphics::RectInt32 area{pixels(left + offset.X()), pixels(place.Y), pixels(place.Width), pixels(place.Height)};
+            const auto known = input.GetRegionRects(NonClientRegionKind::Passthrough);
+            if (known.size() != 1 || known[0] != area) input.SetRegionRects(NonClientRegionKind::Passthrough, {area});
         });
         window.AppWindow().TitleBar().PreferredHeightOption(Microsoft::UI::Windowing::TitleBarHeightOption::Tall);
     }
+    window.AppWindow().TitleBar().PreferredTheme(Microsoft::UI::Windowing::TitleBarTheme::UseDefaultAppMode); // The caption buttons keep their colors otherwise.
 }
 
 inline hstring label(const std::string& text) { return hstring(wide(text)); }
@@ -121,21 +127,33 @@ inline TextBlock paragraph(std::wstring_view value) {
     return block;
 }
 
-inline Media::Brush theme_brush(std::wstring_view name) {
-    return Application::Current().Resources().Lookup(box_value(hstring(name))).as<Media::Brush>();
+// Color an element with brushes of the Windows theme. A brush that is looked up in code would keep its colors when the theme changes.
+// This replaces the element's style, and colors set on the element itself would hide it.
+inline void set_brushes(const FrameworkElement& element, std::initializer_list<std::pair<std::wstring_view, std::wstring_view>> brushes) {
+    static std::map<std::wstring, Style> styles;
+    const std::wstring name(get_class_name(element));
+    const auto type = name.substr(name.rfind(L'.') + 1);
+    auto xaml = LR"(<Style xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" TargetType=")" + type + L'"';
+    if (type == L"Button") xaml += LR"( BasedOn="{StaticResource DefaultButtonStyle}")";
+    xaml += L'>';
+    for (const auto& [property, brush] : brushes) {
+        xaml += LR"(<Setter Property=")" + std::wstring(property) + LR"(" Value="{ThemeResource )" + std::wstring(brush) + LR"(}"/>)";
+    }
+    auto& style = styles.try_emplace(xaml, nullptr).first->second;
+    if (!style) style = Markup::XamlReader::Load(xaml + L"</Style>").as<Style>();
+    element.Style(style);
 }
 
 inline TextBlock secondary(std::wstring_view text) {
     auto block = paragraph(text);
     block.FontSize(13);
-    block.Foreground(theme_brush(L"TextFillColorSecondaryBrush"));
+    set_brushes(block, {{L"Foreground", L"TextFillColorSecondaryBrush"}});
     return block;
 }
 
-inline Border card(UIElement const& contents, Thickness padding = {0, 1, 0, 1}) {
+inline Border card(UIElement const& contents, Thickness padding = {0, 1, 0, 1}, std::wstring_view background = L"CardBackgroundFillColorDefaultBrush") {
     Border border;
-    border.Background(theme_brush(L"CardBackgroundFillColorDefaultBrush"));
-    border.BorderBrush(theme_brush(L"CardStrokeColorDefaultBrush"));
+    set_brushes(border, {{L"Background", background}, {L"BorderBrush", L"CardStrokeColorDefaultBrush"}});
     border.BorderThickness({1, 1, 1, 1});
     border.CornerRadius({7, 7, 7, 7});
     border.Padding(padding);
@@ -181,8 +199,14 @@ inline Button button(std::wstring_view caption, auto handler) {
 template <typename T = FrameworkElement>
 T named(const FrameworkElement& tree, std::wstring_view name) { return tree.FindName(name).as<T>(); }
 
-inline Style accent() {
-    return Application::Current().Resources().Lookup(box_value(L"AccentButtonStyle")).as<Style>();
+inline Grid columns(std::initializer_list<GridUnitType> units) {
+    Grid grid;
+    for (auto unit : units) {
+        ColumnDefinition column;
+        column.Width({1, unit});
+        grid.ColumnDefinitions().Append(column);
+    }
+    return grid;
 }
 
 inline std::vector<fs::path> pick(HWND owner, bool folder, bool multiple, std::wstring_view filter = {}) {
@@ -293,6 +317,14 @@ inline IconElement sidebar_icon(const std::string& code, Media::ImageSource sour
     auto icon = glyph(code);
     icon.FontSize(size);
     return icon;
+}
+
+inline TextBlock sidebar_caption(const hstring& text) {
+    TextBlock caption;
+    caption.Text(text);
+    caption.TextTrimming(TextTrimming::CharacterEllipsis);
+    caption.Margin({0, 3, 0, 3}); // Lets the item grow with a large text size, which would cut off the text otherwise.
+    return caption;
 }
 
 // Turn an icon into a picture, and free it.

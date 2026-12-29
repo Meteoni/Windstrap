@@ -70,7 +70,7 @@ struct BundlerWindow {
     WindowState window_layout{data / L"window.json"};
     const std::map<wchar_t, FluentIcon> fluent_icons = load_fluent_icons(root / L"authoring/fluent-icons.json");
     fs::path project_path = data / L"project.json";
-    Json project;
+    Json project, saved_project; // As the author sees it, and as this window last read or saved it.
     std::vector<Json> parsed_sources;
     fs::path compiler, failed_source, build_log;
     fs::path chosen_compiler; // A folder the author chose that has no compiler yet.
@@ -101,7 +101,9 @@ struct BundlerWindow {
         int argc;
         auto args = CommandLineToArgvW(GetCommandLineW(), &argc);
         if (args && argc == 2) project_path = fs::absolute(args[1]);
-        else if (auto last = window_layout.values.value("profile", ""); fs::is_regular_file(data / wide(last))) project_path = data / wide(last);
+        else if (const auto last = window_layout.values.find("profile"); last != window_layout.values.end() && last->is_string()) {
+            if (const auto file = data / wide(last->get<std::string>()); fs::is_regular_file(file)) project_path = file;
+        }
         if (args) LocalFree(args);
         std::error_code read_only;
         fs::create_directories(project_path.parent_path(), read_only);
@@ -111,10 +113,8 @@ struct BundlerWindow {
         MenuFlyout projects;
         projects.Opening([this](auto const& sender, auto&&) { fill_projects(sender.template as<MenuFlyout>()); });
         project_button.Flyout(projects);
-        window.SizeChanged([this](auto&&, WindowSizeChangedEventArgs const& event) {
-            project_button.Width(std::clamp(event.Size().Width - 410.0, 160.0, 300.0));
-            show_project_name();
-        });
+        project_button.SizeChanged([this](auto&&, auto&&) { show_project_name(); });
+        project_button.ActualThemeChanged([this](auto&&, auto&&) { show_project_name(); });
         project_caption.HorizontalAlignment(HorizontalAlignment::Center);
         project_caption.TextTrimming(TextTrimming::CharacterEllipsis);
         project_icon.HorizontalAlignment(HorizontalAlignment::Left);
@@ -123,7 +123,8 @@ struct BundlerWindow {
         caption.Children().Append(project_icon);
         caption.Children().Append(project_caption);
         project_button.Content(caption);
-        project_button.Height(32);
+        project_button.MinHeight(32);
+        project_button.Padding({11, 0, 11, 1}); // Leaves the title bar's height to large texts.
         project_button.HorizontalAlignment(HorizontalAlignment::Center);
         project_button.HorizontalContentAlignment(HorizontalAlignment::Stretch);
         set_mica_content(window, view, project_button);
@@ -139,6 +140,7 @@ struct BundlerWindow {
                 return result;
             }
             bundler.window_layout.on_message(window, message, w);
+            if (message == WM_SETTINGCHANGE && bundler.tray) bundler.tray->follow_taskbar();
             return DefSubclassProc(window, message, w, l);
         }, 1, reinterpret_cast<DWORD_PTR>(this));
         view.Loaded([this](auto&&, auto&&) { show_icon(); });
@@ -191,6 +193,7 @@ struct BundlerWindow {
         });
         output.TextChanged([this](auto const& sender, auto&&) {
             auto control = sender.template as<TextBox>();
+            if (control.Text() == output_path().wstring()) return; // The project's own path, which can be relative.
             auto destination = saved_path(fs::path(std::wstring(control.Text())), project_path.parent_path());
             if (project.value("output", "") == destination) return;
             project["output"] = std::move(destination);
@@ -281,6 +284,7 @@ struct BundlerWindow {
                 auto items = co_await event.DataView().GetStorageItemsAsync();
                 std::vector<fs::path> paths;
                 for (auto item : items) paths.emplace_back(item.Path().c_str());
+                reload_changed(); // Files can be dropped on a window that isn't active.
                 add_sources(paths);
             } catch (const hresult_error& error) { notice(error.message()); }
             deferral.Complete();
@@ -336,10 +340,12 @@ struct BundlerWindow {
     void open_project(const fs::path& path) {
         auto loaded = load_json(path, new_project());
         for (const auto& module : loaded.at("modules")) module.at("source").get_ref<const std::string&>();
+        auto stored = loaded;
         if (loaded.contains("tray")) migrate_tray(loaded["tray"]);
         try { recover_output(loaded, path.parent_path()); } catch (const std::exception&) {} // Bundling reports what is wrong.
         clear_notice();
         project = std::move(loaded);
+        saved_project = std::move(stored);
         project_path = path;
         parsed_sources.assign(project.at("modules").size(), Json::object());
         for (size_t index = 0; index < parsed_sources.size(); ++index) read_source(index);
@@ -349,7 +355,7 @@ struct BundlerWindow {
         name_was_edited = project.value("customName", !project.value("name", "").empty());
         named<TextBox>(view, L"AppName").Text(label(project.value("name", "")));
         if (!output_was_edited) set_default_output();
-        else named<TextBox>(view, L"Output").Text(fs::absolute(project_path.parent_path() / wide(project.value("output", ""))).lexically_normal().wstring());
+        else named<TextBox>(view, L"Output").Text(output_path().wstring());
         named<ToggleSwitch>(view, L"Administrator").IsOn(project.value("administrator", false));
         named<ToggleSwitch>(view, L"Arm64").IsOn(project.value("arm64", false));
         named<ToggleSwitch>(view, L"ExportWindhawk").IsOn(project.value("exportWindhawk", false));
@@ -373,13 +379,28 @@ struct BundlerWindow {
     }
     void add_mods() {
         if (busy) return;
-        try { add_sources(pick(hwnd(window), false, true, L"*.wh.cpp")); }
+        try {
+            if (const auto paths = pick(hwnd(window), false, true, L"*.wh.cpp"); !paths.empty()) add_sources(paths);
+        }
         catch (const hresult_error& error) { notice(error.message()); }
+    }
+
+    // Another window or a text editor can change the project too. Every change made here is already saved.
+    void reload_changed() {
+        if (busy) return;
+        try { if (load_json(project_path, saved_project) == saved_project) return; }
+        catch (const Json::exception&) {} // Opening it says that it is damaged, and nothing overwrites it.
+        catch (const std::exception&) { return; } // Another program has the file open. Look again next time.
+        const auto shown = page;
+        open_or_explain(project_path);
+        page = shown;
+        render();
     }
 
     // Files can be fixed, moved, or installed in other programs while the window is open.
     void recheck_files() {
         if (busy) return;
+        reload_changed();
         bool changed = false;
         for (size_t index = 0; index < parsed_sources.size(); ++index) {
             if (file_time(source_path(index)) == parsed_sources[index].value("time", 0LL)) continue;
@@ -411,7 +432,7 @@ struct BundlerWindow {
         Documents::Run title;
         if (!narrow) {
             title.Text(L"Project\u2002");
-            title.Foreground(theme_brush(L"TextFillColorSecondaryBrush"));
+            title.Foreground(Application::Current().Resources().Lookup(box_value(L"TextFillColorSecondaryBrush")).as<Media::Brush>());
             project_caption.Inlines().Append(title);
         }
         Documents::Run value;
@@ -421,6 +442,7 @@ struct BundlerWindow {
         project_button.Content().as<Grid>().HorizontalAlignment(narrow ? HorizontalAlignment::Center : HorizontalAlignment::Stretch);
         project_caption.Margin({has_icon ? 24.0 : 0.0, 0, has_icon && !narrow ? 24.0 : 0.0, 0});
         set_accessible_name(project_button, L"Project: " + name);
+        ToolTipService::SetToolTip(project_button, box_value(name));
     }
     void fill_projects(MenuFlyout const& menu) {
         menu.Items().Clear();
@@ -498,6 +520,10 @@ struct BundlerWindow {
         for (auto& character : name) if (std::wstring_view(L"\\/:*?\"<>|").find(character) != std::wstring_view::npos) character = L'_';
         return name;
     }
+    fs::path output_path() const {
+        const auto output = project.value("output", "");
+        return output.empty() ? fs::path() : fs::absolute(project_path.parent_path() / wide(output)).lexically_normal();
+    }
     void set_default_output() {
         const auto name = folder_name();
         fs::path destination;
@@ -547,6 +573,7 @@ struct BundlerWindow {
             project["customOutput"] = output_was_edited;
             project["customName"] = name_was_edited;
             save_json(project_path, project);
+            saved_project = project;
         } catch (const std::exception& error) { notice(L"Could not save your changes. " + wide(error.what())); }
     }
 
@@ -620,10 +647,10 @@ struct BundlerWindow {
             if (!source.ends_with(".wh.cpp")) { invalid.push_back(path.filename().wstring()); continue; }
             auto& modules = project.at("modules");
             const auto resolved = (base / path).lexically_normal();
-            if (std::ranges::any_of(modules, [&](auto const& mod) {
-                auto existing = (base / wide(mod.at("source").get<std::string>())).lexically_normal();
-                return _wcsicmp(existing.c_str(), resolved.c_str()) == 0;
-            })) continue;
+            const auto existing = std::ranges::find_if(modules, [&](auto const& mod) {
+                return _wcsicmp((base / wide(mod.at("source").template get<std::string>())).lexically_normal().c_str(), resolved.c_str()) == 0;
+            });
+            if (existing != modules.end()) { repeated.push_back(wide(module_name(existing - modules.begin()))); continue; }
             if (const auto id = parsed_id(get_source(resolved)); !id.empty()) {
                 size_t same = 0;
                 while (same < parsed_sources.size() && module_id(same) != id) ++same;
@@ -640,6 +667,7 @@ struct BundlerWindow {
         if (!name_was_edited && parsed_sources.size() == 1 && !default_name().empty()) use_default_name();
         if (parsed_sources.size() > before) page = project["modules"].back().at("source").get<std::string>();
         render();
+        focus_on({});
         save_project();
         if (!invalid.empty()) notice(invalid.front() + L" isn't a .wh.cpp file.");
         else if (!repeated.empty()) notice(repeated.front() + L" is already in this app.", InfoBarSeverity::Informational);
@@ -659,10 +687,14 @@ struct BundlerWindow {
     // Point a module to its moved source file, and other missing ones to the same mods beside it.
     fire_and_forget locate(size_t index) {
         if (busy) co_return;
+        // The project can be reloaded whenever the window becomes active again.
+        auto gone = [this, index, owner = project_path, source = source_path(index)] {
+            return busy || owner != project_path || index >= parsed_sources.size() || source_path(index) != source;
+        };
         fs::path path;
         try {
             const auto paths = pick(hwnd(window), false, false, L"*.wh.cpp");
-            if (paths.empty()) co_return;
+            if (paths.empty() || gone()) co_return;
             path = paths.front();
         } catch (const hresult_error& error) { notice(error.message()); co_return; }
         const auto parsed = get_source(path);
@@ -674,9 +706,8 @@ struct BundlerWindow {
         }
         if (!id.empty() && !known.empty() && id != known) {
             const auto name = wide(parsed.at("metadata").value("name", id));
-            const auto owner = project_path;
             if (!co_await confirm(view.XamlRoot(), L"Use a different mod?", hstring(path.filename().wstring() + L" is " + name + L", not " + wide(module_name(index)) + L"."),
-                L"Use it", L"Cancel") || busy || owner != project_path) co_return;
+                L"Use it", L"Cancel") || gone()) co_return;
             if (!parsed.at("traits").value("trayMenu", false) && project.contains("tray")) forget_tray_menu(known);
         }
         use_source(index, path);
@@ -772,22 +803,30 @@ struct BundlerWindow {
         named<Button>(view, L"Build").IsEnabled(!busy && count && missing.empty());
         named<Button>(view, L"ResetOutput").IsEnabled(output_was_edited);
         set_badge(app_item, blocked.empty() || compiler_check ? nullptr : L"CriticalIconInfoBadgeStyle", blocked);
+        struct Mark { std::wstring problem, warning; };
+        auto show_mark = [](NavigationViewItem const& item, const Mark& mark) {
+            if (!mark.problem.empty()) set_badge(item, L"CriticalIconInfoBadgeStyle", mark.problem);
+            else set_badge(item, mark.warning.empty() ? nullptr : L"CautionIconInfoBadgeStyle", mark.warning);
+        };
         std::wstring elevated;
+        std::vector<Mark> marks(count);
         for (size_t index = 0; index < count; ++index) {
             const auto process = wide(system_process(index));
             if (!process.empty()) elevated += (elevated.empty() ? L"" : L", ") + wide(module_name(index));
-            if (index >= module_items.size()) continue;
-            if (const auto problem = module_problem(index); !problem.empty()) set_badge(module_items[index], L"CriticalIconInfoBadgeStyle", problem);
-            else if (build_failed(index)) set_badge(module_items[index], L"CriticalIconInfoBadgeStyle", build_error.substr(0, build_error.find_first_of(L"\r\n")));
-            else if (!process.empty() && !project.value("administrator", false)) {
-                set_badge(module_items[index], L"CautionIconInfoBadgeStyle", L"Loading into " + process + L" requires administrator privileges");
-            } else set_badge(module_items[index], nullptr, {});
+            auto& mark = marks[index];
+            mark.problem = module_problem(index);
+            if (mark.problem.empty() && build_failed(index)) mark.problem = build_error.substr(0, build_error.find_first_of(L"\r\n"));
+            if (!process.empty() && !project.value("administrator", false)) mark.warning = L"Loading into " + process + L" requires administrator privileges";
+            if (index < module_items.size()) show_mark(module_items[index], mark);
         }
         for (const auto& [id, item] : group_items) if (const auto group = find_group(id)) {
-            auto problem = picture_missing(*group, "icon") ? group_problem(*group) : L"";
+            Mark mark{picture_missing(*group, "icon") ? group_problem(*group) : L"", L""};
             // While the group is collapsed, it stands for the modules in it.
-            for (size_t index = 0; index < count && problem.empty() && !item.IsExpanded(); ++index) if (group_of(index) == group) problem = module_problem(index);
-            set_badge(item, problem.empty() ? nullptr : L"CriticalIconInfoBadgeStyle", problem);
+            for (size_t index = 0; index < count && !item.IsExpanded(); ++index) if (group_of(index) == group) {
+                if (mark.problem.empty()) mark.problem = marks[index].problem;
+                if (mark.warning.empty()) mark.warning = marks[index].warning;
+            }
+            show_mark(item, mark);
         }
         auto note = named<TextBlock>(view, L"AdministratorNote");
         note.Text(L"Required by " + elevated);
@@ -878,7 +917,7 @@ struct BundlerWindow {
         auto control = named<TextBlock>(view, L"CompilerFeedback");
         control.Text(message.substr(0, message.find_first_of(L"\r\n")));
         ToolTipService::SetToolTip(control, box_value(hstring(message)));
-        control.Foreground(theme_brush(compiler_failed && !typed ? L"SystemFillColorCriticalBrush" : L"TextFillColorSecondaryBrush"));
+        set_brushes(control, {{L"Foreground", compiler_failed && !typed ? L"SystemFillColorCriticalBrush" : L"TextFillColorSecondaryBrush"}});
         control.Visibility(message.empty() ? Visibility::Collapsed : Visibility::Visible);
     }
 
@@ -1017,7 +1056,29 @@ struct BundlerWindow {
             group["modules"] = std::move(members);
         }
         save_project();
+        const auto used = Input::FocusManager::GetFocusedElement(view.XamlRoot()).try_as<DependencyObject>();
         render();
+        focus_on(used ? Automation::AutomationProperties::GetName(used) : L"");
+    }
+    static Control find_control(const DependencyObject& tree, const hstring& name) {
+        for (int index = 0; index < Media::VisualTreeHelper::GetChildrenCount(tree); ++index) {
+            const auto child = Media::VisualTreeHelper::GetChild(tree, index);
+            if (const auto control = child.try_as<Control>(); control && Automation::AutomationProperties::GetName(control) == name) return control;
+            if (const auto found = find_control(child, name)) return found;
+        }
+        return nullptr;
+    }
+    // Drawing the page again takes the focus from the control that was used. Give it to the one with the same name or beside that,
+    // or else to the page's item in the sidebar.
+    void focus_on(const hstring& name) {
+        view.DispatcherQueue().TryEnqueue(Microsoft::UI::Dispatching::DispatcherQueuePriority::Low, [this, name] {
+            const auto page_host = named<Grid>(view, L"PageHost");
+            const auto same = name.empty() ? Control{nullptr} : find_control(page_host, name);
+            if (same && same.Focus(FocusState::Programmatic)) return;
+            if (const auto item = view.as<NavigationView>().SelectedItem().try_as<Control>(); !same && item && item.Focus(FocusState::Programmatic)) return;
+            const auto near_it = same ? Media::VisualTreeHelper::GetParent(same) : page_host;
+            if (const auto control = Input::FocusManager::FindFirstFocusableElement(near_it).try_as<Control>()) control.Focus(FocusState::Programmatic);
+        });
     }
 
     // Show a module as part of another module, or of a combined module.
@@ -1065,6 +1126,11 @@ struct BundlerWindow {
         item.Click([handler](auto&&, auto&&) { handler(); });
         menu.Items().Append(item);
     }
+    void show_title(const hstring& title) {
+        const auto block = named<TextBlock>(view, L"PageTitle");
+        block.Text(title);
+        ToolTipService::SetToolTip(block, box_value(title)); // A long one is cut off.
+    }
     static void add_icon_command(StackPanel const& commands, const char* symbol, std::wstring_view title, std::function<void()> handler, bool enabled = true) {
         Button control;
         auto icon = glyph(symbol);
@@ -1105,10 +1171,7 @@ struct BundlerWindow {
         NavigationViewItem selected{nullptr};
         auto add_item = [&](auto const& items, const std::string& key, const hstring& name, const std::string& symbol, const fs::path& image = {}) {
             NavigationViewItem item;
-            TextBlock caption;
-            caption.Text(name);
-            caption.TextTrimming(TextTrimming::CharacterEllipsis);
-            item.Content(caption);
+            item.Content(sidebar_caption(name));
             item.Icon(sidebar_icon(symbol));
             if (!image.empty()) show_image(item, image);
             if (!key.empty()) item.Tag(box_value(label(key)));
@@ -1156,7 +1219,7 @@ struct BundlerWindow {
         named<Border>(view, L"SidePane").Child(nullptr);
         named<Grid>(view, L"Body").MaxWidth(page == tray_page ? 1000 : std::numeric_limits<double>::infinity());
         auto show = [&](const hstring& title, const std::wstring& detail = {}) {
-            named<TextBlock>(view, L"PageTitle").Text(title);
+            show_title(title);
             auto line = named<TextBlock>(view, L"PageDetail");
             line.Text(detail);
             line.Visibility(detail.empty() ? Visibility::Collapsed : Visibility::Visible);
@@ -1212,7 +1275,7 @@ struct BundlerWindow {
             const auto shown = label(value.empty() ? default_name : value);
             item.Content().as<TextBlock>().Text(shown);
             set_accessible_name(item, shown);
-            named<TextBlock>(view, L"PageTitle").Text(shown);
+            show_title(shown);
             save_project();
             refresh_footer();
         });
@@ -1224,7 +1287,7 @@ struct BundlerWindow {
         icon_slot.Content(sidebar_icon(entry.value("glyph", default_glyph)));
         if (!image.empty()) show_image(icon_slot, image);
         auto lost = secondary(L"The file was moved or deleted.");
-        lost.Foreground(theme_brush(L"SystemFillColorCriticalBrush"));
+        set_brushes(lost, {{L"Foreground", L"SystemFillColorCriticalBrush"}});
         lost.Visibility(picture_missing(entry, "icon") ? Visibility::Visible : Visibility::Collapsed);
         icon_slot.RegisterPropertyChangedCallback(ContentPresenter::ContentProperty(), [this, item, owner, default_glyph, lost](auto const& sender, auto&&) {
             auto entry = owner();
@@ -1414,6 +1477,14 @@ struct BundlerWindow {
         StackPanel fields;
         fields.Spacing(6);
         body.Children().Append(fields);
+        // A disabled ToggleSwitch keeps the outline of the theme that it was made in, which can't be seen in the other one.
+        fields.ActualThemeChanged([this, module](auto const& sender, auto&&) {
+            view.DispatcherQueue().TryEnqueue([this, module, fields = sender.template as<StackPanel>()] {
+                if (!fields.IsLoaded()) return;
+                fields.Children().Clear();
+                preview = preview_settings(fields, module);
+            });
+        });
         try { preview = preview_settings(fields, std::move(module)); }
         catch (const std::exception& error) { problem(wide(error.what())); }
     }
@@ -1787,6 +1858,7 @@ struct BundlerWindow {
             dispatcher.TryEnqueue([this, error, failed, log, output, canceled, running] {
                 set_busy(false);
                 if (closing) return window.Close();
+                reload_changed();
                 failed_source = failed;
                 build_error = error;
                 build_log = log;

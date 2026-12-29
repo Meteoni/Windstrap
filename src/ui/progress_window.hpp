@@ -78,7 +78,7 @@ class ProgressWindow {
             const bool working = status.kind == Status::Kind::busy;
             busy |= working;
             waiting |= status.kind == Status::Kind::waiting;
-            failed |= problem;
+            failed |= problem || status.kind == Status::Kind::error; // The host may not have reported it yet.
             row.bar.Visibility(working ? Visibility::Visible : Visibility::Collapsed);
             row.restart.Visibility(problem ? Visibility::Visible : Visibility::Collapsed);
             row.bar.IsIndeterminate(status.progress < 0);
@@ -111,15 +111,6 @@ public:
         window.AppWindow().IsShownInSwitchers(false);
         window.SystemBackdrop(Media::DesktopAcrylicBackdrop());
 
-        auto columns = [](std::initializer_list<GridUnitType> units) {
-            Grid grid;
-            for (auto unit : units) {
-                ColumnDefinition column;
-                column.Width({1, unit});
-                grid.ColumnDefinitions().Append(column);
-            }
-            return grid;
-        };
         auto place_in = [](Grid const& grid, FrameworkElement const& element, int column) {
             Grid::SetColumn(element, column);
             grid.Children().Append(element);

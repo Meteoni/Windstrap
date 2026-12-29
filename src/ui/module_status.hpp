@@ -6,8 +6,18 @@
 #include <winrt/Microsoft.UI.Xaml.Shapes.h>
 
 namespace kit::ui {
+inline std::vector<PROCESSENTRY32W> running_programs() {
+    std::vector<PROCESSENTRY32W> programs;
+    auto snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) return programs;
+    Handle guard(snapshot);
+    PROCESSENTRY32W entry{sizeof(entry)};
+    for (BOOL more = Process32FirstW(snapshot, &entry); more; more = Process32NextW(snapshot, &entry)) programs.push_back(entry);
+    return programs;
+}
+
 // Why a mod can't load into the programs it names although they are running, or nothing.
-inline std::wstring unreachable_target(const std::vector<std::string>& include, bool with_arm64) {
+inline std::wstring unreachable_target(const std::vector<std::string>& include, bool with_arm64, const std::vector<PROCESSENTRY32W>& programs) {
     std::set<std::wstring> names;
     for (const auto& target : include) if (target.find_first_of("*?") == target.npos) {
         auto name = fs::path(wide(target)).filename().wstring();
@@ -16,11 +26,7 @@ inline std::wstring unreachable_target(const std::vector<std::string>& include, 
     }
     if (names.empty()) return {};
     std::wstring reason;
-    auto snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snapshot == INVALID_HANDLE_VALUE) return {};
-    Handle guard(snapshot);
-    PROCESSENTRY32W entry{sizeof(entry)};
-    for (BOOL more = Process32FirstW(snapshot, &entry); more; more = Process32NextW(snapshot, &entry)) {
+    for (const auto& entry : programs) {
         std::wstring name = entry.szExeFile;
         CharLowerBuffW(name.data(), static_cast<DWORD>(name.size()));
         if (!names.contains(name)) continue;
@@ -99,13 +105,15 @@ class StatusLine {
     Status::Kind shown = Status::Kind::none;
 
 public:
-    StatusLine(ContentPresenter mark, TextBlock text) : mark(mark), text(text) {}
+    StatusLine(ContentPresenter mark, TextBlock text) : mark(mark), text(text) {
+        set_brushes(text, {{L"Foreground", L"TextFillColorSecondaryBrush"}});
+    }
 
     void show(const Status& status) {
         using enum Status::Kind;
         if (status.kind != shown) {
             shown = status.kind;
-            text.Foreground(theme_brush(shown == error ? L"SystemFillColorCriticalBrush" : L"TextFillColorSecondaryBrush"));
+            set_brushes(text, {{L"Foreground", shown == error ? L"SystemFillColorCriticalBrush" : L"TextFillColorSecondaryBrush"}});
             if (shown == busy) {
                 ProgressRing ring;
                 ring.MinWidth(0);
@@ -116,17 +124,14 @@ public:
             } else if (shown == warning || shown == error) {
                 auto sign = glyph(shown == error ? "\xEE\x9E\x83" : "\xEE\x9E\xBA");
                 sign.FontSize(14);
-                sign.Foreground(theme_brush(shown == error ? L"SystemFillColorCriticalBrush" : L"SystemFillColorCautionBrush"));
+                set_brushes(sign, {{L"Foreground", shown == error ? L"SystemFillColorCriticalBrush" : L"SystemFillColorCautionBrush"}});
                 mark.Content(sign);
             } else if (shown != none) {
                 Shapes::Ellipse dot;
                 dot.Width(8);
                 dot.Height(8);
-                const auto color = theme_brush(shown == running ? L"SystemFillColorSuccessBrush" : L"SystemFillColorNeutralBrush");
-                if (shown == off) {
-                    dot.Stroke(color);
-                    dot.StrokeThickness(1.5);
-                } else dot.Fill(color);
+                set_brushes(dot, {{shown == off ? L"Stroke" : L"Fill", shown == running ? L"SystemFillColorSuccessBrush" : L"SystemFillColorNeutralBrush"}});
+                if (shown == off) dot.StrokeThickness(1.5);
                 mark.Content(dot);
             }
             mark.Visibility(shown == none ? Visibility::Collapsed : Visibility::Visible);
@@ -157,7 +162,6 @@ inline std::pair<Grid, StatusLine> status_line(double gap) {
     mark.VerticalContentAlignment(VerticalAlignment::Center);
     auto text = paragraph(L"");
     text.FontSize(12);
-    text.Foreground(theme_brush(L"TextFillColorSecondaryBrush"));
     text.MaxLines(2);
     text.TextTrimming(TextTrimming::CharacterEllipsis);
     Grid::SetColumn(text, 1);

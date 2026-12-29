@@ -60,7 +60,10 @@ inline void save_json(const fs::path& path, const Json& value) {
     for (int attempt = 0;; ++attempt) {
         if (MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return;
         DWORD error = GetLastError();
-        if (attempt == 4 || (error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED)) win_error(("Cannot write " + utf8(path.wstring())).c_str(), error);
+        if (attempt == 4 || (error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED)) {
+            DeleteFileW(temporary.c_str());
+            win_error(("Cannot write " + utf8(path.wstring())).c_str(), error);
+        }
         Sleep(10);
     }
 }

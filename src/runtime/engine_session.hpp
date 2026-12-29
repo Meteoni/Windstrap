@@ -11,6 +11,8 @@
 #include <thread>
 
 namespace kit {
+struct UnusableSettings : std::runtime_error { using std::runtime_error::runtime_error; };
+
 // Hosts the bundled Windhawk engine, which loads modules into their own processes and the programs they target.
 // The engine reads its portable INI files from data/engine and watches them for changes.
 class EngineSession {
@@ -42,7 +44,7 @@ class EngineSession {
 
     static std::wstring ini_value(std::wstring value) {
         if (value.find_first_of(std::wstring_view(L"\r\n\0", 3)) != value.npos) {
-            throw std::runtime_error("Settings for this module can't contain line breaks");
+            throw UnusableSettings("Settings for this module can't contain line breaks");
         }
         // Windows trims outer spaces and strips matching outer quotes when it reads a value.
         const bool trimmed = !value.empty() && (value.front() <= L' ' || value.back() <= L' ');
@@ -126,8 +128,13 @@ public:
                 fs::create_directories(destination.parent_path());
                 auto temporary = destination;
                 temporary += L".tmp";
+                if (temporary.native().size() >= MAX_PATH) throw std::runtime_error("The path of the app's folder is too long. Quit the app and move it to a folder with a shorter path.");
                 fs::copy_file(source / from, temporary, fs::copy_options::overwrite_existing);
-                fs::rename(temporary, destination);
+                for (int attempt = 0; !MoveFileExW(temporary.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING); ++attempt) {
+                    DWORD error = GetLastError();
+                    if (attempt == 40 || (error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED)) win_error("Install the module", error);
+                    Sleep(50); // An antivirus may be reading the new file.
+                }
             };
             copy(wide(id) + L".dll", target.library);
             // Mods find the DLLs they bring beside them, as in Windhawk.

@@ -119,6 +119,22 @@ static std::string source_as_utf8(std::string_view source) {
     return std::string(source);
 }
 
+// Windhawk shows every item of a list of groups with the names, options, formats, and conditions of the first item.
+static void follow_first_item(const Json& declared, Json& fields) {
+    for (auto& field : fields) {
+        const auto first = std::ranges::find_if(declared, [&](const Json& candidate) { return candidate.at("key") == field.at("key"); });
+        if (first == declared.end()) continue;
+        auto value = std::move(field["value"]);
+        const auto& pattern = first->at("value");
+        if (value.is_array() && !value.empty() && pattern.is_array() && !pattern.empty()) {
+            if (value.front().is_array() && pattern.front().is_array()) for (auto& item : value) follow_first_item(pattern.front(), item);
+            else if (value.front().is_object() && pattern.front().is_object()) follow_first_item(pattern, value);
+        }
+        field = *first;
+        field["value"] = std::move(value);
+    }
+}
+
 static Json parse_utf8_source(const fs::path& support, std::string_view source, const std::string& language = "en") {
     const auto core_path = support / L"windhawk-core.dll";
     HMODULE core = LoadLibraryExW(core_path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -146,6 +162,7 @@ static Json parse_utf8_source(const fs::path& support, std::string_view source, 
     }
     if (!parsed["metadata"].is_object() || !parsed["metadata"].contains("id")) throw std::runtime_error("Missing Windhawk mod ID");
     if (parsed["initialSettings"].is_null()) parsed["initialSettings"] = Json::array();
+    follow_first_item(Json(parsed["initialSettings"]), parsed["initialSettings"]);
     return parsed;
 }
 
@@ -451,6 +468,9 @@ static fs::path output_folder(const Json& project, const fs::path& project_direc
     auto output = fs::absolute(project_directory / wide(project.at("output").get<std::string>())).lexically_normal();
     if (output != output.root_path() && !output.has_filename()) output = output.parent_path();
     if (output == output.root_path()) throw std::runtime_error("Choose a folder below the drive root.");
+    // The linker replaces each % in the folder that it works in with a random character. From about 215 characters on, nothing in the app works.
+    if (output.parent_path().native().find(L'%') != std::wstring::npos) throw std::runtime_error("Choose a folder that isn't inside one with % in its name. The compiler can't write there.");
+    if (output.native().size() > 214) throw std::runtime_error("Choose a folder with a shorter path. The app wouldn't work there.");
     return output;
 }
 static fs::path export_folder(const fs::path& output) { return output.parent_path() / (output.filename().wstring() + L" Windhawk"); }
@@ -484,7 +504,7 @@ static void move_folder(const fs::path& from, const fs::path& to) {
     for (int attempt = 0;; ++attempt) {
         if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH)) return;
         DWORD error = GetLastError();
-        if (attempt == 60 || (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION)) win_error("Cannot replace the app's folder", error);
+        if (attempt == 60 || (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION)) win_error("Cannot replace the app's folder. Close programs that use files in it", error);
         Sleep(100);
     }
 }
@@ -535,9 +555,10 @@ void kit::recover_output(const Json& project, const fs::path& project_directory)
 
 void kit::quit_output(const Json& project, const fs::path& project_directory, HANDLE cancel) {
     const auto output = output_folder(project, project_directory);
+    AllowSetForegroundWindow(ASFW_ANY); // The app's Settings window may have to ask about unsaved changes.
     ask_host(FindWindowW(host_window_class, portable_host_key(output).c_str()), HostAction::quit);
     for (int attempt = 0; output_running(output); ++attempt) {
-        if (attempt == 100) throw std::runtime_error("Could not quit the app. Quit it from its tray icon.");
+        if (attempt == 100) throw std::runtime_error("The app is still running. If its Settings window asks about unsaved changes, answer it, or quit the app from its tray icon. Then bundle again.");
         if (WaitForSingleObject(cancel, 100) == WAIT_OBJECT_0) throw Canceled();
     }
 }

@@ -159,8 +159,6 @@ class TrayMenu {
         return show(menu, flags, owner, [&](UINT actual) { return TrackPopupMenuEx(menu, actual, x, y, owner, area); });
     }
 
-
-
 public:
     static void attach(HMODULE image, std::wstring_view module_id, HWND app, const Json& added) {
         host = app;

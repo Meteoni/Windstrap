@@ -8,6 +8,7 @@
 #include <winrt/Microsoft.UI.Composition.h>
 #include <winrt/Microsoft.UI.Input.h>
 #include <winrt/Microsoft.UI.Xaml.Hosting.h>
+#include <winrt/Windows.Globalization.NumberFormatting.h>
 #include <winrt/Windows.UI.Core.h>
 #include <algorithm>
 #include <array>
@@ -65,11 +66,13 @@ struct ModulePage : ModuleState {
     std::map<std::string, FieldVisibility> visibility;
     std::vector<std::pair<FrameworkElement, StackPanel>> containers; // Hidden while nothing in them is visible.
     std::vector<SettingsSection> sections;
-    std::map<std::string, std::wstring> typed; // Unsaved text on the Advanced page, and the settings as text.
+    std::map<std::string, std::wstring> typed; // Unsaved text on the Advanced page or in a dialog, and the settings as text.
     bool damaged = false; // The saved settings can't be read.
+    unsigned edition = 0; // Goes up when values in the draft move. Editors from before still get events, but point to where the values were.
 
     bool changed() const { return settings_snapshot(draft) != committed || yaml_text != committed_yaml; }
     bool can_apply() const { return damaged || changed() || typed.contains("yaml"); }
+    void replace_draft(Json next) { draft = std::move(next); ++edition; }
     // The settings as text, without and with what was typed since.
     std::wstring saved_text() const {
         auto source = wide(yaml_text.empty() ? settings_as_yaml(settings_snapshot(draft)) : yaml_text);
@@ -232,8 +235,13 @@ struct SettingsWindow {
     bool preview = false;
     bool has_backdrop = false;
     bool closing = false;
+    ContentDialog open_dialog{nullptr};
+    std::function<Windows::Foundation::IAsyncAction()> question; // What to ask in place of the open dialog.
     bool remember_pane = false;
-    Microsoft::UI::Dispatching::DispatcherQueueTimer timer{nullptr};
+    Microsoft::UI::Dispatching::DispatcherQueueTimer timer{nullptr}, second_click{nullptr};
+    POINT opened_at{};
+    ULONGLONG pressed_at = 0; // With a mouse button, a pen, or a finger.
+    std::map<std::string, FrameworkElement> stops; // Controls of the current page that can get the focus after a change.
 
     SettingsWindow() : window(), catalog(load_json(root / L"resources/app-catalog.json")) {
         if (catalog.value("version", 0) != 1 || catalog.at("modules").empty()) throw std::runtime_error("Invalid app catalog");
@@ -291,9 +299,9 @@ struct SettingsWindow {
                 page.draft = merge_defaults(page.defaults, stored.value("draft", Json::object()), stored.value("sparse", false));
                 page.committed = settings_snapshot(page.draft);
                 page.yaml_text = page.committed_yaml = stored.value("yaml", "");
-            } catch (const std::exception& error) {
+            } catch (const std::exception&) {
                 page.damaged = true;
-                page.notice = {L"Could not load saved settings. " + wide(error.what()), true};
+                page.notice = {L"Could not load saved settings. Apply to replace them with the ones shown here.", true};
             }
             page.collapsed = Json::object();
             try {
@@ -363,10 +371,7 @@ struct SettingsWindow {
             });
             auto add_item = [&](const hstring& name, const std::string& code, const std::string& image) {
                 NavigationViewItem item;
-                TextBlock caption;
-                caption.Text(name);
-                caption.TextTrimming(TextTrimming::CharacterEllipsis);
-                item.Content(caption);
+                item.Content(sidebar_caption(name));
                 item.Icon(sidebar_icon(code));
                 if (!image.empty()) {
                     item.Loaded([image = root / wide(image)](auto const& sender, auto&&) -> fire_and_forget {
@@ -407,7 +412,7 @@ struct SettingsWindow {
             if (current) set_enabled(entries[*current], sender.template as<ToggleSwitch>().IsOn());
         });
         named<Button>(view, L"Resume").Click([this](auto&&, auto&&) {
-            if (!ask_host(host, HostAction::resume_engine)) confirm(view.XamlRoot(), L"Could not resume the modules", {}, {}, L"Close");
+            if (!ask_host(host, HostAction::resume_engine)) show_message(L"Could not resume the modules");
             poll();
         });
         named<SelectorBar>(view, L"Views").SelectionChanged([this](SelectorBar const& bar, auto&&) {
@@ -431,7 +436,26 @@ struct SettingsWindow {
             if (same_view) show_results();
             else render();
         });
+        // The breadcrumb gives its parts any width they want, and would cut off a long name.
+        named<BreadcrumbBar>(view, L"Crumbs").LayoutUpdated([this](auto&&, auto&&) {
+            const auto crumbs = named<BreadcrumbBar>(view, L"Crumbs");
+            if (section && crumbs.ActualWidth()) limit_names(crumbs, (std::max)(100.0, crumbs.ActualWidth() - 80)); // Beside "…" and the arrow
+        });
         named<BreadcrumbBar>(view, L"Crumbs").ItemClicked([this](auto&&, BreadcrumbBarItemClickedEventArgs const& event) { if (!event.Index()) go_back(); });
+        // settings.xaml gives the links other brushes than WinUI, which don't follow the theme on their own.
+        view.ActualThemeChanged([this](auto&&, auto&&) {
+            const auto all = Application::Current().Resources(), own = named<BreadcrumbBar>(view, L"Crumbs").Resources();
+            for (auto [name, brush] : {std::pair(L"BreadcrumbBarForegroundBrush", L"TextFillColorSecondaryBrush"),
+                     {L"BreadcrumbBarNormalForegroundBrush", L"TextFillColorSecondaryBrush"}, {L"BreadcrumbBarHoverForegroundBrush", L"TextFillColorPrimaryBrush"}}) {
+                own.Insert(box_value(name), all.Lookup(box_value(brush)));
+            }
+            // The links are made again, and would lose the focus to a text box.
+            auto focused = Input::FocusManager::GetFocusedElement(view.XamlRoot()).try_as<DependencyObject>();
+            while (focused && focused != named<BreadcrumbBar>(view, L"Crumbs")) focused = Media::VisualTreeHelper::GetParent(focused);
+            refresh_header();
+            named<BreadcrumbBar>(view, L"Crumbs").UpdateLayout();
+            if (focused) focus_on("back");
+        });
         Input::KeyboardAccelerator back;
         back.Key(Windows::System::VirtualKey::Left);
         back.Modifiers(Windows::System::VirtualKeyModifiers::Menu);
@@ -439,11 +463,18 @@ struct SettingsWindow {
         view.KeyboardAcceleratorPlacementMode(Input::KeyboardAcceleratorPlacementMode::Hidden);
         view.KeyboardAccelerators().Append(back);
         view.AddHandler(UIElement::PointerPressedEvent(), box_value(Input::PointerEventHandler([this](auto&&, Input::PointerRoutedEventArgs const& event) {
+            pressed_at = GetTickCount64();
             if (event.GetCurrentPoint(view).Properties().IsXButton1Pressed()) event.Handled(go_back());
+        })), true);
+        view.AddHandler(UIElement::PointerMovedEvent(), box_value(Input::PointerEventHandler([this](auto&&, auto&&) {
+            POINT now;
+            if (GetCursorPos(&now) && (std::abs(now.x - opened_at.x) > GetSystemMetrics(SM_CXDOUBLECLK) / 2 || std::abs(now.y - opened_at.y) > GetSystemMetrics(SM_CYDOUBLECLK) / 2)) {
+                named<UIElement>(view, L"FieldsArea").IsHitTestVisible(true);
+            }
         })), true);
         named<Button>(view, L"Restore").Click([this](auto&&, auto&&) {
             for (auto index : entries[*current].modules) {
-                pages[index].draft = pages[index].defaults;
+                pages[index].replace_draft(pages[index].defaults);
                 pages[index].yaml_text.clear();
                 pages[index].typed.erase("yaml");
                 if (pages[index].can_apply()) pages[index].notice = L"Defaults loaded. Apply to save.";
@@ -458,7 +489,8 @@ struct SettingsWindow {
         });
         auto quit_item = named<NavigationViewItem>(view, L"Quit");
         const auto quit_caption = L"Quit " + wide(catalog.at("name").get<std::string>());
-        quit_item.Content(box_value(quit_caption));
+        quit_item.Content(sidebar_caption(hstring(quit_caption)));
+        set_accessible_name(quit_item, quit_caption);
         ToolTipService::SetToolTip(quit_item, box_value(quit_caption));
         navigation.ItemInvoked([this, quit_item](auto&&, NavigationViewItemInvokedEventArgs const& event) {
             if (event.InvokedItemContainer() == quit_item) quit();
@@ -475,6 +507,10 @@ struct SettingsWindow {
         window.Closed([this](auto&&, auto&&) {
             if (timer) timer.Stop();
             ask_host(host, HostAction::settings_closed);
+            // The host may have asked for a page before it knew. Now it opens Settings again once this process has ended.
+            if (MSG missed; PeekMessageW(&missed, handle, open_settings_message, open_settings_message, PM_REMOVE)) {
+                PostMessageW(host, RegisterWindowMessageW(open_settings_name), missed.wParam, 0);
+            }
             RemovePropW(handle, instance_property.c_str());
             RemovePropW(handle, settings_window_property);
             Application::Current().Exit();
@@ -509,6 +545,14 @@ struct SettingsWindow {
             reinterpret_cast<SettingsWindow*>(data)->open_module(static_cast<uint32_t>(w));
             return 0;
         }
+        if (message == confirm_quit_message) {
+            auto settings = reinterpret_cast<SettingsWindow*>(data);
+            if (!settings->unsaved()) return 0;
+            ShowWindow(hwnd, IsIconic(hwnd) ? SW_RESTORE : SW_SHOW);
+            SetForegroundWindow(hwnd);
+            settings->view.DispatcherQueue().TryEnqueue([settings] { settings->quit(); });
+            return 1;
+        }
         if (message == WM_CLOSE && reinterpret_cast<SettingsWindow*>(data)->unsaved()) {
             reinterpret_cast<SettingsWindow*>(data)->close_unsaved();
             return 0;
@@ -539,7 +583,9 @@ struct SettingsWindow {
         DWORD pid = 0;
         GetWindowThreadProcessId(host, &pid);
         engine_status = read_engine_status(state, pid);
-        for (auto& page : pages) {
+        // Listing the running programs is slow, so do it once for all modules, and only when one waits and somebody can see it.
+        std::optional<std::vector<PROCESSENTRY32W>> programs;
+        if (!IsIconic(handle)) for (auto& page : pages) {
             page.unreachable.clear();
             const auto found = engine_status.find(wide(page.id()));
             if (page.own_process || !page.enabled || (found != engine_status.end() && found->second.processes)) continue;
@@ -547,7 +593,8 @@ struct SettingsWindow {
             const auto targets = page.definition.at("targets").get<std::vector<std::string>>();
             if (targets.empty() && preferences.value("include", Json::array()).empty()) page.unreachable = L"No target processes";
             if (targets.empty() || preferences.value("customOnly", false)) continue;
-            page.unreachable = unreachable_target(targets, page.definition.at("libraries").contains("arm64"));
+            if (!programs) programs = running_programs();
+            page.unreachable = unreachable_target(targets, page.definition.at("libraries").contains("arm64"), *programs);
         }
         try { engine_paused = load_json(state / L"host.json").value("enginePaused", false); }
         catch (const std::exception&) {}
@@ -555,24 +602,59 @@ struct SettingsWindow {
     }
 
     bool unsaved() const { return !closing && std::ranges::any_of(pages, [](const ModulePage& page) { return page.changed() || !page.typed.empty(); }); }
-    fire_and_forget close_unsaved() {
+    // Show a dialog. A question about closing the window can take its place, and brings it back if the user stays.
+    // Dialogs with an editor keep its unsaved text in page.typed["dialog"] until then.
+    fire_and_forget show(ContentDialog dialog, ModulePage* page = nullptr) {
+        bool replaced = false; // Rather than closed by the user, after which it still fades out for a moment.
+        const auto closing_starts = dialog.Closing(auto_revoke, [&](auto&&, auto&&) { replaced = question != nullptr; });
+        try {
+            do {
+                const auto closed = dialog.ShowAsync();
+                open_dialog = dialog;
+                co_await closed;
+                if (open_dialog != dialog) break; // Another one opened while this one was closing.
+                open_dialog = nullptr;
+                if (!question) break;
+                co_await std::exchange(question, nullptr)();
+            } while (replaced && !closing);
+        } catch (const hresult_error&) {} // Another dialog is open.
+        if (page) page->typed.erase("dialog");
+    }
+    void show_message(std::wstring_view title, const hstring& detail = {}) {
+        ContentDialog dialog;
+        dialog.XamlRoot(view.XamlRoot());
+        dialog.Title(box_value(hstring(title)));
+        if (!detail.empty()) dialog.Content(paragraph(detail));
+        dialog.CloseButtonText(L"Close");
+        show(dialog);
+    }
+    bool replace_dialog(std::function<Windows::Foundation::IAsyncAction()> next) {
+        if (!open_dialog) return false;
+        question = std::move(next);
+        open_dialog.Hide();
+        return true;
+    }
+    Windows::Foundation::IAsyncAction close_unsaved() {
+        if (replace_dialog([this] { return close_unsaved(); })) co_return;
         if (IsIconic(handle)) ShowWindow(handle, SW_RESTORE);
         if (!co_await confirm(view.XamlRoot(), L"Unsaved settings", L"You have unsaved settings changes. Are you sure you want to discard them?",
             L"Discard changes", L"Keep editing")) co_return;
         closing = true;
         PostMessageW(handle, WM_CLOSE, 0, 0);
     }
-    fire_and_forget quit() {
+    Windows::Foundation::IAsyncAction quit() {
+        if (replace_dialog([this] { return quit(); })) co_return;
         const auto name = catalog.at("name").get<std::string>();
         const bool discard = unsaved();
         if (!co_await confirm(view.XamlRoot(), label("Quit " + name + "?"), discard ? L"You have unsaved settings changes." : L"",
             L"Quit", L"Cancel", discard ? ContentDialogButton::Close : ContentDialogButton::Primary)) co_return;
         window_layout.on_message(handle, WM_CLOSE, 0);
+        closing = true; // The host asks whether anything is unsaved.
         if (!ask_host(host, HostAction::quit)) {
+            closing = false;
             co_await confirm(view.XamlRoot(), L"The app did not respond", {}, {}, L"Close");
             co_return;
         }
-        closing = true;
         window.Close();
     }
     // Show the module with this key. Returns false when no module has it.
@@ -600,6 +682,36 @@ struct SettingsWindow {
         query.clear();
         named<AutoSuggestBox>(view, L"Search").Text(L"");
     }
+    // Limit the width of each name of the breadcrumb, but not of its symbols.
+    static void limit_names(const DependencyObject& tree, double width) {
+        for (int index = 0; index < Media::VisualTreeHelper::GetChildrenCount(tree); ++index) {
+            const auto child = Media::VisualTreeHelper::GetChild(tree, index);
+            const auto name = child.try_as<TextBlock>();
+            if (!name) limit_names(child, width);
+            else if (name.TextTrimming() == TextTrimming::CharacterEllipsis && name.MaxWidth() != width) name.MaxWidth(width);
+        }
+    }
+    // Drawing the page again takes the focus from the control that was used. Give it to the one in its place, once that can take it.
+    void focus_on(std::string key) {
+        view.DispatcherQueue().TryEnqueue(Microsoft::UI::Dispatching::DispatcherQueuePriority::Low, [this, key = std::move(key)] {
+            const auto stop = stops.find(key);
+            if (stop == stops.end() || open_dialog) return; // The page is behind a dialog that was opened meanwhile.
+            const auto inside = Input::FocusManager::FindFirstFocusableElement(stop->second).try_as<Control>();
+            if (const auto control = inside ? inside : stop->second.try_as<Control>()) control.Focus(FocusState::Programmatic);
+        });
+    }
+    // The second click of a double click would use what the first one opened. A click in another place counts.
+    void ignore_second_click() {
+        if (GetTickCount64() - pressed_at > GetDoubleClickTime() || !GetCursorPos(&opened_at)) return;
+        named<UIElement>(view, L"FieldsArea").IsHitTestVisible(false);
+        if (!second_click) {
+            second_click = view.DispatcherQueue().CreateTimer();
+            second_click.IsRepeating(false);
+            second_click.Tick([this](auto&&, auto&&) { named<UIElement>(view, L"FieldsArea").IsHitTestVisible(true); });
+        }
+        second_click.Interval(std::chrono::milliseconds(GetDoubleClickTime()));
+        second_click.Start();
+    }
     void open_section(size_t module, const std::string& path) {
         const auto scroll = named<ScrollViewer>(view, L"SettingsScroll");
         overview_offset = scroll.VerticalOffset();
@@ -607,7 +719,7 @@ struct SettingsWindow {
         render();
         scroll.UpdateLayout();
         scroll.ChangeView(nullptr, 0.0, nullptr, true);
-        if (auto link = Input::FocusManager::FindFirstFocusableElement(named<BreadcrumbBar>(view, L"Crumbs")).try_as<Control>()) link.Focus(FocusState::Programmatic);
+        focus_on("back");
     }
     // Return to the page that links to this section, where the user left it.
     bool go_back() {
@@ -672,7 +784,7 @@ struct SettingsWindow {
     void show_log() {
         const auto log = log_file(state);
         if (fs::is_regular_file(log)) ShellExecuteW(handle, L"open", log.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-        else confirm(view.XamlRoot(), L"There is no log yet", logging() ? L"Nothing has been logged so far." : L"Turn on debug logging first.", {}, L"Close");
+        else show_message(L"There is no log yet", logging() ? L"Nothing has been logged so far." : L"Turn on debug logging first.");
     }
     // Whether Settings stays closed when the app starts with Windows. The host reads this.
     bool start_in_tray() const { return window_layout.flag("startInTray", true); }
@@ -683,7 +795,7 @@ struct SettingsWindow {
         not_saved({});
         view.DispatcherQueue().TryEnqueue([this] { render(); });
     }
-    void not_saved(const hstring& reason) { confirm(view.XamlRoot(), L"Could not save this option", reason, {}, L"Close"); }
+    void not_saved(const hstring& reason) { show_message(L"Could not save this option", reason); }
     std::wstring start_in_tray_title() const {
         return catalog.value("tray", Json::object()).value("icon", "") == "never" ? L"Start hidden" : L"Start in tray";
     }
@@ -699,6 +811,16 @@ struct SettingsWindow {
     Expander grouping(ModulePage& page, std::string path, std::wstring_view title, StackPanel contents, bool initially_collapsed, bool search_opens = true);
     Button section_link(ModulePage& page, SettingsSection& item);
 };
+
+// Follow what is typed into the text box inside a control. The control itself reports it later, when the user may already have done something else.
+template <typename Changed>
+static void follow_text(Control const& control, Changed changed) {
+    control.GotFocus([changed, followed = false](auto&&, RoutedEventArgs const& event) mutable {
+        auto input = event.OriginalSource().try_as<TextBox>();
+        if (!input || std::exchange(followed, true)) return;
+        input.TextChanged([changed](auto const& sender, auto&&) mutable { changed(std::wstring(sender.template as<TextBox>().Text())); });
+    });
+}
 
 static std::wstring setting_title(const ModulePage& page, const Json& schema, const std::string& declaration) {
     const auto overrides = page.definition.at("presentation").value("fields", Json::object()).value(declaration, Json::object());
@@ -803,6 +925,7 @@ void SettingsWindow::refresh_visibility(ModulePage& page) {
 
 UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& value, const Json& defaults, const std::string& path,
     const std::string& declaration, Level level, bool repeat_item) {
+    const auto place = std::to_string(&page - pages.data()) + ' ' + path; // In stops
     const auto& presentation = page.definition.at("presentation");
     auto overrides = presentation.value("fields", Json::object()).value(declaration, Json::object());
     auto title = repeat_item ? L"Item " + std::to_wstring(std::stoull(path.substr(path.rfind('[') + 1)) + 1)
@@ -817,7 +940,7 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
         if (!description.empty()) {
             auto detail = paragraph(description);
             detail.FontSize(13);
-            detail.Foreground(theme_brush(L"TextFillColorSecondaryBrush"));
+            set_brushes(detail, {{L"Foreground", L"TextFillColorSecondaryBrush"}});
             panel.Children().Append(detail);
         }
         return panel;
@@ -870,16 +993,21 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
                 action.Icon(glyph(direction < 0 ? "\uE74A" : direction > 0 ? "\uE74B" : "\uE74D"));
                 action.Text(direction < 0 ? L"Move up" : direction > 0 ? L"Move down" : L"Remove");
                 action.IsEnabled(direction == 0 || (direction < 0 ? index > 0 : index + 1 < value.size()));
-                action.Click([this, &page, &value, index, direction](auto&&, auto&&) {
+                action.Click([this, &page, &value, index, direction, place](auto&&, auto&&) {
                     if (!direction) value.erase(value.begin() + index);
                     else std::swap(value[index], value[direction < 0 ? index - 1 : index + 1]);
+                    ++page.edition;
+                    page.notice.clear();
                     page.yaml_text.clear();
+                    const auto next = direction ? index + direction : (std::min)(index + 1, value.size()) - 1;
+                    focus_on(value.empty() ? place + " add" : place + '[' + std::to_string(next) + "] actions");
                     render();
                 });
                 menu.Items().Append(action);
             }
             options.Flyout(menu);
             options.IsEnabled(!preview);
+            stops.emplace(place + '[' + std::to_string(index) + "] actions", options);
             Grid::SetColumn(options, 1);
             row.Children().Append(options);
             list.Children().Append(row);
@@ -887,19 +1015,26 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
         StackPanel list_actions;
         list_actions.Orientation(Orientation::Horizontal);
         list_actions.Spacing(8);
-        list_actions.Children().Append(button(L"Add item", [this, &value] {
+        auto add = button(L"Add item", [this, &page, &value, place] {
             value.push_back(nullptr);
+            ++page.edition;
+            focus_on(place + " add");
             render();
-        }));
-        list_actions.Children().Append(button(L"Clear list", [this, &page, &value] {
-            value = Json::array(); page.yaml_text.clear(); render();
-        }));
+        });
+        auto clear = button(L"Clear list", [this, &page, &value, place] {
+            focus_on(place + " clear");
+            value = Json::array(); ++page.edition; page.notice.clear(); page.yaml_text.clear(); render();
+        });
+        stops.emplace(place + " add", add);
+        stops.emplace(place + " clear", clear);
+        list_actions.Children().Append(add);
+        list_actions.Children().Append(clear);
         if (!preview) list.Children().Append(list_actions);
         element = grouping(page, path, title, list, true, false);
     } else {
         FrameworkElement editor{nullptr};
-        auto commit = [this, &page, &value](Json next) {
-            if (rendering || next == value) return;
+        auto commit = [this, &page, &value, edition = page.edition](Json next) {
+            if (rendering || edition != page.edition || next == value) return;
             value = std::move(next);
             page.notice.clear();
             page.yaml_text.clear();
@@ -909,6 +1044,27 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
         // Digit-only editors need a little more space above their visible text.
         constexpr Thickness numeric_padding{8, 5.5, 8, 4.5};
         auto string_value = [&]() { return value.is_string() ? value.get<std::string>() : std::string{}; };
+        // Say below the controls when the text isn't what the format asks for, as Windhawk does. It is still saved.
+        auto add_hint = [](const Grid& controls, const TextBox& box, std::wstring_view expected, auto valid) {
+            auto hint = paragraph(expected);
+            hint.FontSize(13);
+            hint.Margin({0, 4, 0, 0});
+            set_brushes(hint, {{L"Foreground", L"SystemFillColorCautionBrush"}});
+            for (int index = 0; index < 2; ++index) {
+                RowDefinition line;
+                line.Height({0, GridUnitType::Auto});
+                controls.RowDefinitions().Append(line);
+            }
+            Grid::SetRow(hint, 1);
+            Grid::SetColumnSpan(hint, 2);
+            controls.Children().Append(hint);
+            auto check = [hint, valid](const TextBox& box) {
+                const auto written = text(box.Text());
+                hint.Visibility(written.empty() || valid(written) ? Visibility::Collapsed : Visibility::Visible);
+            };
+            check(box);
+            box.TextChanged([check](auto const& sender, auto&&) { check(sender.template as<TextBox>()); });
+        };
         if (defaults.is_boolean()) {
             ToggleSwitch control;
             control.OnContent(nullptr);
@@ -986,6 +1142,23 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
                 if (decimal) commit(std::format("{:.15g}", next));
                 else commit(static_cast<int>(std::round(next)));
             };
+            // The box takes over what is typed when it loses the focus. Follow the text, because Apply or closing the window can come first.
+            follow_text(control, [set_number, box = weak_ref(control), typed = false](const std::wstring& written) mutable {
+                auto control = box.get();
+                if (!control) return;
+                if (written == control.Text()) { // The text that belongs to the box's value.
+                    if (std::exchange(typed, false)) set_number(control.Value());
+                    return;
+                }
+                typed = true;
+                const auto start = written.find_first_not_of(L' ');
+                if (start == written.npos) return set_number(std::numeric_limits<double>::quiet_NaN());
+                const auto number = control.NumberFormatter().as<Windows::Globalization::NumberFormatting::INumberParser>()
+                    .ParseDouble(written.substr(start, written.find_last_not_of(L' ') - start + 1));
+                set_number(number ? number.Value() : control.Value()); // The box goes back to its value if the text isn't a number.
+            });
+            // Show the whole number that is saved. This comes before the slider follows the box.
+            if (!decimal) control.ValueChanged([](NumberBox const& box, auto&&) { if (std::isfinite(box.Value())) box.Value(std::round(box.Value())); });
             if (format == "slider" && schema.contains("min") && schema.contains("max") && maximum > minimum) {
                 Grid controls;
                 ColumnDefinition span, number;
@@ -994,6 +1167,7 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
                 controls.ColumnDefinitions().Append(number);
                 controls.ColumnSpacing(8);
                 Slider slider;
+                set_accessible_name(slider, title);
                 slider.Minimum(minimum);
                 slider.Maximum(maximum);
                 auto step = decimal ? std::pow(10.0, std::floor(std::log10((maximum - minimum) / 100.0))) : 1.0;
@@ -1011,13 +1185,13 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
                     *synchronizing = false;
                     set_number(number);
                 });
-                control.ValueChanged([range = weak_ref(slider), set_number, synchronizing, minimum](auto&&, NumberBoxValueChangedEventArgs const& e) {
+                control.ValueChanged([range = weak_ref(slider), set_number, synchronizing, minimum](NumberBox const& box, auto&&) {
                     if (*synchronizing) return;
                     *synchronizing = true;
-                    auto position = std::isfinite(e.NewValue()) ? e.NewValue() : minimum;
+                    auto position = std::isfinite(box.Value()) ? box.Value() : minimum;
                     if (auto bar = range.get(); bar && bar.Value() != position) bar.Value(position);
                     *synchronizing = false;
-                    set_number(e.NewValue());
+                    set_number(box.Value());
                 });
                 controls.Children().Append(slider);
                 Grid::SetColumn(control, 1);
@@ -1046,10 +1220,13 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
             flyout.Content(picker);
             control.Flyout(flyout);
             auto setting_picker_value = std::make_shared<bool>(false);
-            flyout.Opening([hex_value, picker, format, setting_picker_value](auto&&, auto&&) {
+            auto is_hex = [digits = format == "colorArgb" ? 8u : 6u](const std::string& hex) {
+                return hex.size() == digits && hex.find_first_not_of("0123456789aAbBcCdDeEfF") == hex.npos;
+            };
+            flyout.Opening([hex_value, picker, is_hex, setting_picker_value](auto&&, auto&&) {
                 auto written = text(hex_value.Text());
                 auto hex = written.starts_with('#') ? written.substr(1) : written;
-                if (hex.size() != (format == "colorArgb" ? 8 : 6) || hex.find_first_not_of("0123456789aAbBcCdDeEfF") != hex.npos) return;
+                if (!is_hex(hex)) return;
                 auto rgba = std::stoul(hex, nullptr, 16);
                 *setting_picker_value = true;
                 picker.Color({static_cast<uint8_t>(hex.size() == 8 ? rgba >> 24 : 255), static_cast<uint8_t>(rgba >> 16),
@@ -1073,14 +1250,16 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
             controls.Children().Append(hex_value);
             Grid::SetColumn(control, 1);
             controls.Children().Append(control);
+            add_hint(controls, hex_value, format == "colorArgb" ? L"Enter a color as #AARRGGBB, or leave it empty" : L"Enter a color as #RRGGBB, or leave it empty",
+                [is_hex](const std::string& written) { return written.starts_with('#') && is_hex(written.substr(1)); });
             editor = controls;
         } else if (format == "fontFamily") {
             AutoSuggestBox control;
             control.Text(label(string_value()));
-            control.TextChanged([commit](AutoSuggestBox const& sender, AutoSuggestBoxTextChangedEventArgs const& args) {
+            follow_text(control, [commit](const std::wstring& input) { commit(utf8(input)); });
+            control.TextChanged([](AutoSuggestBox const& sender, AutoSuggestBoxTextChangedEventArgs const& args) {
                 if (args.Reason() != AutoSuggestionBoxTextChangeReason::UserInput) return;
                 auto input = std::wstring(sender.Text());
-                commit(utf8(input));
                 std::set<std::wstring> fonts;
                 LOGFONTW mask{};
                 mask.lfCharSet = DEFAULT_CHARSET;
@@ -1155,7 +1334,7 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
             MenuFlyout menu;
             MenuFlyoutItem manual;
             manual.Text(L"Enter shortcut manually…");
-            manual.Click([this, &page, commit, control, &value, modifiers, names, key_name](auto&&, auto&&) -> fire_and_forget {
+            manual.Click([this, &page, commit, control, &value, modifiers, names, key_name](auto&&, auto&&) {
                 ContentDialog dialog;
                 dialog.XamlRoot(view.XamlRoot());
                 dialog.Title(box_value(L"Enter shortcut"));
@@ -1181,6 +1360,8 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
                     return key >= 7 && key < 255 && key != VK_CONTROL && key != VK_SHIFT && key != VK_MENU &&
                         key != VK_LWIN && key != VK_RWIN && (key < VK_LSHIFT || key > VK_RMENU);
                 };
+                for (const auto& box : boxes) box.Click([&page](auto&&, auto&&) { page.typed["dialog"]; });
+                follow_text(keys, [&page](const std::wstring& input) { page.typed["dialog"] = input; });
                 keys.TextChanged([valid_key, key_name](AutoSuggestBox const& sender, AutoSuggestBoxTextChangedEventArgs const& args) {
                     if (args.Reason() != AutoSuggestionBoxTextChangeReason::UserInput) return;
                     auto query = std::wstring(sender.Text());
@@ -1195,8 +1376,14 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
                     }
                     sender.ItemsSource(items);
                 });
+                // The box keeps Escape for itself, also while it shows no suggestions.
+                keys.PreviewKeyDown([weak_dialog = weak_ref(dialog)](auto const& sender, Input::KeyRoutedEventArgs const& args) {
+                    if (args.Key() != Windows::System::VirtualKey::Escape || sender.template as<AutoSuggestBox>().IsSuggestionListOpen()) return;
+                    args.Handled(true);
+                    if (auto dialog = weak_dialog.get()) dialog.Hide();
+                });
                 auto error = paragraph(L"");
-                error.Foreground(theme_brush(L"SystemFillColorCriticalBrush"));
+                set_brushes(error, {{L"Foreground", L"SystemFillColorCriticalBrush"}});
                 contents.Children().Append(keys);
                 contents.Children().Append(error);
                 dialog.Content(contents);
@@ -1222,8 +1409,7 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
                         args.Cancel(true);
                     }
                 });
-                try { co_await dialog.ShowAsync(); }
-                catch (const hresult_error& error) { page.notice = {error.message(), true}; refresh_status(); }
+                show(dialog, &page);
             });
             menu.Items().Append(manual);
             MenuFlyoutItem clear;
@@ -1262,6 +1448,7 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
                 controls.Children().Append(control);
                 Grid::SetColumn(choose, 1);
                 controls.Children().Append(choose);
+                add_hint(controls, control, L"Enter an absolute path, or leave it empty", [](const std::string& written) { return fs::path(wide(written)).is_absolute(); });
                 set_accessible_name(control, title);
                 editor = controls;
             } else editor = control;
@@ -1309,7 +1496,11 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
         MenuFlyout reset_menu;
         MenuFlyoutItem reset;
         reset.Text(L"Restore default");
-        reset.Click([this, &page, &value, defaults](auto&&, auto&&) { value = defaults; page.yaml_text.clear(); render(); });
+        stops.emplace(place, editor);
+        reset.Click([this, &page, &value, defaults, place](auto&&, auto&&) {
+            focus_on(place);
+            value = defaults; page.notice.clear(); page.yaml_text.clear(); render();
+        });
         reset_menu.Items().Append(reset);
         if (!preview) row.ContextFlyout(reset_menu);
         if (level == Level::nested) element = row;
@@ -1431,6 +1622,8 @@ void SettingsWindow::render() {
     member_switches.clear();
     editors.clear();
     results.clear();
+    stops.clear();
+    if (section) stops.emplace("back", named<BreadcrumbBar>(view, L"Crumbs"));
     if (!current) render_home(panel);
     else if (advanced) render_advanced(entries[*current], panel);
     else if (section) render_fields(pages[section->first], panel, Layout::links, section->second);
@@ -1498,16 +1691,8 @@ void SettingsWindow::render_home(StackPanel panel) {
             row.Height({1, unit});
             contents.RowDefinitions().Append(row);
         }
-        auto columns = [](Grid const& grid, std::initializer_list<GridUnitType> units) {
-            for (auto unit : units) {
-                ColumnDefinition column;
-                column.Width({1, unit});
-                grid.ColumnDefinitions().Append(column);
-            }
-            grid.ColumnSpacing(9);
-        };
-        Grid title;
-        columns(title, {GridUnitType::Auto, GridUnitType::Star});
+        auto title = columns({GridUnitType::Auto, GridUnitType::Star});
+        title.ColumnSpacing(9);
         ContentPresenter icon;
         icon.Content(sidebar_icon(entry.glyph));
         icon.VerticalAlignment(VerticalAlignment::Center);
@@ -1544,15 +1729,15 @@ void SettingsWindow::render_home(StackPanel panel) {
         description.FontSize(13);
         description.MaxLines(3);
         description.TextTrimming(TextTrimming::CharacterEllipsis);
-        description.Foreground(theme_brush(L"TextFillColorSecondaryBrush"));
+        set_brushes(description, {{L"Foreground", L"TextFillColorSecondaryBrush"}});
         if (!about.empty()) ToolTipService::SetToolTip(description, box_value(about));
         Grid::SetRow(description, 1);
         contents.Children().Append(description);
 
-        Grid footer;
-        columns(footer, {GridUnitType::Star, GridUnitType::Auto});
+        auto footer = columns({GridUnitType::Star, GridUnitType::Auto});
+        footer.ColumnSpacing(9);
         footer.Margin({0, 8, 0, 0});
-        auto open = button(L"Settings", [this, index] { go_to(index); });
+        auto open = button(L"Settings", [this, index] { go_to(index); ignore_second_click(); });
         set_accessible_name(open, L"Open " + wide(entry.name));
         enabled.Margin({0, 0, -4, 0});
         Grid::SetColumn(enabled, 1);
@@ -1561,8 +1746,8 @@ void SettingsWindow::render_home(StackPanel panel) {
         Grid::SetRow(footer, 2);
         contents.Children().Append(footer);
         home_cards.push_back({enabled, status});
-        auto tile = card(contents, {14, 12, 14, 10});
-        if (has_backdrop) tile.Background(theme_brush(L"AcrylicInAppFillColorDefaultBrush")); // Blur the picture behind the text.
+        // Blur a picture behind the text.
+        auto tile = card(contents, {14, 12, 14, 10}, has_backdrop ? L"AcrylicInAppFillColorDefaultBrush" : L"CardBackgroundFillColorDefaultBrush");
         cards.Children().Append(tile);
     }
     // Fit as many columns as the width allows, with cards in a row sharing its height.
@@ -1706,7 +1891,6 @@ void SettingsWindow::render_advanced(const Entry& entry, StackPanel panel) {
         return control;
     };
 
-
     auto settings_text = [&] {
         for (auto page : members) {
             auto box = text_area(L"Settings of " + page->name() + L" as JSON");
@@ -1715,7 +1899,7 @@ void SettingsWindow::render_advanced(const Entry& entry, StackPanel panel) {
             auto save = button(L"Save", [this, page, box, kept, tell] {
                 try {
                     const auto values = unflatten_values(Json::parse(text(box.Text())));
-                    page->draft = merge_defaults(page->defaults, settings_from_yaml(values.dump(), page->schema), true);
+                    page->replace_draft(merge_defaults(page->defaults, settings_from_yaml(values.dump(), page->schema), true));
                     page->yaml_text.clear();
                     page->typed.erase("yaml");
                 } catch (const Json::exception&) { return tell({L"Invalid JSON data", true}); }
@@ -1813,7 +1997,7 @@ void SettingsWindow::render_advanced(const Entry& entry, StackPanel panel) {
             box.Text(initial);
             box.PlaceholderText(L"Process names/paths, one per line, for example:\nnotepad.exe\n%ProgramFiles%\\Notepad++\\notepad++.exe\nC:\\Windows\\system32\\*");
             auto warning = secondary(L"");
-            warning.Foreground(theme_brush(L"SystemFillColorCautionBrush"));
+            set_brushes(warning, {{L"Foreground", L"SystemFillColorCautionBrush"}});
             warning.Visibility(Visibility::Collapsed);
             auto last_saved = std::make_shared<hstring>(initial);
             Button save;
@@ -1912,12 +2096,7 @@ void SettingsWindow::render_advanced(const Entry& entry, StackPanel panel) {
 }
 // A card that opens a section on a page of its own.
 Button SettingsWindow::section_link(ModulePage& page, SettingsSection& item) {
-    Grid row;
-    for (auto unit : {GridUnitType::Star, GridUnitType::Auto, GridUnitType::Auto}) {
-        ColumnDefinition column;
-        column.Width({1, unit});
-        row.ColumnDefinitions().Append(column);
-    }
+    auto row = columns({GridUnitType::Star, GridUnitType::Auto, GridUnitType::Auto});
     row.ColumnSpacing(12);
     StackPanel texts;
     texts.Spacing(2);
@@ -1931,7 +2110,7 @@ Button SettingsWindow::section_link(ModulePage& page, SettingsSection& item) {
     Shapes::Ellipse unsaved;
     unsaved.Width(8);
     unsaved.Height(8);
-    unsaved.Fill(theme_brush(L"AccentFillColorDefaultBrush"));
+    set_brushes(unsaved, {{L"Fill", L"AccentFillColorDefaultBrush"}});
     unsaved.Visibility(Visibility::Collapsed);
     ToolTipService::SetToolTip(unsaved, box_value(L"Unsaved changes"));
     auto chevron = glyph("\xEE\x9D\xAC");
@@ -1939,10 +2118,9 @@ Button SettingsWindow::section_link(ModulePage& page, SettingsSection& item) {
     Grid::SetColumn(unsaved, 1);
     Grid::SetColumn(chevron, 2);
     for (UIElement part : {UIElement(texts), UIElement(unsaved), UIElement(chevron)}) row.Children().Append(part);
-    auto link = button(L"", [this, module = static_cast<size_t>(&page - pages.data()), path = item.path] { open_section(module, path); });
+    auto link = button(L"", [this, module = static_cast<size_t>(&page - pages.data()), path = item.path] { open_section(module, path); ignore_second_click(); });
     link.Content(row);
-    link.Background(theme_brush(L"CardBackgroundFillColorDefaultBrush"));
-    link.BorderBrush(theme_brush(L"CardStrokeColorDefaultBrush"));
+    set_brushes(link, {{L"Background", L"CardBackgroundFillColorDefaultBrush"}, {L"BorderBrush", L"CardStrokeColorDefaultBrush"}});
     link.CornerRadius({7, 7, 7, 7});
     link.Padding({14, 10, 14, 10});
     link.HorizontalAlignment(HorizontalAlignment::Stretch);
@@ -2039,6 +2217,7 @@ void SettingsWindow::apply(ModulePage& page) {
             : result == 4 ? L"Settings saved, but the module could not use them. " + wide(load_json(page.directory / L"controller.json").value("detail", ""))
             : L"Settings saved, but the app did not respond.", !done};
         page.saved_at = done ? GetTickCount64() : 0;
+        page.read_controller(); // Applying can start the module. poll() would clear the notice because of that.
     } catch (const std::exception& error) { page.notice = {L"Could not save settings. " + wide(error.what()), true}; }
     refresh_status();
 }
@@ -2052,7 +2231,7 @@ bool SettingsWindow::read_texts(bool open_mistake) {
         std::optional<size_t> line;
         try {
             auto source = utf8(typed->second);
-            page.draft = merge_defaults(page.defaults, settings_from_yaml(source, page.schema), true);
+            page.replace_draft(merge_defaults(page.defaults, settings_from_yaml(source, page.schema), true));
             page.yaml_text = std::move(source);
             page.typed.erase(typed);
             page.notice.clear();

@@ -13,6 +13,13 @@
 
 using namespace kit;
 
+static Json load_catalog(const fs::path& path) {
+    try { return Json::parse(read_file(path)); }
+    catch (const std::exception&) {
+        throw std::runtime_error("This file of the app is missing or damaged, or its path is too long:\n" + utf8(path.wstring()) + "\n\nGet a new copy of the app, or move it to a folder with a shorter path.");
+    }
+}
+
 struct TrayHost {
     struct Module {
         std::string id;
@@ -25,26 +32,64 @@ struct TrayHost {
         HWND host = nullptr;
         size_t index = 0;
         ULONGLONG applied = 0; // When its settings last changed.
+        ULONGLONG unloading = 0; // When other programs were last told to unload it for a restart.
         bool active = false;   // Whether the engine was last told to load it.
         bool symbols = false, failed = false; // It is loading symbols, or it couldn't load after that.
         std::string problem;   // Why it could not be installed.
+        Json definition;       // What to install when it is started again after that.
+        std::string refused;   // Why the engine could not be told about its last change.
+        bool untold = false;   // Its file was in use, so try again.
+        Json preferences = Json::object(); // Only this program changes them, so it reads them once.
+        bool unreadable = false; // They can't be read, so nobody knows whether and where the module may run.
         HANDLE wait = nullptr;
         Handle process;
         EngineSession::Target target;
-        void report(std::string_view status, std::string_view detail = {}) const {
-            // This is only what Settings shows, so go on without it, for example when the disk is full.
-            try { save_json(state / L"controller.json", {{"state", status}, {"pid", pid}, {"enabled", enabled}, {"detail", detail}}); }
-            catch (const std::exception&) {}
+        Json reported;           // The last report.
+        bool unsaved = false;    // It could not be saved.
+        void report(std::string_view status, std::string_view detail = {}) {
+            const auto earlier = std::exchange(reported, {{"state", status}, {"pid", pid}, {"enabled", enabled}, {"detail", detail}});
+            if (reported != earlier) save_report(); // Each file waits for the disk.
+        }
+        void save_report() {
+            // This is only what Settings shows, so go on without it and try again later, for example when the file is in use.
+            try {
+                save_json(state / L"controller.json", reported);
+                unsaved = false;
+            } catch (const std::exception&) {
+                unsaved = true;
+                SetTimer(host, report_timer, 1000, nullptr);
+            }
+        }
+        void read_preferences() {
+            try {
+                preferences = load_json(preferences_file(state));
+                unreadable = !valid_preferences(preferences);
+            } catch (const std::exception&) { unreadable = true; }
+            if (unreadable) preferences = Json::object();
+        }
+        void save_preferences(const Json& changes) {
+            if (unreadable) throw std::runtime_error("The saved options can't be read");
+            auto changed = preferences;
+            changed.update(changes);
+            save_json(preferences_file(state), changed);
+            preferences = std::move(changed);
+        }
+        Json saved_settings() const {
+            try {
+                auto values = load_json(state / L"settings.json").at("values");
+                if (values.is_object()) return values;
+            } catch (const std::exception&) {}
+            throw UnusableSettings("The saved settings can't be read. Apply them again in Settings, or restart the module.");
         }
         void log_error(std::string_view detail) const {
-            if (logging_mode(read_worker_preferences(state)) != "off") write_log(state.parent_path(), "[" + id + "] " + std::string(detail));
+            if (logging_mode(preferences) != "off") write_log(state.parent_path(), "[" + id + "] " + std::string(detail));
         }
     };
 
     fs::path folder = fs::canonical(executable_directory()); // The engine compares full paths.
     fs::path app = folder / L"app";
     fs::path state = folder / L"data";
-    Json catalog = load_json(app / L"resources/app-catalog.json");
+    Json catalog = load_catalog(app / L"resources/app-catalog.json");
     std::wstring instance_key = portable_host_key(folder);
     std::wstring name = wide(catalog.at("name").get<std::string>());
     Json tray = tray_definition(catalog, catalog.at("modules"));
@@ -56,7 +101,7 @@ struct TrayHost {
     UINT explorer_restarted = RegisterWindowMessageW(L"TaskbarCreated");
     UINT open_page = RegisterWindowMessageW(open_settings_name);
     UINT module_icon_changed = RegisterWindowMessageW(module_icon_name);
-    bool tray_registered = false, quitting = false;
+    bool tray_registered = false, had_icon = false, quitting = false;
     bool tray_only = wcsstr(GetCommandLineW(), L" -tray-only"); // Started when the user signed in.
     bool settings_closing = false, reopen_settings = false;
     uint32_t requested_page = 0;
@@ -73,12 +118,13 @@ struct TrayHost {
     const std::string shown_icon = tray.value("icon", "always");
     bool waiting_for_icon = false;
     bool started_quietly = tray_only; // Or something of the app has been seen since it started.
+    static constexpr PCWSTR quitting_property = L"Windstrap.Quitting";
     static constexpr UINT tray_message = WM_APP + 8;
     static constexpr UINT process_exited_message = WM_APP + 10;
     static constexpr UINT settings_exited_message = WM_APP + 11;
     static constexpr UINT explorer_crashed_message = WM_APP + 12;
     static constexpr UINT mod_task_message = WM_APP + 13;
-    static constexpr UINT_PTR icon_timer = 0x10000, symbols_timer = 0x10001;
+    static constexpr UINT_PTR icon_timer = 0x10000, symbols_timer = 0x10001, unload_timer = 0x10002, report_timer = 0x10003;
 
     ~TrayHost() {
         if (crashes) EvtClose(crashes);
@@ -94,23 +140,27 @@ struct TrayHost {
         auto error = GetLastError();
         // A copy that runs as administrator denies access to an ordinary one.
         if (!instance && error != ERROR_ACCESS_DENIED) win_error("Create app instance mutex", error);
-        if (!instance || error == ERROR_ALREADY_EXISTS) {
+        for (int attempt = 0; !instance || error == ERROR_ALREADY_EXISTS; ++attempt) {
             if (tray_only) return 0;
-            for (int attempt = 0; attempt < 40; ++attempt) {
-                if (auto existing = FindWindowW(host_window_class, instance_key.c_str())) {
-                    DWORD pid;
-                    GetWindowThreadProcessId(existing, &pid);
-                    AllowSetForegroundWindow(pid);
-                    PostMessageW(existing, open_page, 0, 0);
-                    return 0;
-                }
-                Sleep(25);
+            const auto existing = FindWindowW(host_window_class, instance_key.c_str());
+            if (existing && !GetPropW(existing, quitting_property)) {
+                DWORD pid;
+                GetWindowThreadProcessId(existing, &pid);
+                AllowSetForegroundWindow(pid);
+                PostMessageW(existing, open_page, 0, 0);
+                return 0;
             }
-            throw std::runtime_error("The app is starting or being rebuilt");
+            // One that is quitting ends within 6.5 seconds. Then this one takes its place.
+            if (attempt == 320) throw std::runtime_error("The app is starting or being rebuilt");
+            instance.reset();
+            Sleep(25);
+            instance.reset(CreateMutexW(nullptr, FALSE, (L"Local\\" + instance_key).c_str()));
+            error = GetLastError();
         }
         try {
             fs::create_directories(state);
-            save_json(state / L"host.json", load_host_state());
+            if (!fs::exists(state / L"host.json")) save_json(state / L"host.json", load_host_state());
+            else write_file(state / L"host.json.tmp", {}); // Another program may only have the file itself open.
         } catch (const std::exception&) {
             throw std::runtime_error(utf8(name) + " can't save changes in its folder. Move it to another one.");
         }
@@ -129,16 +179,13 @@ struct TrayHost {
             0, 0, 0, 0, nullptr, nullptr, program, this);
         if (!window) win_error("Create tray host window");
 
-        // Let the tray menu follow the dark theme. Windhawk uses the same undocumented function, SetPreferredAppMode(AllowDark).
-        if (auto theme = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) {
-            if (auto set_mode = reinterpret_cast<int(WINAPI*)(int)>(GetProcAddress(theme, MAKEINTRESOURCEA(135)))) set_mode(1);
-        }
+        follow_theme();
         icon = LoadIconW(program, MAKEINTRESOURCEW(101));
         if (!icon) icon = LoadIconW(nullptr, IDI_APPLICATION);
         // Mods in ordinary processes must still reach an app that runs as administrator.
         ChangeWindowMessageFilterEx(window, open_page, MSGFLT_ALLOW, nullptr);
         ChangeWindowMessageFilterEx(window, explorer_restarted, MSGFLT_ALLOW, nullptr);
-        engine_paused = load_host_state().value("enginePaused", false);
+        engine_paused = load_host_state().value("enginePaused", Json()) == true;
         std::string engine_error;
         try { engine = std::make_unique<EngineSession>(app, state, name, [window = window] { PostMessageW(window, mod_task_message, 0, 0); }); }
         catch (const std::exception& failure) { engine_error = failure.what(); }
@@ -156,8 +203,8 @@ struct TrayHost {
             fs::create_directories(module.state);
             std::error_code ignored;
             fs::remove(module.state / L"worker.log", ignored); // Earlier versions kept a log for each module, which only grew.
-            const auto preferences = read_worker_preferences(module.state);
-            module.enabled = !preferences.contains("enabled") || preferences["enabled"] != false;
+            module.read_preferences();
+            module.enabled = module.preferences.value("enabled", Json()) != false;
             const auto path = module.state / L"settings.json";
             try {
                 auto stored = load_json(path, {{"version", 1}, {"values", Json::object()}});
@@ -173,10 +220,8 @@ struct TrayHost {
                 }
             } catch (const std::exception&) {} // Leave a damaged snapshot available for repair in Settings.
             module.own_menu = definition.value("trayMenu", false) && (shown_icon != "always" || !added_items(module).empty());
-            if (engine) try {
-                module.target = engine->install(app / L"modules", definition);
-                engine_files.merge(std::set(module.target.files));
-            } catch (const std::exception& failure) { module.problem = failure.what(); }
+            if (engine) install(module, definition);
+            engine_files.merge(std::set(module.target.files));
             if (engine && module.own_process) try { engine->adopt_storage(module.id, module.state); }
             catch (const std::exception& failure) { module.log_error(failure.what()); } // The mod starts without its earlier data.
         }
@@ -199,6 +244,16 @@ struct TrayHost {
         return 0;
     }
 
+    void install(Module& module, Json definition) {
+        try {
+            module.target = engine->install(app / L"modules", definition);
+            module.problem.clear();
+        } catch (const std::exception& failure) {
+            module.problem = failure.what();
+            module.definition = std::move(definition);
+        }
+    }
+
     Json load_host_state() const {
         try {
             auto stored = load_json(state / L"host.json");
@@ -206,6 +261,8 @@ struct TrayHost {
         } catch (const std::exception&) {}
         return Json::object();
     }
+
+    void save_host_state() const { save_json(state / L"host.json", {{"enginePaused", engine_paused}}); }
 
     // The user's choice for when the app starts with Windows, which Settings saves.
     bool start_in_tray() const {
@@ -217,7 +274,7 @@ struct TrayHost {
     void follow_output() {
         std::map<std::string, std::string> wanted;
         for (const auto& module : modules) if (module.injected) {
-            if (auto mode = logging_mode(read_worker_preferences(module.state)); mode != "off") wanted.emplace(module.id, std::move(mode));
+            if (auto mode = logging_mode(module.preferences); mode != "off") wanted.emplace(module.id, std::move(mode));
         }
         if (wanted == logged) return;
         logged = wanted;
@@ -250,16 +307,29 @@ struct TrayHost {
         bool critical = false;
         for (auto& module : modules) {
             std::string detail = error.empty() ? module.problem : error;
-            const bool active = module.enabled && !module.stopping && !paused(module) && module.problem.empty();
+            const bool active = module.enabled && !module.stopping && !paused(module) && module.problem.empty() && !module.unreadable;
             if (engine && detail.empty() && (!changed || changed == &module)) try {
+                module.refused.clear();
                 if (std::exchange(module.active, active) != active) {
                     if (active) engine->forget_failures(module.id);
                     module.symbols = module.failed = false;
                 }
-                // Settings that can't be used mustn't keep a module from being turned off.
-                const auto values = active ? load_json(module.state / L"settings.json").at("values") : module.target.values;
-                engine->configure(module.id, module.target, read_worker_preferences(module.state), values, active);
-            } catch (const std::exception& failure) { detail = failure.what(); }
+                module.untold = false;
+                try {
+                    engine->configure(module.id, module.target, module.preferences, active ? module.saved_settings() : module.target.values, active);
+                } catch (const UnusableSettings& failure) {
+                    // They mustn't keep the module in a program that is excluded now. Go on with the last ones that it could use, if any.
+                    module.refused = failure.what();
+                    engine->configure(module.id, module.target, module.preferences, module.target.values, !module.target.values.is_null());
+                }
+            } catch (const std::exception& failure) {
+                module.refused = failure.what();
+                // Until then the engine goes on with what it was told before, also in a program that is excluded now.
+                module.untold = true;
+                SetTimer(window, unload_timer, 3000, nullptr);
+            }
+            if (detail.empty()) detail = module.refused;
+            if (module.unreadable && detail.empty()) detail = "The saved options can't be read. Turn the module off and on to start over.";
             const auto& programs = module.target.processes;
             if (active) {
                 wanted.insert(programs.begin(), programs.end());
@@ -282,7 +352,6 @@ struct TrayHost {
             error = failure.what();
             for (auto& module : modules) if (module.enabled) module.report("stopped", error);
         }
-        if (!quitting) save_json(state / L"host.json", {{"enginePaused", engine_paused}});
         if (changed && !error.empty()) throw std::runtime_error(error);
     }
 
@@ -306,6 +375,7 @@ struct TrayHost {
         engine_paused = true;
         apply_engine();
         open_settings();
+        save_host_state();
     }
 
     // Follow modules that load symbols, and tell when one can't load because of them.
@@ -382,8 +452,10 @@ struct TrayHost {
         }
         if (!tray_registered) notify(NIM_ADD);
         if (tray_registered) return;
-        if (tray_only) SetTimer(window, icon_timer, 5000, nullptr); // The taskbar may not be ready yet.
-        else open_settings();
+        if (tray_only || had_icon) { // The taskbar may not be ready yet, or not again.
+            waiting_for_icon = true;
+            SetTimer(window, icon_timer, 5000, nullptr);
+        } else open_settings();
     }
 
     // An item in the tray menu can name a module or a group of combined modules.
@@ -414,6 +486,7 @@ struct TrayHost {
         wcsncpy_s(data.szTip, name.c_str(), _TRUNCATE);
         BOOL success = Shell_NotifyIconW(action, &data);
         tray_registered = action == NIM_ADD && success;
+        had_icon |= tray_registered;
     }
 
     // Start the program that has the windows, with the same lifetime as this one. Returns its process and process ID.
@@ -434,6 +507,19 @@ struct TrayHost {
         return {std::move(process), child.dwProcessId};
     }
 
+    HWND settings_window() const {
+        if (!settings) return nullptr;
+        std::pair<DWORD, HWND> search{settings_pid, nullptr};
+        EnumWindows([](HWND candidate, LPARAM data) -> BOOL {
+            auto& [wanted, found] = *reinterpret_cast<std::pair<DWORD, HWND>*>(data);
+            DWORD pid;
+            GetWindowThreadProcessId(candidate, &pid);
+            if (pid == wanted && GetPropW(candidate, settings_window_property)) found = candidate;
+            return !found;
+        }, reinterpret_cast<LPARAM>(&search));
+        return search.second;
+    }
+
     void open_settings(uint32_t page = 0) {
         if (settings) {
             requested_page = page;
@@ -441,15 +527,10 @@ struct TrayHost {
                 reopen_settings = true;
                 return;
             }
-            EnumWindows([](HWND candidate, LPARAM data) -> BOOL {
-                DWORD pid;
-                GetWindowThreadProcessId(candidate, &pid);
-                auto host = reinterpret_cast<const TrayHost*>(data);
-                if (pid != host->settings_pid || !GetPropW(candidate, settings_window_property)) return TRUE;
-                AllowSetForegroundWindow(pid);
-                PostMessageW(candidate, open_settings_message, host->requested_page, 0);
-                return FALSE;
-            }, reinterpret_cast<LPARAM>(this));
+            if (auto existing = settings_window()) {
+                AllowSetForegroundWindow(settings_pid);
+                PostMessageW(existing, open_settings_message, requested_page, 0);
+            }
             return;
         }
         auto [process, pid] = start_ui(L"--page " + std::to_wstring(page));
@@ -481,6 +562,7 @@ struct TrayHost {
             return;
         }
         module.stopping = false;
+        if (!module.problem.empty()) install(module, module.definition);
         if (!module.own_process) { apply_engine({}, &module); return; }
         try { apply_engine({}, &module); }
         catch (const std::exception&) { return; } // Already reported.
@@ -519,7 +601,7 @@ struct TrayHost {
                 TerminateProcess(module.process.get(), 1);
                 win_error("Start the module's process", error);
             }
-            module.report("running");
+            module.report("running", module.refused);
         } catch (const std::exception& failure) {
             if (!module.process) module.pid = 0;
             module.log_error(failure.what());
@@ -529,7 +611,7 @@ struct TrayHost {
     void start_processes() {
         if (!engine) return;
         for (auto& module : modules) {
-            if (module.own_process && module.enabled && !module.process && !module.stopping && module.problem.empty()) launch(module);
+            if (module.own_process && module.enabled && !module.process && !module.stopping && module.problem.empty() && !module.unreadable) launch(module);
         }
     }
 
@@ -541,13 +623,13 @@ struct TrayHost {
     }
 
     void stop(Module& module, bool restart) {
-        if (restart && !module.enabled) return;
+        if (restart && (!module.enabled || module.unreadable)) return;
         if (!module.process) {
-            if (restart && !module.injected) { start(module); return; }
+            if (restart && (!module.injected || !module.problem.empty())) { start(module); return; }
             // Unload first. The timer loads the module again once its hooks are gone.
             module.stopping = restart;
+            if (restart) load_later(module);
             apply_engine({}, &module);
-            if (restart) SetTimer(window, module.index + 1, 1500, nullptr);
             return;
         }
         module.restart = restart;
@@ -555,13 +637,37 @@ struct TrayHost {
         apply_engine({}, &module);
     }
 
+    void load_later(Module& module) {
+        module.unloading = GetTickCount64();
+        SetTimer(window, module.index + 1, 1500, nullptr);
+    }
+    // A program that is busy with another module unloads this one later, and wouldn't notice its restart before that.
+    // One that hangs never does, so only wait as long as for a process that has to end.
+    bool still_loaded(const Module& module) {
+        if (!module.stopping || GetTickCount64() - module.unloading > 6500) return false;
+        const auto status = read_engine_status(state, GetCurrentProcessId());
+        const auto found = status.find(wide(module.id));
+        if (found == status.end() || !found->second.processes) return false;
+        SetTimer(window, module.index + 1, 250, nullptr);
+        return true;
+    }
+
     // Save the launch preference before changing the running module.
     void set_enabled(Module& module, bool enabled) {
         if (module.enabled == enabled) return;
-        auto preferences = read_worker_preferences(module.state);
-        preferences["enabled"] = enabled;
-        save_json(module.state / L"preferences.json", preferences);
+        if (module.unreadable) module.read_preferences(); // Another program may only have had the file open.
+        const bool start_over = module.unreadable;
+        if (start_over) {
+            fs::copy_file(preferences_file(module.state), module.state / L"preferences-damaged.json", fs::copy_options::overwrite_existing);
+            module.unreadable = false;
+        }
+        try { module.save_preferences({{"enabled", enabled}}); }
+        catch (const std::exception&) {
+            module.unreadable = start_over; // It must not run without the options that nobody could read.
+            throw;
+        }
         module.enabled = enabled;
+        follow_output(); // If they could only be read now.
         if (enabled) start(module);
         else stop(module, false);
     }
@@ -574,7 +680,8 @@ struct TrayHost {
         GetExitCodeProcess(module.process.get(), &code);
         // A mod can ask to start again with new settings, which ends its process.
         if (!module.stopping && !code && module.applied && GetTickCount64() - module.applied < 5000) module.stopping = module.restart = true;
-        const std::string detail = module.stopping ? paused(module) ? "Paused" : "" : code == mod_not_loaded_code ? "The module could not be loaded"
+        const std::string detail = module.stopping ? paused(module) ? "Paused" : ""
+            : code == mod_not_loaded_code ? module.refused.empty() ? "The module could not be loaded" : module.refused
             : "The module exited (" + std::to_string(code) + ")";
         if (!module.stopping && code) module.log_error(detail);
         module.process.reset();
@@ -587,7 +694,7 @@ struct TrayHost {
             // Give the other programs time to unload it too.
             module.stopping = true;
             module.report("stopping");
-            SetTimer(window, module.index + 1, 1500, nullptr);
+            load_later(module);
         } else if (restart) start(module);
         else if (code == mod_not_loaded_code && module.symbols) {
             symbols_failed(module, detail);
@@ -600,10 +707,21 @@ struct TrayHost {
 
     void quit() {
         if (std::exchange(quitting, true)) return;
+        SetPropW(window, quitting_property, HANDLE(1));
         notify(NIM_DELETE);
         for (auto& module : modules) if (module.process) expect_exit(module);
         apply_engine();
         if (std::ranges::none_of(modules, [](const auto& module) { return bool(module.process); })) DestroyWindow(window);
+    }
+
+    // Settings asks first if it has unsaved changes. It can't if it doesn't respond.
+    void ask_to_quit() {
+        DWORD_PTR asking = 0;
+        if (auto existing = settings_window(); existing && !quitting) {
+            AllowSetForegroundWindow(settings_pid);
+            SendMessageTimeoutW(existing, confirm_quit_message, 0, 0, SMTO_ABORTIFHUNG, 2000, &asking);
+        }
+        if (!asking) quit();
     }
 
     // What the author adds to the menu of a module that has its own.
@@ -638,10 +756,14 @@ struct TrayHost {
     void choose(const Json& item, bool on) {
         const auto& action = item.at("action");
         if (action == "settings") open_settings();
-        else if (action == "quit") quit();
-        else for (auto module : targets(item.value("module", ""))) {
-            if (action == "restart") stop(*module, true);
-            else if (action == "toggle") set_enabled(*module, !on);
+        else if (action == "quit") ask_to_quit();
+        else {
+            std::exception_ptr failure; // One module of a group mustn't keep the others from changing.
+            for (auto module : targets(item.value("module", ""))) try {
+                if (action == "restart") stop(*module, true);
+                else if (action == "toggle") set_enabled(*module, !on);
+            } catch (const std::exception&) { failure = std::current_exception(); }
+            if (failure) std::rethrow_exception(failure);
         }
     }
 
@@ -677,8 +799,10 @@ struct TrayHost {
         if (action == HostAction::resume_engine) {
             engine_paused = false;
             last_crash = 0;
+            for (auto& module : modules) if (module.stopping && module.process) start(module); // Once its process has ended.
             apply_engine();
             start_processes();
+            save_host_state();
             return 1;
         }
         if (!data.cbData || !data.lpData) return 0;
@@ -691,7 +815,7 @@ struct TrayHost {
             catch (const std::exception&) { return 0; }
         }
         if (action == HostAction::restart) {
-            if (!module->enabled) return 0;
+            if (!module->enabled || module->unreadable) return 0;
             if (module->stopping) return 1; // It is already on its way.
             stop(*module, true);
             return 1;
@@ -700,11 +824,8 @@ struct TrayHost {
         if (action == HostAction::logging) {
             auto mode = body.substr(space + 1);
             if (mode != "off" && mode != "mod" && mode != "detailed") return 0;
-            try {
-                auto preferences = read_worker_preferences(module->state);
-                preferences["logging"] = mode;
-                save_json(module->state / L"preferences.json", preferences);
-            } catch (const std::exception&) { return 0; }
+            try { module->save_preferences({{"logging", mode}}); }
+            catch (const std::exception&) { return 0; }
             follow_output();
             try { apply_engine({}, &*module); }
             catch (const std::exception&) {} // Saved, and the module's status says what is wrong.
@@ -715,9 +836,9 @@ struct TrayHost {
             if (!module->injected) return 0;
             try {
                 auto lists = Json::parse(body.substr(space + 1));
-                auto preferences = read_worker_preferences(module->state);
-                for (auto key : {"include", "exclude", "customOnly", "criticalPatterns"}) if (lists.contains(key)) preferences[key] = lists[key];
-                save_json(module->state / L"preferences.json", preferences);
+                Json changes = Json::object();
+                for (auto key : {"include", "exclude", "customOnly", "criticalPatterns"}) if (lists.contains(key)) changes[key] = lists[key];
+                module->save_preferences(changes);
             } catch (const std::exception&) { return 0; }
             try { apply_engine({}, &*module); }
             catch (const std::exception&) {}
@@ -725,9 +846,21 @@ struct TrayHost {
         }
         if (action != HostAction::apply) return 0;
         module->applied = GetTickCount64();
+        const bool refused = !module->refused.empty();
         try { apply_engine({}, &*module); }
         catch (const std::exception&) { return 4; }
+        // It may have ended because it couldn't use the settings before.
+        if (refused && module->own_process && module->enabled && !module->process && !module->stopping) launch(*module);
         return module->enabled ? 5 : 2;
+    }
+
+    // Let the tray menu follow the dark theme. Windhawk uses the same undocumented functions: SetPreferredAppMode(AllowDark),
+    // and RefreshImmersiveColorPolicyState and FlushMenuThemes, without which the menu keeps the theme that it had first.
+    static void follow_theme() {
+        static const auto theme = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!theme) return;
+        if (auto set_mode = reinterpret_cast<int(WINAPI*)(int)>(GetProcAddress(theme, MAKEINTRESOURCEA(135)))) set_mode(1);
+        for (int refresh : {104, 136}) if (auto function = reinterpret_cast<void(WINAPI*)()>(GetProcAddress(theme, MAKEINTRESOURCEA(refresh)))) function();
     }
 
     static LRESULT CALLBACK message(HWND hwnd, UINT event, WPARAM w, LPARAM l) {
@@ -736,7 +869,18 @@ struct TrayHost {
         if (!host) return DefWindowProcW(hwnd, event, w, l);
         try {
             if (event == WM_DESTROY) { PostQuitMessage(0); return 0; }
-            if (event == WM_CLOSE || (event == WM_ENDSESSION && w)) { host->quit(); return 0; }
+            if (event == WM_SETTINGCHANGE && l && !lstrcmpW(reinterpret_cast<const wchar_t*>(l), L"ImmersiveColorSet")) follow_theme();
+            if (event == WM_CLOSE) { host->ask_to_quit(); return 0; }
+            if (event == WM_ENDSESSION && w) {
+                host->quit();
+                // Windows may end this process once this returns, and the modules' processes with it. It calls a program hung after 5 seconds.
+                const auto began = GetTickCount64();
+                for (const auto& module : host->modules) {
+                    const auto waited = GetTickCount64() - began;
+                    if (module.process && waited < 4000) WaitForSingleObject(module.process.get(), static_cast<DWORD>(4000 - waited));
+                }
+                return 0;
+            }
             if (event == process_exited_message && w < host->modules.size()) { host->process_exited(host->modules[w], static_cast<DWORD>(l)); return 0; }
             if (event == settings_exited_message && host->settings_wait) {
                 UnregisterWaitEx(std::exchange(host->settings_wait, nullptr), INVALID_HANDLE_VALUE);
@@ -748,13 +892,27 @@ struct TrayHost {
             if (event == WM_TIMER && w && w <= host->modules.size()) {
                 KillTimer(hwnd, w);
                 auto& module = host->modules[w - 1];
-                if (!module.process) { if (!host->quitting) host->start(module); }
+                if (!module.process) { if (!host->quitting && !host->still_loaded(module)) host->start(module); }
                 else if (module.stopping && TerminateProcess(module.process.get(), 1)) {
                     module.log_error("The module did not stop within 6.5 seconds and was terminated.");
                 }
                 return 0;
             }
             if (event == WM_TIMER && w == icon_timer) { host->update_icon(); return 0; }
+            if (event == WM_TIMER && w == report_timer) {
+                KillTimer(hwnd, w);
+                for (auto& module : host->modules) if (module.unsaved) module.save_report();
+                return 0;
+            }
+            if (event == WM_TIMER && w == unload_timer) {
+                KillTimer(hwnd, w);
+                if (!host->quitting) for (auto& module : host->modules) if (module.untold) {
+                    try { host->apply_engine({}, &module); }
+                    catch (const std::exception&) { continue; } // If its file is still in use, the timer runs again.
+                    if (module.own_process && module.active && !module.process) host->launch(module); // It couldn't start.
+                }
+                return 0;
+            }
             if ((event == WM_TIMER && w == symbols_timer) || (event == mod_task_message && !host->watching_symbols)) {
                 if (!host->quitting) host->watch_symbols();
                 return 0;

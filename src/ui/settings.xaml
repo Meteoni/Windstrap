@@ -5,12 +5,13 @@
                 ExpandedModeThresholdWidth="720" IsPaneToggleButtonVisible="True" IsPaneOpen="True">
 
   <NavigationView.FooterMenuItems>
-    <NavigationViewItem x:Name="ShowLog" SelectsOnInvoked="False" Content="Show log output" ToolTipService.ToolTip="Show log output" Visibility="Collapsed">
+    <NavigationViewItem x:Name="ShowLog" SelectsOnInvoked="False" AutomationProperties.Name="Show log output" ToolTipService.ToolTip="Show log output" Visibility="Collapsed">
       <NavigationViewItem.Icon><FontIcon Glyph="&#xE8A5;"/></NavigationViewItem.Icon>
+      <TextBlock Text="Show log output" TextTrimming="CharacterEllipsis" Margin="0,3"/>
     </NavigationViewItem>
     <NavigationViewItem x:Name="StartInTray" SelectsOnInvoked="False" HorizontalContentAlignment="Stretch">
       <NavigationViewItem.Icon><FontIcon Glyph="&#xE90E;"/></NavigationViewItem.Icon>
-      <Grid ColumnSpacing="6">
+      <Grid ColumnSpacing="6" Margin="0,3">
         <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
         <TextBlock x:Name="StartInTrayTitle" TextTrimming="CharacterEllipsis"/>
         <TextBlock x:Name="StartInTrayMode" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
@@ -19,7 +20,7 @@
     </NavigationViewItem>
     <NavigationViewItem x:Name="Startup" SelectsOnInvoked="False" HorizontalContentAlignment="Stretch" ToolTipService.ToolTip="Run at startup">
       <NavigationViewItem.Icon><FontIcon Glyph="&#xE768;"/></NavigationViewItem.Icon>
-      <Grid ColumnSpacing="6">
+      <Grid ColumnSpacing="6" Margin="0,3">
         <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
         <TextBlock Text="Startup" TextTrimming="CharacterEllipsis"/>
         <TextBlock x:Name="StartupMode" Grid.Column="1" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
@@ -53,6 +54,9 @@
             <StaticResource x:Key="BreadcrumbBarNormalForegroundBrush" ResourceKey="TextFillColorSecondaryBrush"/>
             <StaticResource x:Key="BreadcrumbBarHoverForegroundBrush" ResourceKey="TextFillColorPrimaryBrush"/>
           </BreadcrumbBar.Resources>
+          <BreadcrumbBar.ItemTemplate>
+            <DataTemplate><TextBlock Text="{Binding}" TextTrimming="CharacterEllipsis" ToolTipService.ToolTip="{Binding}"/></DataTemplate>
+          </BreadcrumbBar.ItemTemplate>
         </BreadcrumbBar>
         <TextBlock x:Name="SectionOwner" FontSize="13" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Visibility="Collapsed"/>
       </StackPanel>
@@ -74,7 +78,7 @@
       </SelectorBar>
       <AutoSuggestBox x:Name="Search" Grid.Column="2" VerticalAlignment="Center"
                       PlaceholderText="Find a setting" AutomationProperties.Name="Find a setting" QueryIcon="Find" Visibility="Collapsed"/>
-      <Border x:Name="Modes" Grid.Column="3" Height="32" Margin="0,0,4,0" VerticalAlignment="Center" CornerRadius="4" BorderThickness="1"
+      <Border x:Name="Modes" Grid.Column="3" MinHeight="32" Margin="0,0,4,0" VerticalAlignment="Center" CornerRadius="4" BorderThickness="1"
               Background="{ThemeResource ControlFillColorDefaultBrush}" BorderBrush="{ThemeResource ControlStrokeColorDefaultBrush}">
         <StackPanel Orientation="Horizontal">
           <StackPanel.Resources>
@@ -124,8 +128,7 @@
         <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
         <ContentPresenter x:Name="StatusMark" Width="16" Height="16" Margin="1,0,8,0" VerticalAlignment="Center" Visibility="Collapsed"
                           HorizontalContentAlignment="Center" VerticalContentAlignment="Center"/>
-        <TextBlock x:Name="Status" Grid.Column="1" Margin="1,0,0,0" VerticalAlignment="Center" TextWrapping="Wrap" MaxLines="3"
-                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+        <TextBlock x:Name="Status" Grid.Column="1" Margin="1,0,0,0" VerticalAlignment="Center" TextWrapping="Wrap" MaxLines="3"/>
       </Grid>
       <Button x:Name="Restore" Grid.Column="1" Content="Restore defaults"/>
       <Button x:Name="Apply" Grid.Column="2" MinWidth="85" Content="Apply" Style="{StaticResource AccentButtonStyle}"/>

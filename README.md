@@ -118,9 +118,21 @@ To move to another Windhawk release, run `.\update-windhawk.ps1` with its tag. I
 ```powershell
 python tests/verify-bundle.py
 python tests/verify-runtime.py
+python tests/verify-ui.py
 ```
 
-The first checks bundling: both privilege modes, hashes, settings reload, combined modules, and rollback after a failed build. The second runs a generated app for about a minute, with real tray icons and windows, and checks tool mods, loading, settings, tray menus, the settings API, and unloading. Its injected test mod only enters the test's own processes.
+The first checks bundling: both privilege modes, hashes, settings reload, combined modules, and rollback after a failed build. The second runs a generated app for about a minute, with real tray icons and windows, and checks tool mods, loading, settings, tray menus, the settings API, and unloading. Its injected test mod only enters the test's own processes. `--timing` runs only its checks of requests that overlap or fail, whose windows stay on a desktop of their own.
+
+The third uses the Bundler and the Settings window through Windows UI Automation, and checks what they show, the saved files, and the modules' state. It takes about 20 minutes and needs an unlocked desktop. It shows real windows and uses the mouse and the keyboard, so leave the PC alone meanwhile. It needs the Python package `comtypes`, and finds it in `build\venv`:
+
+```powershell
+python -m venv build\venv
+build\venv\Scripts\python -m pip install comtypes
+python tests/verify-ui.py --list
+python tests/verify-ui.py --only settings --only window/back-to-the-overview
+```
+
+`--only` runs one area or scenario. For each failure, a picture of every window, its UI tree, and the app's data are saved in `build\ui-failures`.
 
 `verify-flags.py` checks that mods are compiled with the same flags as in Windhawk. `check-mods.py` bundles every mod in a folder, such as a copy of [windhawk-mods](https://github.com/ramensoftware/windhawk-mods), and lists the ones that can't be. Name some mods to check only those:
 
