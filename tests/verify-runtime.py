@@ -903,6 +903,14 @@ def timing_wrong_types(app):
     passed("saved values of the wrong type don't keep the app from starting")
 
 
+def timing_host_file_at_start(app):
+    app.quit()
+    with app.held("host.json"):
+        app.start_again()
+        app.wait("running while host.json is in use", app.runs, INJECTED)
+    passed("the app starts while another program has host.json open")
+
+
 def timing_group(app):
     with app.held(f"engine/Mods/{INJECTED}.ini"):
         user32.PostMessageW(app.host, 0x8000 + 8, 0, 0x205)

@@ -146,7 +146,8 @@ struct TrayHost {
         }
         try {
             fs::create_directories(state);
-            save_json(state / L"host.json", load_host_state());
+            if (!fs::exists(state / L"host.json")) save_json(state / L"host.json", load_host_state());
+            else write_file(state / L"host.json.tmp", {}); // Another program may only have the file itself open.
         } catch (const std::exception&) {
             throw std::runtime_error(utf8(name) + " can't save changes in its folder. Move it to another one.");
         }
