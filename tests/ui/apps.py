@@ -243,6 +243,13 @@ def icons(folder):
             "tray": MENU | {"icon": "fallback", "menus": {"tray-menu": added}}}
 
 
+def halves(folder):
+    """A module that runs in its own process and inside another program, and one that is only inside."""
+    hybrid = folder / "hybrid-probe.wh.cpp"
+    hybrid.write_text((FIXTURES / "hybrid-probe.wh.cpp").read_text(encoding="utf-8").replace("windstrap-probe-target.exe", TARGET), encoding="utf-8")
+    return {"name": "Halves", "modules": [{"source": str(hybrid)}, {"source": str(mod(folder, "guest", "Guest", include=TARGET))}], "tray": MENU}
+
+
 def symbols(folder):
     """Two modules that load symbols from the test's own server, each inside a program of its own, and one that needs none."""
     probe = (FIXTURES / "symbol-probe.wh.cpp").read_text(encoding="utf-8")
@@ -268,4 +275,4 @@ def sizes(folder):
             "groups": [{"id": "group:pair", "name": "Pair", "description": LONG, "modules": ["first", "second"]}], "tray": MENU}
 
 
-APPS = {recipe.__name__: recipe for recipe in (sizes, editors, several, forms, talk, states, icons, symbols)}
+APPS = {recipe.__name__: recipe for recipe in (sizes, editors, several, forms, talk, states, icons, halves, symbols)}

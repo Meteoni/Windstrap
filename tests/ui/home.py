@@ -5,14 +5,16 @@ import http.server
 import json
 import os
 import pathlib
+import shutil
 import stat
 import subprocess
 import sys
 import threading
 import time
+import uuid
 
-from .apps import SYMBOL_TARGET, TARGET
-from .driver import C, CLOSE, LEFT_CLICK, RIGHT_CLICK, TRAY_MESSAGE, W, Window, equals, kernel32, picture, runtime, send, stays, task, until, unwritable, user32, write_picture
+from .apps import MENU, SYMBOL_TARGET, TARGET, mod
+from .driver import C, CLOSE, LEFT_CLICK, RIGHT_CLICK, TRAY_MESSAGE, W, App, Window, equals, kernel32, ntdll, picture, runtime, send, stays, task, until, unwritable, user32, write_picture
 from .scenario import scenario
 
 CMD = pathlib.Path(os.environ["SystemRoot"]) / "System32/cmd.exe"
@@ -416,6 +418,91 @@ def paused_after_crashes(run):
     resume.press()
     equals("the status", shown, f"Running in {TARGET}")
     until("no bar", lambda: title not in window.texts())
+
+
+@scenario("halves")
+def half_that_ended(run):
+    """If the own process of a module ends by itself, the module also leaves the other programs, until Restart, off and on, or Resume."""
+    app, target = run.app("halves"), run.program(CMD, TARGET)
+    id, name = "hybrid-probe", "Hybrid Tool Mod Test"
+    window = app.open_settings(id)
+    shown = lambda: window.find("Text", id="Status").name
+    inside = lambda: any(id in library for library in runtime.loaded(target.pid, app.data / "engine" / "Mods"))
+
+    def end():
+        until("both halves", lambda: app.state(id) == "running" and app.pid(id) and inside(), 10)
+        os.kill(app.pid(id), 15)
+        equals("the status", shown, "The module exited (15)")
+        until("the module out of the other program", lambda: not inside())
+        stays("the module is stopped", lambda: app.state(id) == "stopped" and not inside() and shown() == "The module exited (15)")
+    end()
+    window.find("ListItem", "Advanced").select()
+    window.find("Button", f"Restart {name}").press()
+    end()
+    switch = window.find("Button", id="EntryEnabled")
+    switch.turn(False)
+    equals("the status", shown, "Off")
+    switch.turn(True)
+    end()
+    for _ in range(2):
+        user32.PostMessageW(app.host, runtime.EXPLORER_CRASHED, 0, 0)
+    window.shows("Some modules are paused")
+    window.find("Button", "Resume").press()
+    until("both halves", lambda: app.state(id) == "running" and app.pid(id) and inside(), 10)
+    assert target.poll() is None
+
+
+@scenario(limit=120)
+def update_copied_over_the_app(run):
+    """A later build that is copied over the app replaces it. It keeps the settings, says its version on Advanced, and the earlier build's folder goes."""
+    folder = run.folder / "update"
+    folder.mkdir()
+    project = {"version": 1, "appId": str(uuid.uuid4()), "name": "Updated", "modules": [{"source": str(mod(folder, "updated", "Updated Mod", "- Word: one\n  $name: Word"))}], "tray": MENU}
+    for version, name in (("1.4", "app"), ("1.5 beta", "new")):
+        runtime.pipeline.build(run.kit, folder, project | {"output": str(folder / name), "appVersion": version})
+    first, second = (runtime.pipeline.app_folder(folder / name) for name in ("app", "new"))
+    assert first.name < second.name
+
+    def start(version, build):
+        app = App(folder / "app", "Updated")
+        run.started.append(app)
+        window = app.open_settings()
+        window.find("ListItem", "Advanced").select()
+        until("the version", lambda: f"Updated {version} \u00b7 build {build.name}" in window.texts())
+        window.find("ListItem", "Settings").select()
+        return app, window
+    app, window = start("1.4", first)
+    window.find("Edit", "Word").set("mine")
+    window.find("Button", id="Apply").press()
+    equals("the saved word", lambda: app.saved("updated")["Word"], "mine")
+    app.tray_menu("Quit")
+    until("the end of the app", lambda: not app.alive and not run.processes.running(), 15)
+    shutil.copytree(folder / "new", folder / "app", dirs_exist_ok=True)
+    app, window = start("1.5 beta", second)
+    assert window.find("Edit", "Word").value == "mine" and app.saved("updated")["Word"] == "mine"
+    equals("the module's state", lambda: app.state("updated"), "running")
+    until("the earlier build to be gone", lambda: not first.exists(), 10)
+
+
+@scenario("several")
+def settings_that_hangs(run):
+    """Settings that hangs while it closes is ended after 5 seconds, and the app goes on. If it hangs while it's open, Quit ends it with the app."""
+    def suspend(window):
+        process = C.c_void_p(kernel32.OpenProcess(0x800, False, window.pid))
+        assert not ntdll.NtSuspendProcess(process)
+        kernel32.CloseHandle(process)
+        return time.monotonic()
+    app = run.app("several")
+    window = app.open_settings()
+    equals("the module's state", lambda: app.state("plain"), "running")
+    pid, began = app.pid("plain"), suspend(window)
+    assert app.ask(runtime.SETTINGS_CLOSED) == 1  # What Settings says right before it ends
+    until("the end of Settings", lambda: window.pid not in run.processes.running(), 10)
+    assert 4.5 < time.monotonic() - began < 8 and app.alive and app.pid("plain") == pid, time.monotonic() - began
+
+    suspend(app.open_settings())
+    app.tray_menu("Quit")
+    until("the end of every process", lambda: not app.alive and not run.processes.running(), 10)
 
 
 @scenario("several")
