@@ -1293,6 +1293,12 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
                     }
                     sender.ItemsSource(items);
                 });
+                // The box keeps Escape for itself, also while it shows no suggestions.
+                keys.PreviewKeyDown([weak_dialog = weak_ref(dialog)](auto const& sender, Input::KeyRoutedEventArgs const& args) {
+                    if (args.Key() != Windows::System::VirtualKey::Escape || sender.template as<AutoSuggestBox>().IsSuggestionListOpen()) return;
+                    args.Handled(true);
+                    if (auto dialog = weak_dialog.get()) dialog.Hide();
+                });
                 auto error = paragraph(L"");
                 set_brushes(error, {{L"Foreground", L"SystemFillColorCriticalBrush"}});
                 contents.Children().Append(keys);
