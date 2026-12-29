@@ -1114,6 +1114,19 @@ def timing_cost_of_waiting(app):
     passed("Settings lists the running programs once for all modules, and not while it is minimized. " + costs)
 
 
+def timing_open_while_closing(app):
+    open_page = user32.RegisterWindowMessageW("Windstrap.OpenSettings")
+    user32.PostMessageW(app.host, open_page, 0, 0)
+    for attempt in range(6):
+        window = until("Settings", app.settings_window)[0]
+        time.sleep(1)
+        user32.PostMessageW(window, 0x10, 0, 0)
+        user32.PostMessageW(app.host, open_page, 0, 0)
+        until(f"Settings again at try {attempt + 1}", lambda: any(new != window for new in app.settings_window()))
+    app.close_settings()
+    passed("Settings opens again if it is asked for while it closes")
+
+
 def timing_long_path(app):
     app.quit()
     bundle, target = app.data.parent, app.target

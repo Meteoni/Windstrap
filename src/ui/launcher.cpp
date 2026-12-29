@@ -471,6 +471,10 @@ struct SettingsWindow {
         window.Closed([this](auto&&, auto&&) {
             if (timer) timer.Stop();
             ask_host(host, HostAction::settings_closed);
+            // The host may have asked for a page before it knew. Now it opens Settings again once this process has ended.
+            if (MSG missed; PeekMessageW(&missed, handle, open_settings_message, open_settings_message, PM_REMOVE)) {
+                PostMessageW(host, RegisterWindowMessageW(open_settings_name), missed.wParam, 0);
+            }
             RemovePropW(handle, instance_property.c_str());
             RemovePropW(handle, settings_window_property);
             Application::Current().Exit();
