@@ -186,6 +186,8 @@ def verify_combined(kit, artifacts):
         ({"icon": str(picture)}, "Could not convert the app icon"),
         ({"modules": [{**with_icon[0], "icon": str(unsupported)}, *with_icon[1:]]}, "Icons must be SVG, PNG, or ICO files"),
         ({"output": str(artifacts)}, "This folder already has other files"),
+        ({"output": str(artifacts / "long".ljust(220 - len(str(artifacts)), "-"))}, "with a shorter path"),
+        ({"output": str(artifacts / "100% mine" / "app")}, "with % in its name"),
         ({"compiler": str(artifacts)}, "compiler was not found"),
         ({"compiler": str(pathlib.Path(sys.executable))}, "compiler was not found"),
     ):

@@ -468,6 +468,9 @@ static fs::path output_folder(const Json& project, const fs::path& project_direc
     auto output = fs::absolute(project_directory / wide(project.at("output").get<std::string>())).lexically_normal();
     if (output != output.root_path() && !output.has_filename()) output = output.parent_path();
     if (output == output.root_path()) throw std::runtime_error("Choose a folder below the drive root.");
+    // The linker replaces each % in the folder that it works in with a random character. From about 215 characters on, nothing in the app works.
+    if (output.parent_path().native().find(L'%') != std::wstring::npos) throw std::runtime_error("Choose a folder that isn't inside one with % in its name. The compiler can't write there.");
+    if (output.native().size() > 214) throw std::runtime_error("Choose a folder with a shorter path. The app wouldn't work there.");
     return output;
 }
 static fs::path export_folder(const fs::path& output) { return output.parent_path() / (output.filename().wstring() + L" Windhawk"); }
