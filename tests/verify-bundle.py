@@ -322,7 +322,7 @@ def verify_zip(kit, artifacts, fixture):
     app = app_folder(bundle)
     before = {file: file.read_bytes() for file in bundle.rglob("*") if file.is_file()}
     with mine.open("rb"):  # Python doesn't let others replace it meanwhile.
-        build(kit, folder, project | {"zip": True, "appVersion": version}, "Close programs that use it")
+        build(kit, folder, project | {"zip": True, "appVersion": version}, f"{mine.name}. Close programs that use it")
     assert {file: file.read_bytes() for file in bundle.rglob("*") if file.is_file()} == before, "A failed build changed the app"
     with (bundle / f"{name}.exe").open("rb"):
         build(kit, folder, project | {"zip": True, "appVersion": version}, "Close programs that use it")

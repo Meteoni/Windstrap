@@ -577,12 +577,12 @@ static void check_overwriting(const fs::path& folder, const Json& files, const J
     }
 }
 
-static void move_into_place(const fs::path& from, const fs::path& to, DWORD flags = 0) {
+static void move_into_place(const fs::path& from, const fs::path& to, DWORD flags = 0, const fs::path& in_use = {}) {
     for (int attempt = 0;; ++attempt) {
         if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH | flags)) return;
         DWORD error = GetLastError();
         if (attempt == 60 || (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION)) {
-            win_error(("Cannot write " + utf8(to.wstring()) + ". Close programs that use it").c_str(), error);
+            win_error(("Cannot write " + utf8((in_use.empty() ? to : in_use).wstring()) + ". Close programs that use it").c_str(), error);
         }
         Sleep(100);
     }
@@ -970,7 +970,7 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
         try {
             fs::create_directories(internal);
             // Another program can have the earlier zip open. Find out while the app can still stay as it is.
-            if (fs::exists(archive) && fs::exists(shared)) move_into_place(shared, earlier_archive);
+            if (fs::exists(archive) && fs::exists(shared)) move_into_place(shared, earlier_archive, 0, shared);
             move_into_place(built, internal / build);
             move_into_place(program, output / filename, MOVEFILE_REPLACE_EXISTING);
         } catch (...) {
