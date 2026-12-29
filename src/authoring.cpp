@@ -119,6 +119,22 @@ static std::string source_as_utf8(std::string_view source) {
     return std::string(source);
 }
 
+// Windhawk shows every item of a list of groups with the names, options, formats, and conditions of the first item.
+static void follow_first_item(const Json& declared, Json& fields) {
+    for (auto& field : fields) {
+        const auto first = std::ranges::find_if(declared, [&](const Json& candidate) { return candidate.at("key") == field.at("key"); });
+        if (first == declared.end()) continue;
+        auto value = std::move(field["value"]);
+        const auto& pattern = first->at("value");
+        if (value.is_array() && !value.empty() && pattern.is_array() && !pattern.empty()) {
+            if (value.front().is_array() && pattern.front().is_array()) for (auto& item : value) follow_first_item(pattern.front(), item);
+            else if (value.front().is_object() && pattern.front().is_object()) follow_first_item(pattern, value);
+        }
+        field = *first;
+        field["value"] = std::move(value);
+    }
+}
+
 static Json parse_utf8_source(const fs::path& support, std::string_view source, const std::string& language = "en") {
     const auto core_path = support / L"windhawk-core.dll";
     HMODULE core = LoadLibraryExW(core_path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -146,6 +162,7 @@ static Json parse_utf8_source(const fs::path& support, std::string_view source, 
     }
     if (!parsed["metadata"].is_object() || !parsed["metadata"].contains("id")) throw std::runtime_error("Missing Windhawk mod ID");
     if (parsed["initialSettings"].is_null()) parsed["initialSettings"] = Json::array();
+    follow_first_item(Json(parsed["initialSettings"]), parsed["initialSettings"]);
     return parsed;
 }
 
