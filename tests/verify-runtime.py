@@ -1211,6 +1211,13 @@ def timing_half_ended(app):
     until("paused", lambda: app.state(INJECTED) == "stopped")
     assert app.ask(RESUME) == 1
     app.wait("running after resuming", app.runs, HYBRID)
+
+    assert app.apply(HYBRID, Label="line\nbreak") == 4
+    os.kill(app.pid(HYBRID), 15)
+    app.wait("out of the other program despite unusable settings", ended, HYBRID)
+    app.apply(HYBRID, Label="")
+    assert app.ask(RESTART, HYBRID) == 1
+    app.wait("running with usable settings", app.runs, HYBRID)
     passed("a hybrid mod whose own process ended leaves other programs until it is started again")
 
 

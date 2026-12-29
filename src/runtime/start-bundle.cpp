@@ -729,7 +729,8 @@ struct TrayHost {
             symbols_failed(module, detail);
             watch_symbols();
         } else module.report("stopped", detail);
-        if (module.injected && !restart && !quitting && module.enabled && module.refused.empty()) {
+        // With settings that it never could use, it isn't in any program, and Apply starts it.
+        if (module.injected && !restart && !quitting && module.enabled && (module.refused.empty() || !module.target.values.is_null())) {
             module.ended = true;
             try { apply_engine({}, &module); }
             catch (const std::exception&) {} // Already reported.
