@@ -760,6 +760,8 @@ def resize(window, width, height, least=SETTINGS):
     """Give a window this size, or the smallest one that it allows."""
     window.resize(width, height)
     equals("the size of the window", lambda: size(window), (max(width, least[0]), max(height, least[1])))
+    if inner_width(window) < 580:  # The sidebar goes a moment later.
+        until("a hidden sidebar", lambda: not window.find(id="MenuItemsHost").exists)
 
 
 def everything_fits(window, scroller, sidebar=True):
