@@ -2106,6 +2106,7 @@ void SettingsWindow::apply(ModulePage& page) {
             : result == 4 ? L"Settings saved, but the module could not use them. " + wide(load_json(page.directory / L"controller.json").value("detail", ""))
             : L"Settings saved, but the app did not respond.", !done};
         page.saved_at = done ? GetTickCount64() : 0;
+        page.read_controller(); // Applying can start the module. poll() would clear the notice because of that.
     } catch (const std::exception& error) { page.notice = {L"Could not save settings. " + wide(error.what()), true}; }
     refresh_status();
 }

@@ -787,6 +787,8 @@ def damaged_settings(run):
     apply(window)
     saves(app, "editors", Color="red", Size=12)
     equals("the status", lambda: status(window), "Settings saved.")
+    stays("the status, although the module started", lambda: status(window) == "Settings saved.", 1.5)
+    equals("the module's state", lambda: app.state("editors"), "running")
     equals("Apply", lambda: window.find("Button", id="Apply").enabled, False)
 
 
