@@ -1068,6 +1068,7 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
                 controls.ColumnDefinitions().Append(number);
                 controls.ColumnSpacing(8);
                 Slider slider;
+                set_accessible_name(slider, title);
                 slider.Minimum(minimum);
                 slider.Maximum(maximum);
                 auto step = decimal ? std::pow(10.0, std::floor(std::log10((maximum - minimum) / 100.0))) : 1.0;
