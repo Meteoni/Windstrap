@@ -320,6 +320,13 @@ def verify_zip(kit, artifacts, fixture):
     (bundle / "app/mine.txt").unlink()
     assert {file.name for file in bundle.glob("*.zip")} == {mine.name}
     app = app_folder(bundle)
+    before = {file: file.read_bytes() for file in bundle.rglob("*") if file.is_file()}
+    with mine.open("rb"):  # Python doesn't let others replace it meanwhile.
+        build(kit, folder, project | {"zip": True, "appVersion": version}, "Close programs that use it")
+    assert {file: file.read_bytes() for file in bundle.rglob("*") if file.is_file()} == before, "A failed build changed the app"
+    with (bundle / f"{name}.exe").open("rb"):
+        build(kit, folder, project | {"zip": True, "appVersion": version}, "Close programs that use it")
+    assert {file: file.read_bytes() for file in bundle.rglob("*") if file.is_file()} == before, "A failed build changed the app or its zip"
     with zipfile.ZipFile(mine) as archive:
         files = {entry.filename: archive.read(entry) for entry in archive.infolist() if not entry.is_dir()}
     catalog_name = f"app/{app.name}/resources/app-catalog.json"

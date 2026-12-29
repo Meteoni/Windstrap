@@ -966,19 +966,22 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
             }
         }
         // The app stays the earlier build until its program is replaced.
-        const auto internal = output / L"app";
+        const auto internal = output / L"app", shared = output / archive_name, earlier_archive = scratch / L"earlier.zip";
         try {
             fs::create_directories(internal);
+            // Another program can have the earlier zip open. Find out while the app can still stay as it is.
+            if (fs::exists(archive) && fs::exists(shared)) move_into_place(shared, earlier_archive);
             move_into_place(built, internal / build);
             move_into_place(program, output / filename, MOVEFILE_REPLACE_EXISTING);
         } catch (...) {
             std::error_code ignored;
+            if (fs::exists(earlier_archive, ignored)) fs::rename(earlier_archive, shared, ignored);
             remove_folder(internal / build);
             for (const auto& empty : {internal, output}) fs::remove(empty, ignored); // Fails if there is anything else.
             throw;
         }
         for (const auto& before : earlier) remove_files(output, before.catalog.at("inventory"), catalog["inventory"]);
-        if (fs::exists(archive)) move_into_place(archive, output / archive_name, MOVEFILE_REPLACE_EXISTING);
+        if (fs::exists(archive)) move_into_place(archive, shared, MOVEFILE_REPLACE_EXISTING);
         remove_folder(scratch);
     } catch (...) {
         remove_folder(scratch);
