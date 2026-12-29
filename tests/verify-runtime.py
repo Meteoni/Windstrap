@@ -780,6 +780,22 @@ def timing_busy_restart(app):
     passed("an injected mod restarts in a program that is busy with another one")
 
 
+def timing_start_while_quitting(app):
+    app.apply(TOOL, Delay=1000)
+    time.sleep(0.5)
+    first = app.process
+    assert app.ask(QUIT) == 1
+    app.process = subprocess.Popen([app.data.parent / "Timing Test.exe"])
+    assert first.wait(15) == 0
+    app.host = until("the app that was started last", lambda: windows(app.process.pid, "Windstrap.TrayHost"))[0]
+    for module in (INJECTED, TOOL, HYBRID):
+        app.wait("running after the new start", app.runs, module)
+    until("Settings, because it has no icon", app.settings_window)
+    app.close_settings()
+    app.apply(TOOL, Delay=0)
+    passed("the app runs if it is started while it quits")
+
+
 def timing_other_error(app):
     for module in (INJECTED, HYBRID):
         app.apply(module, Label="line\nbreak")

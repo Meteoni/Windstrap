@@ -118,6 +118,7 @@ struct TrayHost {
     const std::string shown_icon = tray.value("icon", "always");
     bool waiting_for_icon = false;
     bool started_quietly = tray_only; // Or something of the app has been seen since it started.
+    static constexpr PCWSTR quitting_property = L"Windstrap.Quitting";
     static constexpr UINT tray_message = WM_APP + 8;
     static constexpr UINT process_exited_message = WM_APP + 10;
     static constexpr UINT settings_exited_message = WM_APP + 11;
@@ -139,19 +140,22 @@ struct TrayHost {
         auto error = GetLastError();
         // A copy that runs as administrator denies access to an ordinary one.
         if (!instance && error != ERROR_ACCESS_DENIED) win_error("Create app instance mutex", error);
-        if (!instance || error == ERROR_ALREADY_EXISTS) {
+        for (int attempt = 0; !instance || error == ERROR_ALREADY_EXISTS; ++attempt) {
             if (tray_only) return 0;
-            for (int attempt = 0; attempt < 40; ++attempt) {
-                if (auto existing = FindWindowW(host_window_class, instance_key.c_str())) {
-                    DWORD pid;
-                    GetWindowThreadProcessId(existing, &pid);
-                    AllowSetForegroundWindow(pid);
-                    PostMessageW(existing, open_page, 0, 0);
-                    return 0;
-                }
-                Sleep(25);
+            const auto existing = FindWindowW(host_window_class, instance_key.c_str());
+            if (existing && !GetPropW(existing, quitting_property)) {
+                DWORD pid;
+                GetWindowThreadProcessId(existing, &pid);
+                AllowSetForegroundWindow(pid);
+                PostMessageW(existing, open_page, 0, 0);
+                return 0;
             }
-            throw std::runtime_error("The app is starting or being rebuilt");
+            // One that is quitting ends within 6.5 seconds. Then this one takes its place.
+            if (attempt == 320) throw std::runtime_error("The app is starting or being rebuilt");
+            instance.reset();
+            Sleep(25);
+            instance.reset(CreateMutexW(nullptr, FALSE, (L"Local\\" + instance_key).c_str()));
+            error = GetLastError();
         }
         try {
             fs::create_directories(state);
@@ -703,6 +707,7 @@ struct TrayHost {
 
     void quit() {
         if (std::exchange(quitting, true)) return;
+        SetPropW(window, quitting_property, HANDLE(1));
         notify(NIM_DELETE);
         for (auto& module : modules) if (module.process) expect_exit(module);
         apply_engine();
