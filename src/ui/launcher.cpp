@@ -567,6 +567,7 @@ struct SettingsWindow {
                 const auto closed = dialog.ShowAsync();
                 open_dialog = dialog;
                 co_await closed;
+                if (open_dialog != dialog) break; // Another one opened while this one was closing.
                 open_dialog = nullptr;
                 if (!question) break;
                 co_await std::exchange(question, nullptr)();
