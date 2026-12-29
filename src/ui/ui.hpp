@@ -53,6 +53,7 @@ inline void set_mica_content(const Window& window, const FrameworkElement& conte
     shell.RowDefinitions().Append(header);
     shell.RowDefinitions().Append(body);
     TitleBar title_bar;
+    title_bar.IsTabStop(false); // The focus would be invisible there.
     title_bar.Title(window.Title());
     const auto handle = hwnd(window);
     const auto dpi = GetDpiForWindow(handle);
