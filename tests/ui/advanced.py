@@ -258,6 +258,25 @@ def restart_modules(run):
     assert inside(app, program, "visitor")
 
 
+@scenario("states")
+def restart_a_tool_mod_twice(run):
+    """A second click on Restart while a tool mod's process is ending changes nothing. The module starts once."""
+    app = run.app("states")
+    window = app.open_settings("moody")
+    advanced(window)
+    until("the module in its process", lambda: "moody" in app.reported())
+    restart, pid = window.find("Button", "Restart Moody"), app.pid("moody")
+    assert app.apply("moody", Wait=1500) == 5
+    restart.press()
+    equals("the status", lambda: status(window), "Stopping…")
+    restart.press()
+    assert app.state("moody") == "stopping" and app.pid("moody") == pid and status(window) == "Stopping…"
+    until("a new process", lambda: app.pid("moody") not in (0, pid) and app.state("moody") == "running", 10)
+    new = app.pid("moody")
+    stays("one restart", lambda: app.pid("moody") == new and app.state("moody") == "running" and status(window) in ("Stopping…", "Running"), 2)
+    equals("the status", lambda: status(window), "Running")
+
+
 @scenario("talk")
 def members_of_a_combined_module(run):
     """Each member has its own switch, Restart, JSON, and details. Debug logging and the process lists are shared."""

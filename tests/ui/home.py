@@ -23,6 +23,13 @@ def go(window, page):
     window.find("ListItem", page, inside=window.find(id="MenuItemsHost")).select()
 
 
+def card(window, name):
+    """What the card of an entry on Home says about its state. The sidebar has some of the same texts."""
+    lines = [line for line in window.tree() if line[1] == "Text"]
+    texts = [line[2] for line in lines[next(index for index, line in enumerate(lines) if line[3] == "ModuleTitle") + 1:]]
+    return texts[texts.index(name) + 1]
+
+
 @scenario("several")
 def visit_every_page(run):
     """Every page of an app with several modules opens, has something on it, and has no control without a name."""
@@ -39,6 +46,7 @@ def visit_every_page(run):
     equals("the title", title, "Several")
     for name in ("Plain", "Paged", "Inside", "Pair"):
         assert window.find("Button", f"Open {name}").enabled and window.find("Button", f"Turn on {name}").on
+    assert [line[2] for line in window.tree() if line[1] == "Button" and line[2].startswith("Open ")] == ["Open Plain", "Open Paged", "Open Inside", "Open Pair"]
     until("the state of each entry on Home", lambda: {"Running", "Waiting for windstrap-ui-target.exe"} <= set(window.texts()))
     check("Home", "Two modules as one.")
     for page, *expected in (("Plain", "This module has no settings."), ("Paged", "Group A"), ("Inside", "Text"), ("Pair", "First", "Second", "Group D")):
@@ -95,8 +103,14 @@ def turn_off_and_on(run):
     equals("the module's state", lambda: app.state("plain"), "running")
     home.turn(False)
     equals("the module's state", lambda: app.state("plain"), "stopped")
-    until("Off on Home", lambda: "Off" in window.texts() and not home.on)
+    equals("the card", lambda: (card(window, "Plain"), home.on), ("Off", False))
     assert app.options("plain")["enabled"] is False
+    home.turn(True)
+    equals("the module's state", lambda: app.state("plain"), "running")
+    equals("the card", lambda: (card(window, "Plain"), home.on), ("Running", True))
+    assert app.options("plain")["enabled"] is True
+    app.tray_menu("Disable Plain")
+    equals("the card", lambda: (card(window, "Plain"), home.on), ("Off", False))
     assert app.tray_menu("Enable Plain")[1:3] == ["Enable Plain", "Restart Plain"]
     equals("the module's state", lambda: app.state("plain"), "running")
     until("the switch on Home", lambda: home.on)
@@ -530,7 +544,7 @@ def folder_that_cannot_be_written(run):
         process = subprocess.Popen([bundle / f"{name}.exe"])
         box = until("the message", lambda: runtime.windows(process.pid, "#32770"), 15)[0]
         text = C.create_unicode_buffer(1024)
-        send(user32.GetDlgItem(C.c_void_p(box), 0xFFFF), 0xD, 1024, C.addressof(text))
+        until("the text of the message", lambda: send(user32.GetDlgItem(C.c_void_p(box), 0xFFFF), 0xD, 1024, C.addressof(text)))  # The window exists before its text.
         assert text.value == "Several can't save changes in its folder. Move it to another one.", text.value
         user32.PostMessageW(box, CLOSE, 0, 0)
         until("the end of every process", lambda: not run.processes.running())
