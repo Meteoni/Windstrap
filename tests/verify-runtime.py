@@ -1093,6 +1093,81 @@ def timing_long_path(app):
     passed("an app in a folder with a long path says so, and works once it is moved")
 
 
+class Taskbar:
+    """Stands in for Explorer's taskbar, which isn't on this desktop, and refuses icons when it is told to."""
+    accepts, added = True, 0
+
+    def __init__(self):
+        assert not user32.FindWindowW("Shell_TrayWnd", None), "This would take the place of the real taskbar"
+        self.ready = threading.Event()
+        threading.Thread(target=self.run, daemon=True).start()
+        assert self.ready.wait(5)
+
+    def run(self):
+        procedure = C.WINFUNCTYPE(C.c_ssize_t, C.c_void_p, W.UINT, C.c_size_t, C.c_ssize_t)
+        user = C.WinDLL("user32")
+        user.DefWindowProcW.argtypes, user.DefWindowProcW.restype = [C.c_void_p, W.UINT, C.c_size_t, C.c_ssize_t], C.c_ssize_t
+        user.CreateWindowExW.argtypes = [W.DWORD, W.LPCWSTR, W.LPCWSTR, W.DWORD] + [C.c_int] * 4 + [C.c_void_p] * 4
+
+        class Kind(C.Structure):
+            _fields_ = [("style", W.UINT), ("procedure", procedure), ("extra", C.c_int * 2), ("instance", C.c_void_p), ("icon", C.c_void_p),
+                        ("cursor", C.c_void_p), ("brush", C.c_void_p), ("menu", W.LPCWSTR), ("name", W.LPCWSTR)]
+
+        def answer(window, message, w, l):
+            if message != 0x4A:
+                return user.DefWindowProcW(window, message, w, l)
+            data = C.cast(l, C.POINTER(CopyData)).contents
+            contents = C.cast(C.c_void_p.from_address(l + CopyData.data.offset), C.POINTER(W.DWORD))
+            if data.action == 1 and contents[1] == 0 and self.accepts:  # NIM_ADD
+                self.added += 1
+            return self.accepts
+        self.answer = procedure(answer)
+        assert user.RegisterClassW(C.byref(Kind(procedure=self.answer, name="Shell_TrayWnd")))
+        user.CreateWindowExW(0, "Shell_TrayWnd", None, 0x80000000, 0, 0, 0, 0, None, None, None, None)
+        self.ready.set()
+        message = W.MSG()
+        while user.GetMessageW(C.byref(message), None, 0, 0) > 0:
+            user.DispatchMessageW(C.byref(message))
+
+
+def timing_refused_icon(app):
+    """The taskbar may not take icons yet right after signing in, or after Explorer has restarted."""
+    app.quit()
+    file = app.data.parent / "app/resources/app-catalog.json"
+    contents = file.read_bytes()
+    catalog = json.loads(contents)
+    catalog["tray"]["icon"] = "always"
+    pipeline.write_json(file, catalog)
+    taskbar = Taskbar()
+
+    def close_settings(what):
+        app.close_settings()
+        time.sleep(0.5)
+        assert app.process.poll() is None, f"Closing Settings quit the app {what}"
+    taskbar.accepts = False
+    app.start_again()  # As Windows does.
+    user32.PostMessageW(app.host, user32.RegisterWindowMessageW("Windstrap.OpenSettings"), 0, 0)
+    until("Settings", app.settings_window)
+    close_settings("before it had an icon")
+    taskbar.accepts = True
+    until("the icon at a later try", lambda: taskbar.added)
+    app.quit()
+
+    App.__init__(app, app.data.parent, "Timing Test")
+    until("the icon at the start", lambda: taskbar.added == 2)
+    taskbar.accepts = False
+    user32.PostMessageW(app.host, user32.RegisterWindowMessageW("TaskbarCreated"), 0, 0)
+    time.sleep(1)
+    taskbar.accepts = True
+    until("the icon after Explorer restarted", lambda: taskbar.added == 3)
+    assert not app.settings_window() and app.process.poll() is None
+    app.quit()
+    file.write_bytes(contents)
+    app.start_again()
+    app.wait("running without an icon", app.runs, INJECTED)
+    passed("the app tries again when the taskbar refuses its icon, and runs meanwhile")
+
+
 def timing_group(app):
     with app.held(f"engine/Mods/{INJECTED}.ini"):
         user32.PostMessageW(app.host, 0x8000 + 8, 0, 0x205)

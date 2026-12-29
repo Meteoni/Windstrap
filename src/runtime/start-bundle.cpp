@@ -101,7 +101,7 @@ struct TrayHost {
     UINT explorer_restarted = RegisterWindowMessageW(L"TaskbarCreated");
     UINT open_page = RegisterWindowMessageW(open_settings_name);
     UINT module_icon_changed = RegisterWindowMessageW(module_icon_name);
-    bool tray_registered = false, quitting = false;
+    bool tray_registered = false, had_icon = false, quitting = false;
     bool tray_only = wcsstr(GetCommandLineW(), L" -tray-only"); // Started when the user signed in.
     bool settings_closing = false, reopen_settings = false;
     uint32_t requested_page = 0;
@@ -455,8 +455,10 @@ struct TrayHost {
         }
         if (!tray_registered) notify(NIM_ADD);
         if (tray_registered) return;
-        if (tray_only) SetTimer(window, icon_timer, 5000, nullptr); // The taskbar may not be ready yet.
-        else open_settings();
+        if (tray_only || had_icon) { // The taskbar may not be ready yet, or not again.
+            waiting_for_icon = true;
+            SetTimer(window, icon_timer, 5000, nullptr);
+        } else open_settings();
     }
 
     // An item in the tray menu can name a module or a group of combined modules.
@@ -487,6 +489,7 @@ struct TrayHost {
         wcsncpy_s(data.szTip, name.c_str(), _TRUNCATE);
         BOOL success = Shell_NotifyIconW(action, &data);
         tray_registered = action == NIM_ADD && success;
+        had_icon |= tray_registered;
     }
 
     // Start the program that has the windows, with the same lifetime as this one. Returns its process and process ID.
