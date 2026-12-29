@@ -50,6 +50,12 @@ inline size_t settings_row_index(const Json& rows, const Json& item, size_t posi
     return index;
 }
 
+// A mistake in settings that were written as text.
+struct SettingsTextError : std::runtime_error {
+    size_t line; // Counted from zero.
+    SettingsTextError(const std::string& problem, size_t line) : std::runtime_error(problem), line(line) {}
+};
+
 // Preserve saved values and array lengths. Sparse snapshots keep deliberately unset fields empty.
 inline Json merge_defaults(const Json& defaults, const Json& saved, bool sparse = false) {
     if (defaults.is_object()) {

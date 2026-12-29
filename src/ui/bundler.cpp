@@ -85,7 +85,9 @@ struct BundlerWindow {
     std::wstring progress;
     std::string page = app_page; // Or the source of a module, or the ID of a combined module.
     std::wstring build_error;
-    DropDownButton profile;
+    DropDownButton project_button; // In the title bar
+    TextBlock project_caption;
+    ContentPresenter project_icon;
     NavigationViewItem app_item{nullptr};
     std::vector<NavigationViewItem> module_items;
     std::map<std::string, NavigationViewItem> group_items; // By ID
@@ -106,16 +108,25 @@ struct BundlerWindow {
         fs::create_directories(data, read_only);
         view = Markup::XamlReader::Load(label(read_file(root / L"ui/bundler.xaml"))).as<FrameworkElement>();
         window.Title(L"Windstrap Bundler");
-        MenuFlyout profile_menu;
-        profile_menu.Opening([this](auto const& sender, auto&&) { fill_profiles(sender.template as<MenuFlyout>()); });
-        profile.Flyout(profile_menu);
+        MenuFlyout projects;
+        projects.Opening([this](auto const& sender, auto&&) { fill_projects(sender.template as<MenuFlyout>()); });
+        project_button.Flyout(projects);
         window.SizeChanged([this](auto&&, WindowSizeChangedEventArgs const& event) {
-            profile.Width(std::clamp(event.Size().Width - 470.0, 180.0, 300.0));
+            project_button.Width(std::clamp(event.Size().Width - 410.0, 160.0, 300.0));
+            show_project_name();
         });
-        profile.Height(32);
-        profile.HorizontalAlignment(HorizontalAlignment::Center);
-        set_accessible_name(profile, L"Profile");
-        set_mica_content(window, view, profile);
+        project_caption.HorizontalAlignment(HorizontalAlignment::Center);
+        project_caption.TextTrimming(TextTrimming::CharacterEllipsis);
+        project_icon.HorizontalAlignment(HorizontalAlignment::Left);
+        project_icon.VerticalAlignment(VerticalAlignment::Center);
+        Grid caption;
+        caption.Children().Append(project_icon);
+        caption.Children().Append(project_caption);
+        project_button.Content(caption);
+        project_button.Height(32);
+        project_button.HorizontalAlignment(HorizontalAlignment::Center);
+        project_button.HorizontalContentAlignment(HorizontalAlignment::Stretch);
+        set_mica_content(window, view, project_button);
         auto handle = hwnd(window);
         const auto maximize = window_layout.flag("maximized", false);
         window_layout.restore(handle, 900, 620, 570, 430);
@@ -166,7 +177,7 @@ struct BundlerWindow {
             if (project.value("name", "") == name) return;
             name_was_edited = true;
             project["name"] = std::move(name);
-            show_profile();
+            show_project_name();
             if (!output_was_edited) set_default_output();
             save_project();
             refresh_footer();
@@ -343,7 +354,7 @@ struct BundlerWindow {
         named<ToggleSwitch>(view, L"Arm64").IsOn(project.value("arm64", false));
         named<ToggleSwitch>(view, L"ExportWindhawk").IsOn(project.value("exportWindhawk", false));
         check_output();
-        if (is_profile()) {
+        if (in_data_folder()) {
             window_layout.values["profile"] = utf8(project_path.filename().wstring());
             window_layout.save();
         }
@@ -351,7 +362,6 @@ struct BundlerWindow {
         page = app_page;
         show_icon();
         show_backdrop_choice();
-        show_profile();
         render();
         find_compiler();
     }
@@ -388,44 +398,62 @@ struct BundlerWindow {
         else refresh_footer();
     }
 
-    // Profiles are the project files in the data folder, named after the app they build.
-    bool is_profile() const { return project_path.parent_path().lexically_normal() == data.lexically_normal(); }
-    static hstring profile_name(const Json& project) {
+    // The title bar lists the projects in the data folder, named after the app they build.
+    bool in_data_folder() const { return project_path.parent_path().lexically_normal() == data.lexically_normal(); }
+    static hstring project_name(const Json& project) {
         auto name = project.value("name", "");
         return name.empty() ? hstring(L"Untitled") : label(name);
     }
-    void show_profile() {
-        TextBlock caption;
-        caption.Text(profile_name(project));
-        caption.TextTrimming(TextTrimming::CharacterEllipsis);
-        profile.Content(caption);
+    void show_project_name() {
+        const auto name = project_name(project);
+        const bool narrow = project_button.Width() < 240, has_icon = !project.value("icon", "").empty() && !icon_missing;
+        project_caption.Inlines().Clear();
+        Documents::Run title;
+        if (!narrow) {
+            title.Text(L"Project\u2002");
+            title.Foreground(theme_brush(L"TextFillColorSecondaryBrush"));
+            project_caption.Inlines().Append(title);
+        }
+        Documents::Run value;
+        value.Text(name);
+        project_caption.Inlines().Append(value);
+        // The icon is at the edge of the button and the name in the middle, or beside each other when there is less room.
+        project_button.Content().as<Grid>().HorizontalAlignment(narrow ? HorizontalAlignment::Center : HorizontalAlignment::Stretch);
+        project_caption.Margin({has_icon ? 24.0 : 0.0, 0, has_icon && !narrow ? 24.0 : 0.0, 0});
+        set_accessible_name(project_button, L"Project: " + name);
     }
-    void fill_profiles(MenuFlyout const& menu) {
+    void fill_projects(MenuFlyout const& menu) {
         menu.Items().Clear();
-        std::vector<std::pair<std::wstring, fs::path>> profiles;
-        if (!is_profile()) profiles.emplace_back(profile_name(project), project_path);
+        struct Item { std::wstring name; fs::path path, icon; };
+        std::vector<Item> items;
+        auto add = [&](const Json& found, const fs::path& path) {
+            const auto icon = found.value("icon", "");
+            items.push_back({std::wstring(project_name(found)), path, icon.empty() ? fs::path() : (path.parent_path() / wide(icon)).lexically_normal()});
+        };
+        if (!in_data_folder()) add(project, project_path);
         std::error_code ignored;
         for (const auto& file : fs::directory_iterator(data, ignored)) {
             const auto name = file.path().filename().wstring();
             if (!name.starts_with(L"project") || file.path().extension() != L".json") continue;
-            try { profiles.emplace_back(profile_name(load_json(file.path())), file.path()); }
-            catch (const std::exception&) { profiles.emplace_back(name + L" (damaged)", file.path()); }
+            try { add(load_json(file.path()), file.path()); }
+            catch (const std::exception&) { items.push_back({name + L" (damaged)", file.path()}); }
         }
-        std::ranges::sort(profiles, [](const auto& left, const auto& right) { return _wcsicmp(left.first.c_str(), right.first.c_str()) < 0; });
-        for (const auto& [name, path] : profiles) {
+        std::ranges::sort(items, [](const auto& left, const auto& right) { return _wcsicmp(left.name.c_str(), right.name.c_str()) < 0; });
+        for (const auto& [name, path, icon] : items) {
             RadioMenuFlyoutItem item;
             item.Text(name);
-            item.GroupName(L"Profiles");
+            item.GroupName(L"Projects");
+            if (!icon.empty()) show_image(item, icon);
             item.IsChecked(path.lexically_normal() == project_path.lexically_normal());
             item.Click([this, path](auto&&, auto&&) { switch_project(path); });
             menu.Items().Append(item);
         }
         menu.Items().Append(MenuFlyoutSeparator());
-        add_command(menu, L"New", [this] { create_profile(new_project()); });
-        add_command(menu, L"Duplicate", [this] {
+        add_command(menu, "\uE710", L"New project", [this] { create_project(new_project()); });
+        add_command(menu, "\uE8C8", L"Duplicate", [this] {
             auto copy = project;
             copy["appId"] = new_app_id();
-            copy["name"] = text(profile_name(project)) + " copy";
+            copy["name"] = text(project_name(project)) + " copy";
             copy["customName"] = true;
             // Two apps can't share a folder.
             copy["customOutput"] = false;
@@ -438,31 +466,31 @@ struct BundlerWindow {
             for (auto key : {"icon", "backdrop", "compiler", "sdk"}) move_path(copy, key);
             for (auto& module : copy["modules"]) for (auto key : {"source", "icon"}) move_path(module, key);
             if (copy.contains("groups")) for (auto& group : copy["groups"]) move_path(group, "icon");
-            create_profile(copy);
+            create_project(copy);
         });
-        if (is_profile()) add_command(menu, L"Delete…", [this] { delete_profile(); });
+        if (in_data_folder()) add_command(menu, "\uE74D", L"Delete…", [this] { delete_project(); });
     }
     void switch_project(const fs::path& path) {
         if (!busy && path != project_path) open_or_explain(path);
     }
-    void create_profile(const Json& contents) {
+    void create_project(const Json& contents) {
         const auto path = data / wide("project-" + contents.at("appId").get<std::string>() + ".json");
         try { save_json(path, contents); }
-        catch (const std::exception& error) { return notice(L"Could not save the profile. " + wide(error.what())); }
+        catch (const std::exception& error) { return notice(L"Could not save the project. " + wide(error.what())); }
         switch_project(path);
     }
-    fire_and_forget delete_profile() {
+    fire_and_forget delete_project() {
         const auto path = project_path;
-        if (!co_await confirm(view.XamlRoot(), L"Delete " + profile_name(project) + L"?", L"Apps you already bundled aren't deleted.", L"Delete", L"Cancel")
+        if (!co_await confirm(view.XamlRoot(), L"Delete " + project_name(project) + L"?", L"Apps you already bundled aren't deleted.", L"Delete", L"Cancel")
             || busy || path != project_path) co_return;
         std::error_code error;
-        fs::remove(path, error); // A new profile has no file until something changes.
-        if (error) { notice(L"Could not delete the profile."); co_return; }
+        fs::remove(path, error); // A new project has no file until something changes.
+        if (error) { notice(L"Could not delete the project."); co_return; }
         auto next = data / L"project.json";
         for (const auto& file : fs::directory_iterator(data, error)) {
             if (file.path().filename().wstring().starts_with(L"project") && file.path().extension() == L".json") next = file.path();
         }
-        open_or_explain(next); // Starts over if this was the only profile.
+        open_or_explain(next); // Starts over if this was the only project.
     }
 
     std::wstring folder_name() const {
@@ -498,7 +526,7 @@ struct BundlerWindow {
         name_was_edited = false;
         project["name"] = default_name();
         named<TextBox>(view, L"AppName").Text(label(default_name()));
-        show_profile();
+        show_project_name();
         if (!output_was_edited) set_default_output();
     }
 
@@ -797,6 +825,8 @@ struct BundlerWindow {
         control.Text(caption);
         ToolTipService::SetToolTip(control, box_value(caption));
         named<Button>(view, L"ResetIcon").IsEnabled(!path.empty());
+        show_project_name();
+        project_icon.Content(nullptr);
         if (!view.IsLoaded()) return;
         auto preview = named<ContentPresenter>(view, L"AppIconPreview");
         preview.Content(nullptr);
@@ -804,12 +834,15 @@ struct BundlerWindow {
         auto fallback = glyph(default_module_glyph);
         fallback.FontSize(20);
         preview.Content(fallback);
-        [](ContentPresenter target, FontIcon fallback, fs::path image) -> fire_and_forget {
+        // The default icon is Windstrap's own, which the title bar already has.
+        [](ContentPresenter target, FontIcon fallback, ContentPresenter title, fs::path image) -> fire_and_forget {
             try {
                 auto icon = co_await load_module_icon(image);
-                if (target.Content() == fallback) target.Content(icon);
+                if (target.Content() != fallback) co_return;
+                target.Content(icon);
+                if (title) title.Content(sidebar_icon({}, icon.Source()));
             } catch (const hresult_error&) {}
-        }(preview, fallback, path.empty() ? root / L"authoring/default.ico" : project_path.parent_path() / path);
+        }(preview, fallback, path.empty() ? nullptr : project_icon, path.empty() ? root / L"authoring/default.ico" : project_path.parent_path() / path);
     }
 
     void show_backdrop_choice() {
@@ -1024,8 +1057,9 @@ struct BundlerWindow {
         if (project["tray"].contains("menus")) project["tray"]["menus"].erase(id);
     }
 
-    static void add_command(MenuFlyout const& menu, const wchar_t* title, std::function<void()> handler, bool enabled = true) {
+    static void add_command(MenuFlyout const& menu, const char* symbol, const wchar_t* title, std::function<void()> handler, bool enabled = true) {
         MenuFlyoutItem item;
+        item.Icon(glyph(symbol));
         item.Text(title);
         item.IsEnabled(enabled);
         item.Click([handler](auto&&, auto&&) { handler(); });
@@ -1700,7 +1734,7 @@ struct BundlerWindow {
     void set_busy(bool on) {
         busy = on;
         for (auto part : {L"PageScroll", L"CommandsHost", L"SideHost"}) named<Control>(view, part).IsEnabled(!on);
-        profile.IsEnabled(!on);
+        project_button.IsEnabled(!on);
         for (auto part : {L"Progress", L"Cancel"}) named<UIElement>(view, part).Visibility(on ? Visibility::Visible : Visibility::Collapsed);
         named<Button>(view, L"Cancel").IsEnabled(on);
     }

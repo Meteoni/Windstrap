@@ -65,11 +65,21 @@ struct ModulePage : ModuleState {
     std::map<std::string, FieldVisibility> visibility;
     std::vector<std::pair<FrameworkElement, StackPanel>> containers; // Hidden while nothing in them is visible.
     std::vector<SettingsSection> sections;
-    std::map<std::string, std::wstring> typed; // Unsaved text on the Advanced page.
+    std::map<std::string, std::wstring> typed; // Unsaved text on the Advanced page, and the settings as text.
     bool damaged = false; // The saved settings can't be read.
 
     bool changed() const { return settings_snapshot(draft) != committed || yaml_text != committed_yaml; }
-    bool can_apply() const { return damaged || changed(); }
+    bool can_apply() const { return damaged || changed() || typed.contains("yaml"); }
+    // The settings as text, without and with what was typed since.
+    std::wstring saved_text() const {
+        auto source = wide(yaml_text.empty() ? settings_as_yaml(settings_snapshot(draft)) : yaml_text);
+        std::ranges::replace(source, L'\r', L'\n');
+        return source;
+    }
+    std::wstring shown_text() const {
+        const auto found = typed.find("yaml");
+        return found == typed.end() ? saved_text() : found->second;
+    }
 
     void commit() {
         Json flat = Json::object();
@@ -203,6 +213,8 @@ struct SettingsWindow {
     std::vector<Entry> entries;
     std::optional<size_t> current; // The entry on screen, or nothing for Home.
     bool advanced = false;
+    bool textual = false; // Settings are shown as text instead of a form.
+    std::vector<std::pair<ModulePage*, TextBox>> editors; // Of settings as text.
     std::optional<std::pair<size_t, std::string>> section; // The module and path of the section that has the page to itself.
     double overview_offset = 0; // Where the page that links to it was scrolled to.
     std::wstring query; // What the search box says.
@@ -404,9 +416,13 @@ struct SettingsWindow {
             if (advanced == wanted) return;
             notice.clear();
             clear_search();
+            if (wanted) read_texts(false);
             advanced = wanted;
             render();
         });
+        named<RadioButton>(view, L"VisualMode").Checked([this](auto&&, auto&&) { set_textual(false); });
+        named<RadioButton>(view, L"TextMode").Checked([this](auto&&, auto&&) { set_textual(true); });
+        named<ScrollViewer>(view, L"SettingsScroll").SizeChanged([this](auto&&, auto&&) { size_editors(); });
         named<AutoSuggestBox>(view, L"Search").TextChanged([this](AutoSuggestBox const& box, auto&&) {
             const std::wstring next(box.Text());
             if (next == query) return;
@@ -429,6 +445,7 @@ struct SettingsWindow {
             for (auto index : entries[*current].modules) {
                 pages[index].draft = pages[index].defaults;
                 pages[index].yaml_text.clear();
+                pages[index].typed.erase("yaml");
                 if (pages[index].can_apply()) pages[index].notice = L"Defaults loaded. Apply to save.";
                 else pages[index].notice.clear();
             }
@@ -436,6 +453,7 @@ struct SettingsWindow {
         });
         named<Button>(view, L"Apply").Click([this](auto&&, auto&&) {
             notice.clear();
+            if (!read_texts()) return;
             for (auto index : entries[*current].modules) if (pages[index].can_apply()) apply(pages[index]);
         });
         auto quit_item = named<NavigationViewItem>(view, L"Quit");
@@ -568,6 +586,7 @@ struct SettingsWindow {
         if (current == entry && !force) return;
         current = entry;
         advanced = false;
+        textual = entry && std::ranges::any_of(entries[*entry].modules, [&](size_t index) { return pages[index].typed.contains("yaml"); });
         section.reset();
         clear_search();
         notice.clear();
@@ -632,7 +651,10 @@ struct SettingsWindow {
     void refresh_status();
     void refresh_header();
     void apply(ModulePage& page);
-    fire_and_forget edit_yaml(ModulePage& page);
+    bool read_texts(bool open_mistake = true);
+    void set_textual(bool on);
+    UIElement text_editor(ModulePage& page);
+    void size_editors();
     void render();
     void render_home(StackPanel panel);
     struct StartupMode { Startup mode; std::wstring title; };
@@ -843,8 +865,9 @@ UIElement SettingsWindow::field(ModulePage& page, const Json& schema, Json& valu
             set_accessible_name(options, L"Item " + std::to_wstring(index + 1) + L" actions");
             options.Margin({6, 0, 0, 0});
             MenuFlyout menu;
-            for (int direction : {-1, 0, 1}) {
+            for (int direction : {-1, 1, 0}) {
                 MenuFlyoutItem action;
+                action.Icon(glyph(direction < 0 ? "\uE74A" : direction > 0 ? "\uE74B" : "\uE74D"));
                 action.Text(direction < 0 ? L"Move up" : direction > 0 ? L"Move down" : L"Remove");
                 action.IsEnabled(direction == 0 || (direction < 0 ? index > 0 : index + 1 < value.size()));
                 action.Click([this, &page, &value, index, direction](auto&&, auto&&) {
@@ -1376,7 +1399,10 @@ void SettingsWindow::refresh_header() {
     // A section's page has the way back in place of the title.
     for (auto name : {L"EntryEnabled", L"ViewsRow"}) named<UIElement>(view, name).Visibility(shown(current && !section));
     named<UIElement>(view, L"ModuleTitle").Visibility(shown(!section));
-    named<UIElement>(view, L"Search").Visibility(shown(current && !section && !advanced && paged(entries[*current])));
+    named<UIElement>(view, L"Search").Visibility(shown(current && !section && !advanced && !textual && paged(entries[*current])));
+    const bool has_settings = current && std::ranges::any_of(entries[*current].modules, [&](size_t index) { return !pages[index].schema.empty(); });
+    named<UIElement>(view, L"Modes").Visibility(shown(has_settings && !advanced));
+    named<RadioButton>(view, textual ? L"TextMode" : L"VisualMode").IsChecked(true);
     auto crumbs = named<BreadcrumbBar>(view, L"Crumbs");
     auto owner = named<TextBlock>(view, L"SectionOwner");
     crumbs.Visibility(shown(section.has_value()));
@@ -1403,6 +1429,7 @@ void SettingsWindow::render() {
     panel.Children().Clear();
     home_cards.clear();
     member_switches.clear();
+    editors.clear();
     results.clear();
     if (!current) render_home(panel);
     else if (advanced) render_advanced(entries[*current], panel);
@@ -1427,10 +1454,13 @@ void SettingsWindow::render() {
                 title.Children().Append(heading(page.name(), 20));
                 part.Children().Append(title);
             }
-            StackPanel settings;
-            settings.Spacing(6);
-            render_fields(page, settings, links ? Layout::links : Layout::headings);
-            part.Children().Append(settings);
+            if (textual) part.Children().Append(text_editor(page));
+            else {
+                StackPanel settings;
+                settings.Spacing(6);
+                render_fields(page, settings, links ? Layout::links : Layout::headings);
+                part.Children().Append(settings);
+            }
             panel.Children().Append(part);
             if (!query.empty()) results.emplace_back(index, part);
         }
@@ -1439,6 +1469,7 @@ void SettingsWindow::render() {
             panel.Children().Append(no_results);
             show_results();
         }
+        size_editors();
     }
     refresh_status();
 }
@@ -1686,6 +1717,7 @@ void SettingsWindow::render_advanced(const Entry& entry, StackPanel panel) {
                     const auto values = unflatten_values(Json::parse(text(box.Text())));
                     page->draft = merge_defaults(page->defaults, settings_from_yaml(values.dump(), page->schema), true);
                     page->yaml_text.clear();
+                    page->typed.erase("yaml");
                 } catch (const Json::exception&) { return tell({L"Invalid JSON data", true}); }
                 catch (const std::exception& error) { return tell({wide(error.what()), true}); }
                 notice.clear();
@@ -1711,7 +1743,7 @@ void SettingsWindow::render_advanced(const Entry& entry, StackPanel panel) {
             StackPanel editor;
             editor.Spacing(8);
             editor.Children().Append(box);
-            editor.Children().Append(buttons({load, save, button(L"Edit as YAML…", [this, page] { edit_yaml(*page); })}));
+            editor.Children().Append(buttons({load, save}));
             row(combined ? L"Mod settings: " + page->name() : L"Mod settings", L"Easily export or share your mod settings.", nullptr, editor);
         }
     };
@@ -2011,43 +2043,87 @@ void SettingsWindow::apply(ModulePage& page) {
     refresh_status();
 }
 
-fire_and_forget SettingsWindow::edit_yaml(ModulePage& page) {
-    auto source = page.yaml_text.empty() ? settings_as_yaml(settings_snapshot(page.draft)) : page.yaml_text;
-    ContentDialog dialog;
-    dialog.XamlRoot(view.XamlRoot());
-    dialog.Title(box_value(L"Edit settings as YAML"));
-    dialog.PrimaryButtonText(L"Update draft");
-    dialog.CloseButtonText(L"Cancel");
-    StackPanel contents;
-    contents.Spacing(8);
-    TextBox editor;
-    editor.AcceptsReturn(true); // Before the text, which is cut off after its first line otherwise.
-    editor.Text(label(source));
-    editor.MinHeight(310);
-    editor.MaxHeight(450);
-    editor.Padding({8, 6, 8, 6});
-    editor.FontFamily(Media::FontFamily(L"Consolas"));
-    ScrollViewer::SetVerticalScrollBarVisibility(editor, ScrollBarVisibility::Auto);
-    set_accessible_name(editor, L"YAML settings");
-    TextBlock error = paragraph(L"");
-    error.Foreground(theme_brush(L"SystemFillColorCriticalBrush"));
-    contents.Children().Append(editor);
-    contents.Children().Append(error);
-    dialog.Content(contents);
-    dialog.PrimaryButtonClick([this, &page, editor, error](auto&&, ContentDialogButtonClickEventArgs const& args) {
+// What is in the settings editors goes into the draft. Stops at the first mistake and shows it, on the Advanced page only as a message.
+bool SettingsWindow::read_texts(bool open_mistake) {
+    for (auto index : entries[*current].modules) {
+        auto& page = pages[index];
+        const auto typed = page.typed.find("yaml");
+        if (typed == page.typed.end()) continue;
+        std::optional<size_t> line;
         try {
-            auto source = text(editor.Text());
+            auto source = utf8(typed->second);
             page.draft = merge_defaults(page.defaults, settings_from_yaml(source, page.schema), true);
             page.yaml_text = std::move(source);
-            page.notice = L"YAML draft updated. Apply to save.";
-            render();
-        } catch (const std::exception& failure) {
-            error.Text(wide(failure.what()));
-            args.Cancel(true);
+            page.typed.erase(typed);
+            page.notice.clear();
+            continue;
+        } catch (const SettingsTextError& error) {
+            page.notice = {wide(error.what()), true};
+            line = error.line;
+        } catch (const std::exception& error) { page.notice = {wide(error.what()), true}; }
+        if (open_mistake) {
+            if (advanced) {
+                advanced = false;
+                textual = true;
+                named<SelectorBar>(view, L"Views").Items().GetAt(0).IsSelected(true);
+                render();
+                view.UpdateLayout();
+            }
+            for (const auto& [owner, box] : editors) if (owner == &page && line) {
+                const std::wstring written(box.Text());
+                size_t start = 0;
+                for (auto end = written.find(L'\r'); *line && end != written.npos; end = written.find(L'\r', start), --*line) start = end + 1;
+                const auto end = (std::min)(written.find(L'\r', start), written.size());
+                box.Focus(FocusState::Programmatic);
+                box.Select(static_cast<int32_t>(start), static_cast<int32_t>(end - start));
+            }
         }
+        refresh_status();
+        return false;
+    }
+    return true;
+}
+
+void SettingsWindow::set_textual(bool on) {
+    if (textual == on) return;
+    notice.clear();
+    clear_search();
+    if (!on && !read_texts()) return refresh_header(); // The switch goes back to Text.
+    textual = on;
+    render();
+}
+
+// Settings as text, in place of the form.
+UIElement SettingsWindow::text_editor(ModulePage& page) {
+    if (page.schema.empty()) return paragraph(L"This module has no settings.");
+    TextBox box;
+    box.AcceptsReturn(true); // Before the text, which is cut off after its first line otherwise.
+    box.TextWrapping(TextWrapping::Wrap);
+    box.IsSpellCheckEnabled(false);
+    box.Padding({8, 6, 8, 6});
+    box.FontFamily(Media::FontFamily(L"Consolas"));
+    ScrollViewer::SetVerticalScrollBarVisibility(box, ScrollBarVisibility::Auto);
+    set_accessible_name(box, L"Settings of " + page.name() + L" as YAML");
+    box.Text(page.shown_text());
+    box.TextChanged([this, &page](auto const& sender, auto&&) {
+        std::wstring next(sender.template as<TextBox>().Text());
+        std::ranges::replace(next, L'\r', L'\n');
+        if (next == page.shown_text()) return;
+        if (next == page.saved_text()) page.typed.erase("yaml");
+        else page.typed["yaml"] = std::move(next);
+        page.notice.clear();
+        refresh_status();
     });
-    try { co_await dialog.ShowAsync(); }
-    catch (const hresult_error& error) { page.notice = {error.message(), true}; refresh_status(); }
+    editors.emplace_back(&page, box);
+    return box;
+}
+
+// Share the height of the page between its editors.
+void SettingsWindow::size_editors() {
+    if (editors.empty()) return;
+    const double titles = entries[*current].modules.size() > 1 ? 52.0 * entries[*current].modules.size() : 0;
+    const double height = (named<ScrollViewer>(view, L"SettingsScroll").ActualHeight() - titles - 1) / editors.size();
+    for (const auto& [page, box] : editors) box.Height((std::max)(height, 180.0));
 }
 
 #ifdef WINDSTRAP_BUNDLER

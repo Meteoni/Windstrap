@@ -19,9 +19,9 @@ Select a module in the sidebar to rename it, change its icon, or preview its set
 
 **Require administrator privileges** elevates the app and everything it runs. Leave it off unless a mod needs it, as mods for system processes such as `dwm.exe` do.
 
-### Profiles
+### Projects
 
-The drop-down in the title bar switches between profiles. Each one is a separate app with its own mods, icon, tray menu, and output. Use it to create, duplicate, or delete a profile. Deleting a profile keeps the apps you already bundled.
+The drop-down in the title bar switches between projects. Each one is a separate app with its own mods, icon, tray menu, and output. Use it to create, duplicate, or delete a project. Deleting a project keeps the apps you already bundled.
 
 If a mod's source file moves, choose **Locate…** on its page. Other missing mods in the same folder are found too.
 
@@ -57,7 +57,8 @@ Run the `.exe` in the output folder and keep the `app` folder beside it. The app
 
 - **Home** turns modules on and off, shows how each one is doing, and opens their settings. An app with a single module opens straight to its settings.
 - Modules with many groups of settings show each group on its own page, with a search box for all of them.
-- **Advanced**, on each module's page, follows the Advanced tab in Windhawk: debug logging, mod settings as JSON, and, for mods that load into other programs, custom process inclusion and exclusion lists. It can also edit settings as YAML and restart the module.
+- **Visual** and **Text**, on each module's page, switch between the settings form and the same settings as YAML.
+- **Advanced**, on each module's page, follows the Advanced tab in Windhawk: debug logging, mod settings as JSON, and, for mods that load into other programs, custom process inclusion and exclusion lists. It can also restart the module.
 - **Startup**, at the bottom of the sidebar, starts the app in the tray when you sign in. **Administrator** lets modules reach programs that run as administrator, without a prompt each time. It's a task in Task Scheduler, so turn it off before you delete the app, and turn it on again if you move or rename the app.
 - **Start in tray**, above it, is on by default. Turn it off to open the app's window as well when it starts with Windows. In an app without an icon of its own, it's called **Start hidden**.
 - Closing the window leaves the modules running. **Quit** is at the bottom of the sidebar and in the tray menu.
@@ -70,14 +71,14 @@ Mods that use symbols download them from Microsoft the first time they load, whi
 
 ## Limits
 
-- The app itself is x64. Mods that load into other programs work in 64-bit and 32-bit ones, as far as each mod supports them. **Support ARM64 programs** adds native programs on ARM64 PCs, but hasn't been tested on one yet.
+- The app itself is x64. Mods that load into other programs work in 64-bit and 32-bit ones, as far as each mod supports them. **Support ARM64 PCs** adds native ARM64 programs, but hasn't been tested on one yet.
 
 - UIAccess isn't available. Administrator mode covers most elevated windows.
 - Bundled apps can run alongside each other and Windhawk, but don't run the same mod in more than one of them.
 
 ## Command line
 
-A profile is a JSON project file, and the command-line bundler builds the same files. The examples use mods from this repository.
+A project is a JSON file, and the command-line bundler builds the same files. The examples use mods from this repository.
 
 ```powershell
 & '.\dist\Windstrap\Windstrap.exe' '.\examples\combined-demo.json'
@@ -92,7 +93,7 @@ A profile is a JSON project file, and the command-line bundler builds the same f
 - `groups` combines modules, `tray.menus` lists items to add to the tray menu of a module by its ID, at the bottom unless an item's `at` is `top`, and `tray.icon` is `always`, `fallback`, or `never`. See [combined-demo.json](examples/combined-demo.json).
 - `presentation.sections` and `presentation.fields` arrange and label settings by their original key, and `defaults` changes their defaults. See [desktop-tools.json](examples/desktop-tools.json).
 
-Windstrap keeps its profiles, compiler choice, and build logs in `data` beside `Windstrap.exe`. Bundles go to `Documents\Windstrap Bundles` by default. Bundling again keeps `data` and any files you added, and stops if a file it needs to write would replace one of yours. A failed or canceled build leaves the previous app usable. If Windstrap is closed abruptly while it replaces the app, it puts the previous one back the next time you open the profile or bundle it.
+Windstrap keeps its projects, compiler choice, and build logs in `data` beside `Windstrap.exe`. Bundles go to `Documents\Windstrap Bundles` by default. Bundling again keeps `data` and any files you added, and stops if a file it needs to write would replace one of yours. A failed or canceled build leaves the previous app usable. If Windstrap is closed abruptly while it replaces the app, it puts the previous one back the next time you open the project or bundle it.
 
 Set `WINDHAWK_KIT_STARTUP_LOG=1` to write a startup trace to `data/winui-startup.log`.
 

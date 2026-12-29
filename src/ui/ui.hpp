@@ -12,6 +12,7 @@
 #include <winrt/Microsoft.UI.Xaml.Automation.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.Primitives.h>
+#include <winrt/Microsoft.UI.Xaml.Documents.h>
 #include <winrt/Microsoft.UI.Xaml.Input.h>
 #include <winrt/Microsoft.UI.Xaml.Markup.h>
 #include <winrt/Microsoft.UI.Xaml.Media.h>
@@ -73,7 +74,7 @@ inline void set_mica_content(const Window& window, const FrameworkElement& conte
     if (title_content) {
         title_bar.Content(title_content);
         // The title bar centers its content beside the title. Center it in the window instead where there's room.
-        title_bar.LayoutUpdated([weak_bar = weak_ref(title_bar), weak_content = weak_ref(title_content.as<FrameworkElement>())](auto&&, auto&&) {
+        title_bar.LayoutUpdated([handle, app_window = window.AppWindow(), weak_bar = weak_ref(title_bar), weak_content = weak_ref(title_content.as<FrameworkElement>())](auto&&, auto&&) {
             auto bar = weak_bar.get();
             auto content = weak_content.get();
             if (!bar || !content || !content.ActualWidth()) return;
@@ -86,7 +87,15 @@ inline void set_mica_content(const Window& window, const FrameworkElement& conte
             if (!parent) return; // The window is closing.
             auto space = Media::VisualTreeHelper::GetParent(parent).try_as<FrameworkElement>();
             if (!space) return;
-            const double wanted = bar.ActualWidth() < 760 ? 0 : std::clamp(margin.Left + 2 * shift, 0.0, (std::max)(0.0, space.ActualWidth() - content.ActualWidth()));
+            // WinUI reserves room for the caption buttons in pixels as if they were scaled units, too much on a scaled display.
+            if (auto layout = space.Parent().try_as<Grid>(); layout && layout.ColumnDefinitions().Size()) {
+                const auto buttons = layout.ColumnDefinitions().GetAt(layout.ColumnDefinitions().Size() - 1);
+                const double width = app_window.TitleBar().RightInset() * 96.0 / GetDpiForWindow(handle);
+                if (std::abs(buttons.Width().Value - width) > 0.5) buttons.Width({width, GridUnitType::Pixel});
+            }
+            // Without room for the title, the title bar aligns its content to the left.
+            const double moves = parent.as<FrameworkElement>().HorizontalAlignment() == HorizontalAlignment::Left ? 1 : 2;
+            const double wanted = std::clamp(margin.Left + moves * shift, 0.0, (std::max)(0.0, space.ActualWidth() - content.ActualWidth()));
             if (std::abs(shift) > 1 && std::abs(wanted - margin.Left) > 1) content.Margin({wanted, 0, 0, 0});
         });
         window.AppWindow().TitleBar().PreferredHeightOption(Microsoft::UI::Windowing::TitleBarHeightOption::Tall);
@@ -352,7 +361,7 @@ inline fire_and_forget show_image(ContentPresenter target, fs::path path) {
         if (target.Content() == fallback) target.Content(sidebar_icon({}, image.Source()));
     } catch (const hresult_error&) {}
 }
-inline fire_and_forget show_image(NavigationViewItem target, fs::path path) {
+inline fire_and_forget show_image(auto target, fs::path path) {
     auto fallback = target.Icon();
     try {
         auto image = co_await load_module_icon(std::move(path));

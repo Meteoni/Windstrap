@@ -603,7 +603,7 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
             }
 
             source.targets = architectures(source.parsed.at("metadata"), project.value("arm64", false));
-            if (source.targets.empty()) throw std::runtime_error("This mod is only for ARM64 programs. Turn on support for them for the app.");
+            if (source.targets.empty()) throw std::runtime_error("This mod is only for ARM64 PCs. Turn on support for them for the app.");
             listed.push_back({{"id", id}, {"restartLabel", definition.value("restartLabel", "")}});
         } catch (const std::exception& error) { throw module_error(source, error); }
         sources.push_back(std::move(source));

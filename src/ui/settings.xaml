@@ -64,13 +64,53 @@
       <InfoBar.ActionButton><Button x:Name="Resume" Content="Resume"/></InfoBar.ActionButton>
     </InfoBar>
     <Grid x:Name="ViewsRow" Grid.Row="2" ColumnSpacing="12">
-      <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+      <!-- The search box takes the room that is left, up to its full width. -->
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="1000*" MaxWidth="260"/><ColumnDefinition Width="Auto"/>
+      </Grid.ColumnDefinitions>
       <SelectorBar x:Name="Views" Margin="-11,-4,0,0">
         <SelectorBarItem Text="Settings" IsSelected="True"/>
         <SelectorBarItem Text="Advanced"/>
       </SelectorBar>
-      <AutoSuggestBox x:Name="Search" Grid.Column="1" Width="260" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,4,0"
+      <AutoSuggestBox x:Name="Search" Grid.Column="2" VerticalAlignment="Center"
                       PlaceholderText="Find a setting" AutomationProperties.Name="Find a setting" QueryIcon="Find" Visibility="Collapsed"/>
+      <Border x:Name="Modes" Grid.Column="3" Height="32" Margin="0,0,4,0" VerticalAlignment="Center" CornerRadius="4" BorderThickness="1"
+              Background="{ThemeResource ControlFillColorDefaultBrush}" BorderBrush="{ThemeResource ControlStrokeColorDefaultBrush}">
+        <StackPanel Orientation="Horizontal">
+          <StackPanel.Resources>
+            <Style TargetType="RadioButton">
+              <Setter Property="MinWidth" Value="0"/>
+              <Setter Property="VerticalAlignment" Value="Stretch"/>
+              <Setter Property="CornerRadius" Value="3"/>
+              <Setter Property="FocusVisualMargin" Value="-2"/>
+              <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RadioButton">
+                <Grid x:Name="Root" Background="Transparent" CornerRadius="3" Padding="12,0">
+                  <VisualStateManager.VisualStateGroups>
+                    <VisualStateGroup x:Name="CommonStates">
+                      <VisualState x:Name="Normal"/>
+                      <VisualState x:Name="PointerOver"><VisualState.Setters><Setter Target="Root.Background" Value="{ThemeResource SubtleFillColorSecondaryBrush}"/></VisualState.Setters></VisualState>
+                      <VisualState x:Name="Pressed"><VisualState.Setters><Setter Target="Root.Background" Value="{ThemeResource SubtleFillColorTertiaryBrush}"/></VisualState.Setters></VisualState>
+                    </VisualStateGroup>
+                    <VisualStateGroup x:Name="CheckStates">
+                      <VisualState x:Name="Unchecked"/>
+                      <VisualState x:Name="Checked"><VisualState.Setters>
+                        <Setter Target="Selected.Visibility" Value="Visible"/>
+                        <Setter Target="Caption.Foreground" Value="{ThemeResource TextFillColorPrimaryBrush}"/>
+                      </VisualState.Setters></VisualState>
+                    </VisualStateGroup>
+                  </VisualStateManager.VisualStateGroups>
+                  <Grid x:Name="Selected" Visibility="Collapsed" Margin="-12,0" CornerRadius="3" Background="{ThemeResource ControlFillColorSecondaryBrush}">
+                    <Border Width="16" Height="3" CornerRadius="1.5" HorizontalAlignment="Center" VerticalAlignment="Bottom" Background="{ThemeResource AccentFillColorDefaultBrush}"/>
+                  </Grid>
+                  <ContentPresenter x:Name="Caption" VerticalAlignment="Center" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                </Grid>
+              </ControlTemplate></Setter.Value></Setter>
+            </Style>
+          </StackPanel.Resources>
+          <RadioButton x:Name="VisualMode" Content="Visual" IsChecked="True"/>
+          <RadioButton x:Name="TextMode" Content="Text"/>
+        </StackPanel>
+      </Border>
     </Grid>
     <ScrollViewer x:Name="SettingsScroll" Grid.Row="3" VerticalScrollBarVisibility="Auto">
       <!-- A ScrollViewer misplaces its own content when that has a maximum width. -->

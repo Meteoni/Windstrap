@@ -2,21 +2,42 @@
 #include "../settings_model.hpp"
 #define YAML_DECLARE_STATIC
 #include <yaml.h>
+#include <algorithm>
+#include <array>
 #include <charconv>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 
 namespace kit {
-// Render a YAML mapping with JSON-compatible scalar quoting and stable source order.
+// Quote text only where YAML would read it differently without quotes.
+static std::string yaml_text(const std::string& value) {
+    static constexpr std::string_view words[]{"true", "false", "null", "yes", "no", "on", "off", "y", "n", ".inf", ".nan"};
+    const auto is_word = [&](std::string_view word) { return _stricmp(value.c_str(), word.data()) == 0; };
+    const auto unprintable = [](unsigned char character) { return character < 0x20 || character == 0x7F; };
+    const bool plain = !value.empty() && value.front() != ' ' && value.back() != ' ' && value.back() != ':'
+        && !std::strchr("-?:,[]{}#&*!|>'\"%@`~=<", value.front())
+        && value.find(": ") == value.npos && value.find(" #") == value.npos
+        && std::ranges::none_of(value, unprintable) && std::ranges::none_of(words, is_word)
+        // Numbers, dates and times.
+        && !(std::strchr("0123456789.+", value.front()) && value.find_first_not_of("0123456789abcdefABCDEFxXo.:+-_") == value.npos)
+        // Line breaks and a byte order mark in Unicode.
+        && std::ranges::none_of(std::array{"\xC2\x85", "\xE2\x80\xA8", "\xE2\x80\xA9", "\xEF\xBB\xBF"}, [&](auto mark) { return value.find(mark) != value.npos; });
+    return plain ? value : Json(value).dump();
+}
+
+// Render settings in their own order.
 std::string settings_as_yaml(const Json& value, unsigned depth) {
     if (value.empty()) return depth ? value.dump() + '\n' : std::string{};
     std::string output;
     for (const auto& [key, child] : value.items()) {
         output.append(depth * 2, ' ');
-        if (value.is_array()) output += '-';
-        else output += Json(key).dump() + ':';
-        if (child.is_structured() && !child.empty()) output += '\n' + settings_as_yaml(child, depth + 1);
-        else output += ' ' + child.dump() + '\n';
+        output += value.is_array() ? "-" : yaml_text(key) + ':';
+        if (child.is_structured() && !child.empty()) {
+            const auto nested = settings_as_yaml(child, depth + 1);
+            // The first line of a list item goes beside its dash.
+            output += value.is_array() ? ' ' + nested.substr((depth + 1) * 2) : '\n' + nested;
+        } else output += ' ' + (child.is_string() ? yaml_text(child.get<std::string>()) : child.dump()) + '\n';
     }
     return output;
 }
@@ -31,8 +52,11 @@ Json settings_from_yaml(std::string_view source, const Json& schema) {
     yaml_document_t document{};
     auto parse = [&](yaml_document_t& output) {
         if (yaml_parser_load(&parser, &output)) return;
-        throw std::runtime_error("YAML line " + std::to_string(parser.problem_mark.line + 1) + ": " +
-            (parser.problem ? parser.problem : "invalid settings text"));
+        // A missing colon is only noticed after its line.
+        const bool key = parser.context && !std::strcmp(parser.context, "while scanning a simple key");
+        const auto line = (key ? parser.context_mark : parser.problem_mark).line;
+        throw SettingsTextError("YAML line " + std::to_string(line + 1) + ": " +
+            (parser.problem ? parser.problem : "invalid settings text"), line);
     };
     parse(document);
     auto dispose_doc = std::unique_ptr<yaml_document_t, decltype(&yaml_document_delete)>(&document, yaml_document_delete);
@@ -44,7 +68,7 @@ Json settings_from_yaml(std::string_view source, const Json& schema) {
         const Json& prototype, const std::string& path, unsigned depth) -> Json {
         if (depth > 64 || ++visited > 100000) throw std::runtime_error("YAML is nested too deeply or has too many entries");
         auto invalid = [&](std::string_view expected) -> Json {
-            throw std::runtime_error((path.empty() ? std::string("Settings") : path) + " expects " + std::string(expected));
+            throw SettingsTextError((path.empty() ? std::string("Settings") : path) + " expects " + std::string(expected), node->start_mark.line);
         };
         if (!node) return depth ? Json() : Json::object();
         if (prototype.is_object()) {
@@ -55,7 +79,7 @@ Json settings_from_yaml(std::string_view source, const Json& schema) {
                 if (name->type != YAML_SCALAR_NODE) return invalid("string keys");
                 auto key = scalar(name);
                 if (!prototype.contains(key) || !children.emplace(key, yaml_document_get_node(&document, pair->value)).second) {
-                    throw std::runtime_error("Unknown or duplicate setting " + (path.empty() ? key : path + '.' + key));
+                    throw SettingsTextError("Unknown or duplicate setting " + (path.empty() ? key : path + '.' + key), name->start_mark.line);
                 }
             }
             Json result = Json::object();

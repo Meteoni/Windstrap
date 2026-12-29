@@ -98,11 +98,11 @@
           <Grid Style="{StaticResource Card}">
             <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
             <StackPanel Spacing="2">
-              <TextBlock Style="{StaticResource Label}" Text="Support ARM64 programs"/>
+              <TextBlock Style="{StaticResource Label}" Text="Support ARM64 PCs"/>
               <TextBlock FontSize="13" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                          Text="Also build mods for programs that run natively on ARM64 PCs, such as Explorer."/>
             </StackPanel>
-            <ToggleSwitch x:Name="Arm64" Grid.Column="1" MinWidth="0" OnContent="" OffContent="" Margin="0,-4,-12,-4" AutomationProperties.Name="Support ARM64 programs"/>
+            <ToggleSwitch x:Name="Arm64" Grid.Column="1" MinWidth="0" OnContent="" OffContent="" Margin="0,-4,-12,-4" AutomationProperties.Name="Support ARM64 PCs"/>
           </Grid>
           <TextBlock Style="{StaticResource Section}" Text="Output"/>
           <Grid Style="{StaticResource Card}">
