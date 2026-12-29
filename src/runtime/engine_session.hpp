@@ -11,6 +11,8 @@
 #include <thread>
 
 namespace kit {
+struct UnusableSettings : std::runtime_error { using std::runtime_error::runtime_error; };
+
 // Hosts the bundled Windhawk engine, which loads modules into their own processes and the programs they target.
 // The engine reads its portable INI files from data/engine and watches them for changes.
 class EngineSession {
@@ -42,7 +44,7 @@ class EngineSession {
 
     static std::wstring ini_value(std::wstring value) {
         if (value.find_first_of(std::wstring_view(L"\r\n\0", 3)) != value.npos) {
-            throw std::runtime_error("Settings for this module can't contain line breaks");
+            throw UnusableSettings("Settings for this module can't contain line breaks");
         }
         // Windows trims outer spaces and strips matching outer quotes when it reads a value.
         const bool trimmed = !value.empty() && (value.front() <= L' ' || value.back() <= L' ');

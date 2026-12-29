@@ -37,6 +37,7 @@ struct TrayHost {
         std::string problem;   // Why it could not be installed.
         Json definition;       // What to install when it is started again after that.
         std::string refused;   // Why the engine could not be told about its last change.
+        bool untold = false;   // Its file was in use, so try again.
         Json preferences = Json::object(); // Only this program changes them, so it reads them once.
         bool unreadable = false; // They can't be read, so nobody knows whether and where the module may run.
         HANDLE wait = nullptr;
@@ -77,7 +78,7 @@ struct TrayHost {
                 auto values = load_json(state / L"settings.json").at("values");
                 if (values.is_object()) return values;
             } catch (const std::exception&) {}
-            throw std::runtime_error("The saved settings can't be read. Apply them again in Settings, or restart the module.");
+            throw UnusableSettings("The saved settings can't be read. Apply them again in Settings, or restart the module.");
         }
         void log_error(std::string_view detail) const {
             if (logging_mode(preferences) != "off") write_log(state.parent_path(), "[" + id + "] " + std::string(detail));
@@ -311,12 +312,19 @@ struct TrayHost {
                     if (active) engine->forget_failures(module.id);
                     module.symbols = module.failed = false;
                 }
-                // Settings that can't be used mustn't keep a module from being turned off.
-                const auto values = active ? module.saved_settings() : module.target.values;
-                engine->configure(module.id, module.target, module.preferences, values, active);
+                module.untold = false;
+                try {
+                    engine->configure(module.id, module.target, module.preferences, active ? module.saved_settings() : module.target.values, active);
+                } catch (const UnusableSettings& failure) {
+                    // They mustn't keep the module in a program that is excluded now. Go on with the last ones that it could use, if any.
+                    module.refused = failure.what();
+                    engine->configure(module.id, module.target, module.preferences, module.target.values, !module.target.values.is_null());
+                }
             } catch (const std::exception& failure) {
                 module.refused = failure.what();
-                if (!active) SetTimer(window, unload_timer, 3000, nullptr);
+                // Until then the engine goes on with what it was told before, also in a program that is excluded now.
+                module.untold = true;
+                SetTimer(window, unload_timer, 3000, nullptr);
             }
             if (detail.empty()) detail = module.refused;
             if (module.unreadable && detail.empty()) detail = "The saved options can't be read. Turn the module off and on to start over.";
@@ -857,11 +865,11 @@ struct TrayHost {
                 return 0;
             }
             if (event == WM_TIMER && w == unload_timer) {
-                // The engine still loads these, although they are off, because their files were in use.
                 KillTimer(hwnd, w);
-                if (!host->quitting) for (auto& module : host->modules) if (!module.active && !module.refused.empty()) {
+                if (!host->quitting) for (auto& module : host->modules) if (module.untold) {
                     try { host->apply_engine({}, &module); }
-                    catch (const std::exception&) {} // The timer runs again.
+                    catch (const std::exception&) { continue; } // If its file is still in use, the timer runs again.
+                    if (module.own_process && module.active && !module.process) host->launch(module); // It couldn't start.
                 }
                 return 0;
             }

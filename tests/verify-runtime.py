@@ -847,6 +847,36 @@ def timing_damaged_options(app):
     passed("a module with damaged options stays out of programs while starting over fails")
 
 
+def exclude(app, *programs):
+    assert app.ask(PROCESSES, f"{INJECTED} " + json.dumps({"exclude": programs})) == 1
+
+
+def timing_excluded_in_use(app):
+    with app.held(f"engine/Mods/{INJECTED}.ini"):
+        exclude(app, "windstrap-timing-target.exe")
+    app.wait("out of the program once its file is free", lambda module: not app.enters(module), INJECTED)
+    exclude(app)
+    app.wait("back in the program", app.runs, INJECTED)
+    passed("a module leaves a program that was excluded while its file was in use")
+
+
+def timing_excluded_unusable(app):
+    app.apply(INJECTED, Label="line\nbreak")
+    time.sleep(1)
+    assert app.enters(INJECTED), "It must go on with the settings that it had"
+    exclude(app, "windstrap-timing-target.exe")
+    app.wait("out of the program despite unusable settings", lambda module: not app.enters(module), INJECTED)
+    app.quit()
+    app.start_again()
+    until("the reason", lambda: "line breaks" in app.situation(INJECTED)["detail"])
+    time.sleep(2.5)
+    assert not app.enters(INJECTED), "It entered a program that it is excluded from"
+    exclude(app)
+    app.apply(INJECTED, Label="")
+    app.wait("back in the program with usable settings", app.runs, INJECTED)
+    passed("a module leaves a program that is excluded while its settings can't be used")
+
+
 def timing_library_in_use(app):
     """An antivirus can have a new DLL open for a moment, or for longer than the app waits."""
     app.quit()
