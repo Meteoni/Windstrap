@@ -88,11 +88,27 @@ class Run:
 
     def bundler(self, file=None):
         """Start the Bundler with a project file, or with its last profile. It is a copy with its own data folder."""
-        if not self.copied:
-            self.copied = driver.copy_kit(self.kit, self.folder / "kit")
-        bundler = driver.Bundler(self.copied, file)
+        bundler = driver.Bundler(self.bundler_kit(), file)
         self.started.append(bundler)
         return bundler
+
+    def bundler_kit(self):
+        if not self.copied:
+            self.copied = driver.copy_kit(self.kit, self.folder / "kit")
+        return self.copied
+
+    def profiles(self, *names, **values):
+        """Give the Bundler these profiles and no others. Returns their files. A Bundler without a project file opens the first one."""
+        data = self.bundler_kit() / "data"
+        if data.exists():
+            driver.until("the earlier profiles to be free", lambda: shutil.rmtree(data) or True, 10)
+        data.mkdir()
+        files = [data / f"project-{uuid.uuid4()}.json" for _ in names]
+        for file, name in zip(files, names):
+            driver.pipeline.write_json(file, {"version": 1, "appId": file.stem.removeprefix("project-"), "name": name, "customName": True, "modules": []} | values)
+        if files:
+            driver.pipeline.write_json(data / "window.json", {"profile": files[0].name})
+        return files
 
     def program(self, executable, name):
         """Start a harmless program under another name, for modules to load into."""

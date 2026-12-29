@@ -12,7 +12,7 @@ import threading
 import time
 
 from .apps import SYMBOL_TARGET, TARGET
-from .driver import C, CLOSE, LEFT_CLICK, RIGHT_CLICK, TRAY_MESSAGE, W, Window, equals, kernel32, pattern, picture, runtime, send, stays, task, until, user32, write_picture
+from .driver import C, CLOSE, LEFT_CLICK, RIGHT_CLICK, TRAY_MESSAGE, W, Window, equals, kernel32, picture, runtime, send, stays, task, until, user32, write_picture
 from .scenario import scenario
 
 CMD = pathlib.Path(os.environ["SystemRoot"]) / "System32/cmd.exe"
@@ -890,12 +890,7 @@ def progress_behind_a_full_screen(run):
 def choose(window, item, choice):
     """Open the menu of an option at the bottom of the sidebar, and choose from it by name, without the mouse."""
     window.find(id=item).select()
-
-    def use(element):
-        found = pattern(element, "Toggle")
-        found.Toggle() if found else pattern(element, "SelectionItem").Select() if pattern(element, "SelectionItem") else pattern(element, "Invoke").Invoke()
-    window.find("MenuItem", choice).act("choose", use)
-    until("a closed menu", lambda: not window.find("MenuItem", choice).exists)
+    window.menu(choice)
 
 
 @contextlib.contextmanager

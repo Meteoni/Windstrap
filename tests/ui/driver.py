@@ -448,11 +448,20 @@ class Window:
 
     def answer(self, yes):
         """Press the first button of the open dialog, or the one that closes it."""
-        self.find("Button", id="PrimaryButton" if yes else "CloseButton").press()
+        dialog = self.find("Window", until("the dialog", self.dialog))
+        self.find("Button", id="PrimaryButton" if yes else "CloseButton", inside=dialog).press()
 
     def menu(self, item):
-        """Choose an item of an open menu."""
-        self.find("MenuItem", item).press()
+        """Choose an item of an open menu, without the mouse."""
+        def use(element):
+            found = pattern(element, "Toggle")
+            found.Toggle() if found else pattern(element, "SelectionItem").Select() if pattern(element, "SelectionItem") else pattern(element, "Invoke").Invoke()
+        self.find("MenuItem", item, inside=self.find("Menu")).act("choose", use)
+        until("a closed menu", lambda: not self.find("Menu").exists)
+
+    def menu_items(self):
+        """The labels of an open menu, in order."""
+        return until("the menu", lambda: [item.CurrentName for item in self.find("MenuItem", inside=self.find("Menu")).matches()])
 
     @property
     def open(self):
@@ -956,6 +965,7 @@ class Bundler:
     def go(self, page):
         """Open a page from the sidebar: "App", "Tray icon", or a module's name."""
         self.find("ListItem", page, inside=self.find(id="MenuItemsHost")).select()
+        equals("the title", lambda: self.find("Text", id="PageTitle").name, page)
 
     def edit_file(self, **changes):
         """Change the project file as another program would."""

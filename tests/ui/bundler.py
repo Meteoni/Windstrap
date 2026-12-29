@@ -5,10 +5,11 @@ import shutil
 import uuid
 
 from .apps import FIXTURES, MENU, mod
-from .driver import ROOT, equals, runtime, stays, until, user32
+from .driver import ROOT, equals, pipeline, runtime, stays, until, user32
 from .scenario import scenario
 
 HEADER, TRAY = FIXTURES / "header-lifecycle.wh.cpp", FIXTURES / "tray-menu.wh.cpp"
+write_json = pipeline.write_json
 
 
 def shown(bundler):
@@ -201,3 +202,330 @@ def add_mods(run):
     equals("the source of One", lambda: {module["id"]: module["source"] for module in bundler.project()["modules"]}, {module["id"]: module["source"] for module in before} | {"one": str(other / one.name)})
     bundler.go("One")
     bundler.window.shows("This module has no settings.")
+
+
+def profile_menu(bundler):
+    """Open the profile menu, and return its labels."""
+    bundler.find("Button", "Profile").expand()
+    return bundler.window.menu_items()
+
+
+@scenario()
+def profiles(run):
+    """The profile menu lists profiles and marks and opens them, and the last one opens again at the next start."""
+    source = mod(run.folder, "profiled", "Profiled")
+    first, second = run.profiles("Alpha", "Beta", modules=[{"source": str(TRAY)}])
+    data = first.parent
+    output = str(run.folder / "beta")
+    write_json(second, json.loads(second.read_text(encoding="utf-8")) | {"modules": [{"source": str(source)}], "administrator": True, "exportWindhawk": True, "customOutput": True, "output": output})
+    damaged = data / "project-damaged.json"
+    damaged.write_text('{"version": 1, "name": "Gam', encoding="utf-8")
+    contents = {file: file.read_bytes() for file in (first, damaged)}
+    bundler = run.bundler()
+    name = lambda: bundler.find("Edit", id="AppName").value
+    equals("the name", name, "Alpha")
+    listed = profile_menu(bundler)
+    assert listed == ["Alpha", "Beta", "project-damaged.json (damaged)", "New", "Duplicate", "Delete…"], listed
+    marked = lambda: [item for item in listed[:3] if bundler.find("MenuItem", item).on]
+    assert marked() == ["Alpha"], marked()
+
+    # A damaged one leaves the current one open, and isn't changed.
+    bundler.window.menu("project-damaged.json (damaged)")
+    bundler.window.shows("Could not open project-damaged.json. The file is damaged.")
+    equals("the name", name, "Alpha")
+    assert damaged.read_bytes() == contents[damaged] and first.read_bytes() == contents[first]
+
+    profile_menu(bundler)
+    bundler.window.menu("Beta")
+    equals("the name", name, "Beta")
+
+    def opened():
+        equals("the name", name, "Beta")
+        assert page(bundler, "Profiled").exists and [bundler.find("Button", id=id).on for id in ("Administrator", "Arm64", "ExportWindhawk")] == [True, False, True]
+        assert bundler.find("Edit", id="Output").value == output
+        profile_menu(bundler)
+        assert marked() == ["Beta"], marked()
+    opened()
+    bundler.stop()
+    bundler = run.bundler()
+    opened()
+
+
+@scenario()
+def damaged_at_the_start(run):
+    """A damaged project from the command line, and a damaged last profile, are named and left alone, and an empty project opens instead."""
+    damaged, = run.profiles("Broken")
+    data = damaged.parent
+    text = '{"version": 1, "name": "Bro'
+    damaged.write_text(text, encoding="utf-8")
+    outside = run.folder / "outside.json"
+    outside.write_text(text, encoding="utf-8")
+    for file, argument in ((damaged, None), (outside, outside)):
+        bundler = run.bundler(argument)
+        bundler.window.shows(f"Could not open {file.name}. The file is damaged.")
+        bundler.window.shows("Drop .wh.cpp files here")
+        stays("the damaged file is left alone", lambda: file.read_text(encoding="utf-8") == text and bundler.alive)
+        # What is changed now goes to a profile of its own.
+        add(bundler, mod(run.folder, "rescue", "Rescue"))
+        until("the new module", lambda: page(bundler, "Rescue").exists)
+        assert damaged.read_text(encoding="utf-8") == outside.read_text(encoding="utf-8") == text
+        bundler.stop()
+        added = [other for other in data.glob("project-*.json") if other != damaged]
+        assert len(added) == 1 and json.loads(added[0].read_text(encoding="utf-8"))["modules"][0]["id"] == "rescue", added
+        added[0].unlink()
+        write_json(data / "window.json", {"profile": damaged.name})
+
+
+@scenario()
+def new_duplicate_and_delete(run):
+    """New and Duplicate make profiles of their own, also from a project in another folder, and Delete… removes only the open one."""
+    run.profiles()
+    data = run.copied / "data"
+    stored = lambda: {file.name: file.read_bytes() for file in data.glob("project*.json")}
+    original = run.project("Outside", modules=[{"source": "sources/relative.wh.cpp", "icon": "pictures/icon.svg"}, {"source": "sources/other.wh.cpp"}], icon="pictures/icon.svg",
+                           groups=[{"id": "group:both", "name": "Both", "modules": ["relative", "other"], "icon": "pictures/icon.svg"}],
+                           tray=MENU | {"items": [{"action": "toggle", "module": "group:both", "label": "Both of them"}, {"action": "quit"}]})
+    folder = original.parent
+    (folder / "sources").mkdir()
+    (folder / "pictures").mkdir()
+    mod(folder / "sources", "relative", "Relative")
+    mod(folder / "sources", "other", "Other")
+    picture = folder / "pictures" / "icon.svg"
+    picture.write_text('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="16" height="16"/></svg>', encoding="utf-8")
+    bundler = run.bundler(original)
+    window = bundler.window
+    name = lambda: bundler.find("Edit", id="AppName").value
+    before = original.read_bytes()
+
+    profile_menu(bundler)
+    window.menu("Duplicate")
+    equals("the name", name, "Outside copy")
+    copy, = data.glob("project*.json")
+    project = json.loads(copy.read_text(encoding="utf-8"))
+    resolved = lambda path: (data / path).resolve()
+    assert [resolved(module["source"]) for module in project["modules"]] == [folder / "sources" / "relative.wh.cpp", folder / "sources" / "other.wh.cpp"], project
+    assert {resolved(path) for path in (project["icon"], project["modules"][0]["icon"], project["groups"][0]["icon"])} == {picture}, project
+    assert project["tray"]["items"][0] == {"action": "toggle", "module": "group:both", "label": "Both of them"}, project["tray"]
+    assert project["appId"] != json.loads(before)["appId"] and page(bundler, "Both").exists
+    output = bundler.find("Edit", id="Output").value
+    assert output.endswith("\\Windstrap Bundles\\Outside copy"), output
+    assert original.read_bytes() == before
+
+    listed = profile_menu(bundler)
+    assert "Outside copy" in listed and "Delete…" in listed, listed
+    window.menu("New")
+    window.shows("Drop .wh.cpp files here")
+    equals("the profiles", lambda: len(stored()), 2)
+    fresh, = [file for file in data.glob("project*.json") if file != copy]
+    empty = json.loads(fresh.read_text(encoding="utf-8"))
+    assert empty["modules"] == [] and empty["appId"] not in (project["appId"], json.loads(before)["appId"]), empty
+    listed = profile_menu(bundler)
+    assert listed == ["Outside copy", "Untitled", "New", "Duplicate", "Delete…"], listed
+
+    # Cancel and Escape keep the profile.
+    all_of_them = stored()
+    window.menu("Delete…")
+    window.expect_dialog("Delete Untitled?")
+    window.answer(False)
+    until("no dialog", lambda: not window.dialog())
+    profile_menu(bundler)
+    window.menu("Delete…")
+    window.expect_dialog("Delete Untitled?")
+    window.front()
+    window.keys("escape")
+    until("no dialog", lambda: not window.dialog())
+    stays("the profiles are kept", lambda: stored() == all_of_them)
+
+    profile_menu(bundler)
+    window.menu("Delete…")
+    window.answer(True)
+    equals("the name", name, "Outside copy")
+    equals("the profiles", stored, {copy.name: all_of_them[copy.name]})
+    profile_menu(bundler)
+    window.menu("Delete…")
+    window.expect_dialog("Delete Outside copy?")
+    window.answer(True)
+    window.shows("Drop .wh.cpp files here")
+    equals("the profiles", stored, {})
+    assert original.read_bytes() == before and picture.is_file() and (folder / "sources" / "relative.wh.cpp").is_file()
+
+
+def entries(bundler):
+    """The names below "Tray icon" in the sidebar, in order, with the members of a combined module after it."""
+    names = [item.CurrentName for item in bundler.find("ListItem", inside=bundler.find(id="MenuItemsHost")).matches()]
+    return [name for name in dict.fromkeys(names) if name not in ("App", "Tray icon", "Add mods…")]
+
+
+def arrangement(bundler):
+    """The module IDs of the project in order, and the members of each combined module."""
+    project = bundler.project()
+    return [module["id"] for module in project["modules"]], [group["modules"] for group in project.get("groups", [])]
+
+
+def three_mods(run, name, **values):
+    """A project with the mods First, Second, and Third."""
+    folder = run.folder / name.lower()
+    folder.mkdir()
+    return run.project(name, modules=[{"id": id, "source": str(mod(folder, id, id.title()))} for id in ("first", "second", "third")], **values)
+
+
+@scenario()
+def combine_move_and_separate(run):
+    """Combine with, the moves, and Separate change the sidebar and the project alike."""
+    bundler = run.bundler(three_mods(run, "Combining"))
+    title = lambda: bundler.find("Text", id="PageTitle").name
+    button = lambda name: bundler.find("Button", name)
+
+    def expect(names, order, groups):
+        equals("the sidebar", lambda: entries(bundler), names)
+        equals("the project", lambda: arrangement(bundler), (order, groups))
+
+    bundler.go("First")
+    equals("the title", title, "First")
+    assert not button("Move up").enabled
+    button("Move down").press()
+    expect(["Second", "First", "Third"], ["second", "first", "third"], [])
+    equals("the title", title, "First")
+    button("Move down").press()
+    expect(["Second", "Third", "First"], ["second", "third", "first"], [])
+    until("no way down from the end", lambda: not button("Move down").enabled)
+    button("Move up").press()
+    expect(["Second", "First", "Third"], ["second", "first", "third"], [])
+
+    # Combine two that aren't next to each other, and then the last one.
+    bundler.go("Third")
+    equals("the title", title, "Third")
+    button("Combine with").expand()
+    assert bundler.window.menu_items() == ["Second", "First"]
+    bundler.window.menu("Second")
+    expect(["Second & Third", "Second", "Third", "First"], ["second", "third", "first"], [["second", "third"]])
+    equals("the title", title, "Second & Third")
+    bundler.go("First")
+    equals("the title", title, "First")
+    button("Combine with").expand()
+    bundler.window.menu("Second & Third")
+    expect(["Second & Third", "Second", "Third", "First"], ["second", "third", "first"], [["second", "third", "first"]])
+
+    # Move a member on the combined module's page, and on its own.
+    equals("the title", title, "Second & Third")
+    assert not button("Move up").enabled and not button("Move down").enabled  # It is the only entry.
+    assert not button("Move up Second").enabled and not button("Move down First").enabled
+    button("Move down Second").press()
+    expect(["Second & Third", "Third", "Second", "First"], ["third", "second", "first"], [["third", "second", "first"]])
+    bundler.go("First")
+    equals("the title", title, "First")
+    button("Move up").press()
+    expect(["Second & Third", "Third", "First", "Second"], ["third", "first", "second"], [["third", "first", "second"]])
+
+    # Take out one from its page. The others stay together, and move as one.
+    button("Separate").press()
+    expect(["Second & Third", "Third", "Second", "First"], ["third", "second", "first"], [["third", "second"]])
+    bundler.go("Second & Third")
+    equals("the title", title, "Second & Third")
+    button("Move down").press()
+    expect(["First", "Second & Third", "Third", "Second"], ["first", "third", "second"], [["third", "second"]])
+    button("Separate").press()
+    expect(["First", "Third", "Second"], ["first", "third", "second"], [])
+    assert "groups" not in bundler.project()
+
+
+@scenario()
+def separate_and_remove(run):
+    """A module that goes takes its tray items and its place in a combined module with it, but not its source file."""
+    item = lambda module: {"action": "toggle", "module": module, "label": module}
+    file = three_mods(run, "Removing", groups=[{"id": "group:pair", "name": "Pair", "modules": ["first", "second"]}],
+                      tray=MENU | {"items": [*map(item, ("group:pair", "first", "second", "third")), {"action": "quit"}],
+                                   "menus": {"third": [{"action": "settings"}], "first": [item("second")]}})
+    bundler = run.bundler(file)
+    sources = {id: file.parent.parent / "removing" / f"{id}.wh.cpp" for id in ("first", "second", "third")}
+    targets = lambda: [entry["module"] for entry in bundler.project()["tray"]["items"] if "module" in entry]
+    title = lambda: bundler.find("Text", id="PageTitle").name
+
+    # One of two members: the combined module goes too, and only its own item with it.
+    bundler.go("Pair")
+    equals("the title", title, "Pair")
+    bundler.find("Button", "Separate Second").press()
+    equals("the project", lambda: arrangement(bundler), (["first", "second", "third"], []))
+    equals("the sidebar", lambda: entries(bundler), ["First", "Second", "Third"])
+    equals("the tray items", targets, ["first", "second", "third"])
+
+    bundler.go("Second")
+    equals("the title", title, "Second")
+    bundler.find("Button", "Remove").press()
+    equals("the project", lambda: arrangement(bundler), (["first", "third"], []))
+    equals("the sidebar", lambda: entries(bundler), ["First", "Third"])
+    equals("the tray items", targets, ["first", "third"])
+    tray = bundler.project()["tray"]
+    assert "second" not in json.dumps(tray) and tray["menus"]["third"] == [{"action": "settings"}], tray
+
+    # A member of a combined module
+    bundler.go("Third")
+    equals("the title", title, "Third")
+    bundler.find("Button", "Combine with").expand()
+    bundler.window.menu("First")
+    equals("the project", lambda: arrangement(bundler), (["first", "third"], [["first", "third"]]))
+    bundler.go("Third")
+    equals("the title", title, "Third")
+    bundler.find("Button", "Remove").press()
+    equals("the project", lambda: arrangement(bundler), (["first"], []))
+    equals("the sidebar", lambda: entries(bundler), ["First"])
+    equals("the tray items", targets, ["first"])
+    assert "third" not in json.dumps(bundler.project()["tray"])
+
+    bundler.go("First")
+    equals("the title", title, "First")
+    bundler.find("Button", "Remove").press()
+    bundler.window.shows("Drop .wh.cpp files here")
+    equals("the project", lambda: arrangement(bundler), ([], []))
+    until("no sidebar", lambda: not bundler.find(id="MenuItemsHost").exists)
+    assert all(source.is_file() for source in sources.values()) and not bundler.find("Button", id="Build").enabled
+
+
+@scenario()
+def locate(run):
+    """Locate… finds the other missing mods beside the file, asks before it takes another mod, and refuses one in use."""
+    file = three_mods(run, "Locating")
+    old, new = file.parent.parent / "locating", run.folder / "locating-new"
+    new.mkdir()
+    for id in ("first", "second"):
+        (old / f"{id}.wh.cpp").rename(new / f"{id}.wh.cpp")
+    other = mod(new, "other", "Other")
+    bundler = run.bundler(file)
+    title = lambda: bundler.find("Text", id="PageTitle").name
+    where = lambda: {module["id"]: module["source"] for module in bundler.project()["modules"]}
+    before = where()
+
+    def choose(path):
+        bundler.find("Button", "Locate…").press_and_go_on()
+        bundler.pick(path)
+        bundler.window.front()
+
+    bundler.go("first.wh")  # Its name is only known from the source.
+    bundler.window.shows("The mod's source file was moved or deleted.")
+    assert not bundler.find("Button", id="Build").enabled
+    choose(old / "third.wh.cpp")
+    bundler.window.shows("That file is already used by Third.")
+    assert where() == before
+    choose(other)
+    bundler.window.expect_dialog("Use a different mod?")
+    bundler.window.shows("other.wh.cpp is Other, not first.wh.")
+    bundler.window.answer(False)
+    until("no dialog", lambda: not bundler.window.dialog())
+    stays("the old path", lambda: where() == before)
+
+    choose(new / "first.wh.cpp")
+    bundler.window.shows("Also found: Second")
+    equals("the sources", where, before | {id: str(new / f"{id}.wh.cpp") for id in ("first", "second")})
+    until("no problem", lambda: not any("moved or deleted" in text for text in bundler.window.texts()))
+
+    # Another mod takes the place, once the user confirms it.
+    (new / "first.wh.cpp").unlink()
+    bundler.window.minimize()
+    bundler.window.restore()
+    bundler.window.shows("The mod's source file was moved or deleted.")
+    choose(other)
+    bundler.window.expect_dialog("Use a different mod?")
+    bundler.window.answer(True)
+    equals("the sources", where, {"other": str(other), "second": str(new / "second.wh.cpp"), "third": before["third"]})
+    equals("the sidebar", lambda: entries(bundler), ["Other", "Second", "Third"])
+    equals("the title", title, "Other")
