@@ -1603,3 +1603,62 @@ def tray_menu_of_a_mod(run):
     equals("the app's own menu", tray.saved, ["settings", "quit"])
     tray.icon("Added").click()
     equals("the app's own menu", tray.rows, ["Settings", "Quit"])
+
+
+@scenario()
+def drag_tray_items(run):
+    """Items are dragged into the menu, inside it, out of it, and onto the icon of a mod. A line shows the place, and Escape changes nothing."""
+    bundler = run.bundler(run.project("Dragging", modules=[{"source": str(TRAY)}], tray=MENU))
+    tray = Tray(bundler)
+    window = tray.window
+
+    def line():
+        """Where the line across the menu is, or None. The menu itself is gray."""
+        left, top, right, bottom = tray.menu.area
+        pixels, width = look(window, left + 20, top - 4, right - 20, bottom + 4), right - left - 40
+        return next((top - 4 + y for y in range(len(pixels) // width) if all(max(color) - min(color) > 60 for color in pixels[y * width:(y + 1) * width])), None)
+
+    def above(name):
+        """A place in the upper half of an item."""
+        left, top, right, bottom = tray.row(name).area
+        return (left + right) // 2, top + 3
+
+    def shows_line(name):
+        top = tray.row(name).area[1]
+        return lambda: (y := line()) is not None and abs(y - top) < 5
+
+    unselect = lambda: (tray.icon("Dragging").click(), until("no selected item", lambda: not any("*" in row for row in tray.rows())))
+    assert line() is None
+    tray.action("Restart module").drag(*above("Quit"), shows_line("Quit"))
+    tray.expect(["Settings", "Restart Tray Menu Test*", "Quit"], ["settings", "restart tray-menu", "quit"])
+    unselect()
+    until("no line", lambda: line() is None)
+    tray.row("Quit").drag(*above("Settings"), shows_line("Settings"))
+    tray.expect(["Quit*", "Settings", "Restart Tray Menu Test"], ["quit", "settings", "restart tray-menu"])
+    unselect()
+
+    # Escape, and an item of the list that is dropped outside
+    tray.row("Quit").drag(*above("Restart Tray Menu Test"), shows_line("Restart Tray Menu Test"), drop=False)
+    tray.action("Separator").drag(*above("Settings"), shows_line("Settings"), drop=False)
+    left, top, right, bottom = bundler.find("Text", id="PageTitle").area
+    outside = left + 10, (top + bottom) // 2
+    tray.action("Separator").drag(*outside)
+    stays("the menu", lambda: [row.strip("*") for row in tray.rows()] == ["Quit", "Settings", "Restart Tray Menu Test"] and tray.saved() == ["quit", "settings", "restart tray-menu"] and line() is None)
+    tray.row("Restart Tray Menu Test").drag(*outside)
+    tray.expect(["Quit", "Settings"], ["quit", "settings"])
+
+    # Onto the icon of a mod, from the menu and from the list
+    left, top, right, bottom = tray.icon("Tray Menu Test").area
+    icon = (left + right) // 2, (top + bottom) // 2
+    own = ["(Say hello)", "(Separator)", "(Mod settings)"]
+    tray.row("Settings").drag(*icon)
+    tray.expect([*own, "(Separator)", "Dragging settings*"], ["settings"], "tray-menu")
+    equals("the app's own menu", tray.saved, ["quit"])
+    tray.icon("Dragging").click()
+    equals("the app's own menu", tray.rows, ["Quit"])
+    tray.action("Quit app").drag(*icon)
+    tray.expect([*own, "(Separator)", "Dragging settings", "Quit Dragging*"], ["settings", "quit"], "tray-menu")
+
+    # Above the mod's own items
+    tray.action("Separator").drag(*above("Say hello"), shows_line("Say hello"))
+    tray.expect(["Separator*", *own, "(Separator)", "Dragging settings", "Quit Dragging"], ["separator top", "settings", "quit"], "tray-menu")

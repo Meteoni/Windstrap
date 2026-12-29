@@ -378,7 +378,26 @@ class Control:
         until(f"a click on {self!r} that gets there", lambda: self._click(x, count, button))
         return self
 
+    def drag(self, x, y, during=None, drop=True):
+        """Really drag this to a place on the screen, wait there until during() is true, and then release the button or press Escape.
+
+        If another program moves the mouse meanwhile, Escape ends the drag before anything is dropped, and only then it is repeated.
+        """
+        def attempt():
+            start = self._place(None)
+            real_input.before()
+            witness.note(f"drag {self!r} from {start.x}, {start.y} to {x}, {y}")
+            return gate.drag(start, W.POINT(int(x), int(y)), self.window.pid, during, drop)
+        until(f"a drag of {self!r} that nothing disturbs", attempt, 20)
+
     def _click(self, x, count, button):
+        point = self._place(x)
+        real_input.before()
+        witness.note(f"click {self!r} at {point.x}, {point.y}")
+        return gate.click(point, self.window.pid, count, *{"left": (2, 4, 0), "right": (8, 16, 0), "back": (0x80, 0x100, 1)}[button])
+
+    def _place(self, x):
+        """Bring this to the screen, and return where to click on it."""
         self.window.front()
 
         def scroll(element):
@@ -401,9 +420,7 @@ class Control:
                 raise NotYet(f"{owner(user32.WindowFromPoint(point))} is at {point.x}, {point.y}")
             return places[-1] == places[-2]
         until(f"a place to click {self!r}", settled)
-        real_input.before()
-        witness.note(f"click {self!r} at {point.x}, {point.y}")
-        return gate.click(point, self.window.pid, count, *{"left": (2, 4, 0), "right": (8, 16, 0), "back": (0x80, 0x100, 1)}[button])
+        return point
 
 
 class Window:
@@ -709,6 +726,78 @@ class Gate:
         assert all(self.results) or not any(self.results), f"Another program kept some of {count} clicks from the window"
         return all(self.results)
 
+    def drag(self, start, end, pid, during, drop):
+        """Returns whether nothing disturbed it. The windows of `pid` must be at both places."""
+        place = W.POINT()
+        here = lambda wanted: user32.GetCursorPos(C.byref(place)) and abs(place.x - wanted.x) <= 1 and abs(place.y - wanted.y) <= 1
+        left, top, width, height = map(user32.GetSystemMetrics, (76, 77, 78, 79))  # Of all screens
+
+        def move(to):  # Windows only sees a drag in movements like those of a mouse, not in SetCursorPos.
+            across, down = ((value * 65536 + 32768) // size for value, size in ((to.x - left, width), (to.y - top, height)))
+            user32.mouse_event(0xC001, across, down, 0, C.c_size_t(self.MARK))
+        self.results, self.target = [], (start, pid)
+        with self.watching():
+            user32.SetCursorPos(start.x, start.y)
+            user32.mouse_event(2, 0, 0, 0, C.c_size_t(self.MARK))
+            until("the button to be seen", lambda: self.results, 2)
+            done = False
+            try:
+                steps, wanted = 25, start
+                for step in range(1, steps + 1):
+                    if not self.results[0] or not here(wanted):
+                        return False
+                    wanted = W.POINT(start.x + (end.x - start.x) * step // steps, start.y + (end.y - start.y) * step // steps)
+                    move(wanted)
+                    time.sleep(0.015)
+                time.sleep(0.03)
+                arrived, limit = len(witness.places), time.monotonic() + 5
+                moved = lambda: not here(end) or any(abs(x - end.x) > 1 or abs(y - end.y) > 1 for x, y in witness.places[arrived:])
+                while during and not during() and not moved():
+                    assert time.monotonic() < limit, "The drag didn't show what it should"
+                    time.sleep(0.02)
+                done = not moved() and process_at(end) == pid
+                return done
+            finally:
+                try:
+                    if self.results[0] and not (done and drop):
+                        move(end)  # Going up where it went down would be a click.
+                        time.sleep(0.2)  # A drag that starts only now has to be seen.
+                        self.cancel(pid)
+                finally:
+                    user32.mouse_event(4, 0, 0, 0, C.c_size_t(self.MARK))
+
+    def cancel(self, pid):
+        """End a drag before the button goes up. Press Escape only if a window of the test is in front, as any other program would get the key. Otherwise end the program that drags."""
+        def dragging():
+            """Whether a thread of the program waits for the end of a drag."""
+            hidden, info = None, GuiThread(C.sizeof(GuiThread))
+            while hidden := user32.FindWindowExW(C.c_void_p(-3), C.c_void_p(hidden), "OleMainThreadWndClass", None):  # -3: windows that only get messages
+                if process_of(hidden) == pid and user32.GetGUIThreadInfo(user32.GetWindowThreadProcessId(C.c_void_p(hidden), None), C.byref(info)) \
+                        and info.capture and class_name(info.capture) == "DragWindow":
+                    return True
+
+        def ended(limit):
+            limit += time.monotonic()
+            while dragging() and time.monotonic() < limit:
+                time.sleep(0.02)
+            return not dragging()
+        if not dragging():
+            return
+        if Processes.started(process_of(user32.GetForegroundWindow())):
+            witness.note("cancel the drag with Escape")
+            user32.keybd_event(0x1B, 1, 0, 0)
+            canceled = ended(1)  # Windows looks now and then whether the key is down.
+            user32.keybd_event(0x1B, 1, 2, 0)
+            if canceled:
+                return
+        assert Processes.started(pid), "Only a program of the test may be ended"
+        witness.note("cancel the drag by ending its program")
+        process = C.c_void_p(kernel32.OpenProcess(0x100001, False, pid))
+        kernel32.TerminateProcess(process, 1)
+        kernel32.WaitForSingleObject(process, 3000)
+        kernel32.CloseHandle(process)
+        raise AssertionError("Another program got in the way of a drag, so the program under test was ended before anything could be dropped")
+
 
 def process_of(window):
     pid = W.DWORD()
@@ -804,7 +893,7 @@ class Witness:
     """Notes which window is in front, where the mouse is, and what the test does with both, to tell other programs on this PC from the test."""
 
     def __init__(self):
-        self.lines, self.seen = [], None
+        self.lines, self.places, self.seen = [], [], None
         threading.Thread(target=self.watch, daemon=True).start()
 
     def note(self, text):
@@ -817,6 +906,7 @@ class Witness:
             seen = user32.GetForegroundWindow(), place.x, place.y
             if seen != self.seen:
                 self.seen = seen
+                self.places.append(seen[1:])
                 self.note(f"in front: {owner(seen[0])}, mouse: {place.x}, {place.y}")
             time.sleep(0.01)
 
