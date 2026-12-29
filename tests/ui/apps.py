@@ -1,5 +1,7 @@
 """The apps that the scenarios of verify-ui.py use. Each is bundled once per run, when a chosen scenario names it."""
 
+import ctypes
+
 from .driver import ROOT
 
 FIXTURES = ROOT / "tests" / "fixtures"
@@ -105,4 +107,85 @@ def several(folder):
                                       {"action": "separator"}, {"action": "quit"}]}}
 
 
-APPS = {recipe.__name__: recipe for recipe in (editors, several)}
+def language():
+    """The language of Windows without its region, such as "en"."""
+    name = ctypes.create_unicode_buffer(85)
+    ctypes.windll.kernel32.GetUserDefaultLocaleName(name, 85)
+    return name.value.split("-")[0]
+
+
+# Groups in groups, a list of groups, settings that depend on others, a drop-down that the mod fills, and names in other languages.
+NESTED = r"""
+- Kind: plain
+  $name: Kind
+  $options:
+    - plain: Plain kind
+    - rich: Rich kind
+- Pick: ""
+  $name: Pick
+  #! $dynamicSelect: true
+- General:
+  - Enabled: true
+    $name: Enabled
+  - Detail: fine
+    $name: Detail
+    #! $showIf: {Enabled: true}
+  - Inner:
+    - Depth: 4
+      $name: Depth
+    $name: Inner
+  $name: General
+- Rich:
+  - Color: gold
+    $name: Rich color
+    #! $showIf: {Kind: rich}
+  $name: Rich only
+- Rows:
+  - - Title: first
+      $name: Row title
+    - More: false
+      $name: Row switch
+    - Extra: x
+      $name: Extra
+      #! $hideIf: {More: false}
+  - - Title: second
+    - More: true
+    - Extra: y
+  $name: Rows
+- Greeting: hi
+  $name: Untranslated greeting
+  $name:LANGUAGE: Greeting in the language of Windows
+  $options:
+    - hi: Untranslated hi
+    - bye: Untranslated bye
+  $options:LANGUAGE:
+    - hi: Hi in the language of Windows
+    - bye: Bye in the language of Windows
+- Other: text
+  $name: Name in the default language
+  $name:OTHER: Name in another language
+"""
+
+ARRANGED = "".join(f"- {name}: {name.lower()}\n  $name: {name} setting\n" for name in ("One", "Two", "Three", "Four"))
+MANY = "ABCDEFGHIJK"
+
+
+def forms(folder):
+    """Every way to lay out settings. Many has more than 20 settings in groups, Few has fewer, and Flat has the ones of Many on one page."""
+    needle = "- Needle: here\n  $name: Needle\n  $description: Hides in a haystack.\n"
+    nested = NESTED.replace("LANGUAGE", language()).replace("OTHER", "fr" if language() == "de" else "de")
+    sections = [{"title": "Second things", "cards": [{"fields": ["Three"]}, {"title": "Closed card", "fields": ["Two"]}]},
+                {"title": "First things", "cards": [{"title": "Open card", "collapsed": False, "fields": ["One"]}]}]
+    module = lambda id, name, settings, **values: {"source": str(mod(folder, id, name, settings))} | values
+    return {"name": "Forms", "modules": [
+        module("nested", "Nested", nested, settingsLayout="single"),
+        module("arranged", "Arranged", ARRANGED, presentation={"sections": sections, "fields": {"One": {"name": "Renamed", "description": "By the author."}}}),
+        module("many", "Many", needle + groups(*MANY)),
+        module("flat", "Flat", groups(*MANY), settingsLayout="single"),
+        module("few", "Few", groups("A", "B", "C")),
+        module("left", "Left", groups("L", "M")),
+        module("right", "Right", "".join(f"- Loose{index}: text\n  $name: Loose {index}\n" for index in range(1, 5)))],
+        "groups": [{"id": "group:both", "name": "Both", "modules": ["left", "right"], "settingsLayout": "pages"}], "tray": MENU}
+
+
+APPS = {recipe.__name__: recipe for recipe in (editors, several, forms)}

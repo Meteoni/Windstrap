@@ -27,7 +27,7 @@ runtime = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(runtime)
 pipeline = runtime.pipeline
 user32, kernel32 = runtime.user32, runtime.kernel32
-gdi32 = C.WinDLL("gdi32")
+gdi32, ntdll = C.WinDLL("gdi32"), C.WinDLL("ntdll")
 
 for name in ("IsWindowVisible", "IsIconic", "IsWindow", "SetForegroundWindow", "GetForegroundWindow", "ShowWindowAsync", "GetDC", "GetWindowRect",
              "PrintWindow", "ReleaseDC", "GetClassNameW", "SendMessageTimeoutW", "WindowFromPoint", "GetAncestor", "SetWindowPos"):
@@ -164,6 +164,8 @@ UIA = comtypes.client.GetModule("UIAutomationCore.dll")
 uia = comtypes.client.CreateObject("{e22ad333-b25f-460c-83d0-0581107395c9}", interface=UIA.IUIAutomation2)
 uia.ConnectionTimeout, uia.TransactionTimeout = 3000, 5000
 uia.AutoSetFocus = False  # Otherwise using a control would move the focus to it first.
+everything = uia.CreateCacheRequest()  # Also finds what screen readers skip.
+everything.TreeFilter = uia.RawViewCondition
 KINDS = {getattr(UIA, name): name.removeprefix("UIA_").removesuffix("ControlTypeId") for name in dir(UIA) if name.endswith("ControlTypeId")}
 KIND_IDS = {name: number for number, name in KINDS.items()}
 PATTERNS = {"press": "Invoke", "toggle": "Toggle", "set": "Value", "select": "SelectionItem", "expand": "ExpandCollapse", "range": "RangeValue"}
@@ -180,7 +182,8 @@ class Control:
     Actions wait until the control is there and enabled. Properties wait until it is there. `exists` doesn't wait.
     """
 
-    def __init__(self, window, kind=None, name=None, id=None, inside=None, nth=None, starts=None):
+    def __init__(self, window, kind=None, name=None, id=None, inside=None, nth=None, starts=None, mouse_only=False):
+        self.mouse_only = mouse_only  # A part that is hidden from screen readers.
         self.window, self.kind, self.wanted, self.id, self.inside, self.nth, self.starts = window, kind, name, id, inside, nth, starts
 
     def __repr__(self):
@@ -189,7 +192,7 @@ class Control:
         return what + (f" in {self.inside!r}" if self.inside else "")
 
     def matches(self):
-        parts = [uia.CreatePropertyCondition(UIA.UIA_IsControlElementPropertyId, True)]
+        parts = [uia.CreatePropertyCondition(UIA.UIA_IsControlElementPropertyId, not self.mouse_only)]
         if self.kind:
             parts.append(uia.CreatePropertyCondition(UIA.UIA_ControlTypePropertyId, KIND_IDS[self.kind]))
         if self.wanted is not None:
@@ -201,7 +204,7 @@ class Control:
             condition = uia.CreateAndCondition(condition, part)
         found = {}
         for root in [self.inside.element()] if self.inside else self.window.roots():
-            elements = root.FindAll(UIA.TreeScope_Descendants, condition)
+            elements = root.FindAllBuildCache(UIA.TreeScope_Descendants, condition, everything) if self.mouse_only else root.FindAll(UIA.TreeScope_Descendants, condition)
             for index in range(elements.Length):
                 element = elements.GetElement(index)
                 if self.starts is None or element.CurrentName.startswith(self.starts):
@@ -352,6 +355,9 @@ class Control:
         """What a right-click opens, without the mouse."""
         return self.act("right-click", lambda element: element.QueryInterface(UIA.IUIAutomationElement3).ShowContextMenu())
 
+    def scroll_to(self):
+        return self.act("scroll to", lambda element: self.need(element, "ScrollItem").ScrollIntoView())
+
     def focus(self):
         return self.act("focus", lambda element: element.SetFocus())
 
@@ -370,6 +376,9 @@ class Control:
         def settled():
             places.append(self.area)
             left, top, right, bottom = places[-1]
+            if right <= left:  # It is still moving, such as in a list that is being opened.
+                self.act("scroll to", scroll)
+                raise NotYet("it isn't on the screen")
             point.x, point.y = int(left + x if x is not None else (left + right) / 2), int((top + bottom) / 2)
             owner = W.DWORD()
             user32.GetWindowThreadProcessId(user32.WindowFromPoint(point), C.byref(owner))
@@ -525,6 +534,39 @@ class Window:
         self.keys("ctrl+a")
         self.type(text)
 
+    def wait_for_picker(self):
+        return until("the file picker", lambda: runtime.windows(self.pid, "#32770"))[0]
+
+    def pick(self, path):
+        """Choose a file or folder in the open file picker."""
+        picker = self.wait_for_picker()
+
+        def box():
+            found = []
+
+            def visit(child, _):
+                # The box for a file's name, or for a folder's
+                if class_name(child) == "Edit" and user32.IsWindowVisible(C.c_void_p(child)) and user32.GetDlgCtrlID(C.c_void_p(child)) in (1148, 1152):
+                    found.append(child)
+                return True
+            user32.EnumChildWindows(C.c_void_p(picker), C.WINFUNCTYPE(W.BOOL, C.c_void_p, C.c_ssize_t)(visit), 0)
+            return found[0]
+
+        def written():
+            text = C.create_unicode_buffer(1024)
+            send(box(), 0xD, 1024, C.addressof(text))
+            return text.value
+
+        def fill():
+            text = C.create_unicode_buffer(str(path))
+            send(box(), 0xC, 0, C.addressof(text))
+            return written() == str(path)
+        until("the box for the path", fill, 10)
+        user32.PostMessageW(picker, 0x111, 1, 0)  # Its default button
+        if pathlib.Path(path).is_dir():  # That only opened the folder.
+            until("the folder in the file picker", lambda: written() == pathlib.Path(path).name, 10)
+            user32.PostMessageW(picker, 0x111, 1, 0)
+        until("a closed file picker", lambda: not runtime.windows(self.pid, "#32770"), 10)
     def tree(self):
         """All controls, as (depth, kind, name, automation ID, enabled, what it can do, value)."""
         cache = uia.CreateCacheRequest()
@@ -723,6 +765,16 @@ class App(runtime.App):
         until("a closed tray menu", lambda: not runtime.windows(self.process.pid, "#32768"))
         return labels
 
+    @contextlib.contextmanager
+    def hanging(self):
+        """Keep the host from doing anything, as if it hangs."""
+        process = C.c_void_p(int(self.process._handle))
+        assert ntdll.NtSuspendProcess(process) == 0
+        try:
+            yield
+        finally:
+            ntdll.NtResumeProcess(process)
+
     def stop(self):
         if self.alive:
             self.process.kill()
@@ -760,28 +812,10 @@ class Bundler:
         return self.process.poll() is None
 
     def wait_for_picker(self):
-        return until("the file picker", lambda: runtime.windows(self.process.pid, "#32770"))[0]
+        return self.window.wait_for_picker()
 
     def pick(self, path):
-        """Choose a file or folder in the open file picker."""
-        picker = self.wait_for_picker()
-
-        def fill():
-            box = []
-
-            def visit(child, _):
-                # The box for a file's name, or for a folder's
-                if class_name(child) == "Edit" and user32.IsWindowVisible(C.c_void_p(child)) and user32.GetDlgCtrlID(C.c_void_p(child)) in (1148, 1152):
-                    box.append(child)
-                return True
-            user32.EnumChildWindows(C.c_void_p(picker), C.WINFUNCTYPE(W.BOOL, C.c_void_p, C.c_ssize_t)(visit), 0)
-            text, seen = C.create_unicode_buffer(str(path)), C.create_unicode_buffer(1024)
-            send(box[0], 0xC, 0, C.addressof(text))
-            send(box[0], 0xD, 1024, C.addressof(seen))
-            return seen.value == str(path)
-        until("the box for the path", fill, 10)
-        user32.PostMessageW(picker, 0x111, 1, 0)  # Its default button
-        until("a closed file picker", lambda: not runtime.windows(self.process.pid, "#32770"), 10)
+        self.window.pick(path)
 
     def stop(self):
         if self.alive:
