@@ -633,10 +633,10 @@ class Window:
             visit(root.BuildUpdatedCache(cache), 0)
         return lines
 
-    def unnamed(self):
-        """Controls that someone can use but that have neither a name nor an automation ID."""
+    def unnamed(self, id_counts=True):
+        """Controls that someone can use but that have neither a name nor an automation ID, or that have no name if id_counts is False."""
         usable = {"Button", "CheckBox", "ComboBox", "Edit", "Hyperlink", "ListItem", "MenuItem", "RadioButton", "Slider", "Spinner", "SplitButton", "TabItem", "TreeItem"}
-        return [line for line in self.tree() if line[1] in usable and not line[2] and not line[3]]
+        return [line for line in self.tree() if line[1] in usable and not line[2] and not (id_counts and line[3])]
 
 
 class KeyInput(C.Structure):
@@ -726,8 +726,8 @@ class Gate:
         assert all(self.results) or not any(self.results), f"Another program kept some of {count} clicks from the window"
         return all(self.results)
 
-    def drag(self, start, end, pid, during, drop):
-        """Returns whether nothing disturbed it. The windows of `pid` must be at both places."""
+    def drag(self, start, end, pid, during, drop, onto=None, cancel=None):
+        """Returns whether nothing disturbed it. A window of `pid` must be at the start, and one of `onto`, or else of `pid` too, at the end. `cancel` ends a drag that must not drop anything."""
         place = W.POINT()
         here = lambda wanted: user32.GetCursorPos(C.byref(place)) and abs(place.x - wanted.x) <= 1 and abs(place.y - wanted.y) <= 1
         left, top, width, height = map(user32.GetSystemMetrics, (76, 77, 78, 79))  # Of all screens
@@ -755,14 +755,14 @@ class Gate:
                 while during and not during() and not moved():
                     assert time.monotonic() < limit, "The drag didn't show what it should"
                     time.sleep(0.02)
-                done = not moved() and process_at(end) == pid
+                done = not moved() and process_at(end) == (onto or pid)
                 return done
             finally:
                 try:
                     if self.results[0] and not (done and drop):
                         move(end)  # Going up where it went down would be a click.
                         time.sleep(0.2)  # A drag that starts only now has to be seen.
-                        self.cancel(pid)
+                        cancel() if cancel else self.cancel(pid)
                 finally:
                     user32.mouse_event(4, 0, 0, 0, C.c_size_t(self.MARK))
 
@@ -1102,6 +1102,52 @@ class Bundler:
         if self.alive:
             self.process.kill()
             self.process.wait(10)
+
+
+class DragSource:
+    """Files that can be dragged onto a window of the test, as from Explorer. The small window they come from is on top of that window, so nothing else is on the way.
+
+    The files are only dropped on that window's process, whatever happens to the mouse. See drag_source.py.
+    """
+
+    def __init__(self, window, left, top, *files):
+        self.window, self.said = window, []
+        packages = str(pathlib.Path(comtypes.__file__).parents[1])  # The program of a virtual environment only starts another one.
+        self.process = subprocess.Popen([sys._base_executable, pathlib.Path(__file__).with_name("drag_source.py"), str(left), str(top), str(window.pid), *map(str, files)],
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=os.environ | {"PYTHONPATH": packages})
+        threading.Thread(target=lambda: self.said.extend(line.strip() for line in self.process.stdout), daemon=True).start()
+        until("the window with the files", lambda: "ready" in self.said, 10)
+        self.start = W.POINT(left + 30, top + 15)
+
+    def drag(self, x, y, over, drop=True):
+        """Drag the files to a place of the window. Wait there until the window says `over`, and drop them. Returns whether the window took them."""
+        def cancel():
+            """From now on, the source drops nothing, wherever the button goes up."""
+            self.process.stdin.write("cancel\n")
+            self.process.stdin.flush()
+            until("a canceled drag", lambda: "canceled" in self.said)
+
+        def attempt():
+            self.window.front()
+            until("the window with the files on top", lambda: process_at(self.start) == self.process.pid)
+            self.said.clear()
+            real_input.before()
+            witness.note(f"drag files to {x}, {y}")
+            try:
+                undisturbed = gate.drag(self.start, W.POINT(int(x), int(y)), self.process.pid, lambda: self.said and self.said[-1] == over, drop, self.window.pid, cancel)
+            finally:
+                witness.note(f"the source of the files said {self.said}")
+            if not undisturbed and not self.said:
+                return False  # It didn't even start.
+            until("the end of the drag", lambda: {"dropped", "not dropped"} & set(self.said))
+            assert undisturbed or "dropped" not in self.said, "Another program disturbed the drag, but the files were dropped"
+            return undisturbed
+        until("a drag that nothing disturbs", attempt, 20)
+        return "dropped" in self.said
+
+    def stop(self):
+        self.process.kill()
+        self.process.wait(10)
 
 
 def copy_kit(kit, folder):

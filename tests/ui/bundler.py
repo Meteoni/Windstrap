@@ -4,13 +4,14 @@ import json
 import os
 import pathlib
 import shutil
+import stat
 import struct
 import subprocess
 import uuid
 
 from . import driver
 from .apps import EDITORS, FIXTURES, MANY, MENU, groups, mod
-from .driver import C, ROOT, W, App, equals, explorer_shows, kernel32, picture, pipeline, runtime, stays, until, unwritable, user32, write_picture
+from .driver import C, ROOT, W, App, DragSource, equals, explorer_shows, kernel32, picture, pipeline, runtime, stays, until, unwritable, user32, write_picture
 from .scenario import scenario
 
 HEADER, TRAY = FIXTURES / "header-lifecycle.wh.cpp", FIXTURES / "tray-menu.wh.cpp"
@@ -829,6 +830,152 @@ def notices(run):
         assert not any("text.txt" in shown for shown in bundler.window.texts())
 
 
+@scenario(limit=150)
+def changes_that_cant_be_saved(run):
+    """Every kind of change says that it wasn't saved and why. The Bundler goes on, and saves them all once it can."""
+    images = run.folder / "unsaved-icons"
+    pictures(images)
+    file = three_mods(run, "Unsaved", tray=MENU)
+    fourth = mod(run.folder, "fourth", "Fourth")
+    (run.bundler_kit() / "data" / "compiler.json").unlink(missing_ok=True)
+    bundler = run.bundler(file)
+    window, notice = bundler.window, bundler.find(id="Notice")
+    button = lambda name: bundler.find("Button", name)
+    until("a compiler", lambda: button("Bundle").enabled, 20)
+    before = file.read_bytes()
+
+    def fails(what, change):
+        change()
+        until(f"the notice about {what}", lambda: any(text.startswith(f"Could not save your changes. Cannot write {file}") for text in window.texts()), 20)
+        assert file.read_bytes() == before and bundler.alive, what
+        bundler.find("Button", "Close", inside=notice).press()
+        until("no notice", lambda: not any("Could not save" in text for text in window.texts()))
+
+    def pick(open_picker, path):
+        open_picker()
+        bundler.pick(path)
+        window.front()
+
+    def from_menu(name, item):
+        button(name).expand()
+        window.menu(item)
+
+    file.chmod(stat.S_IREAD)
+    try:
+        fails("a switch, with a file that is read-only", lambda: bundler.find("Button", id="Administrator").turn(True))
+    finally:
+        file.chmod(stat.S_IREAD | stat.S_IWRITE)
+    with unwritable(file.parent):
+        fails("the name", lambda: bundler.find("Edit", id="AppName").set("Renamed"))
+        fails("the icon", lambda: pick(bundler.find("Button", id="ChooseIcon").press_and_go_on, images / "red.svg"))
+        fails("ARM64", lambda: bundler.find("Button", id="Arm64").turn(True))
+        fails("the export", lambda: bundler.find("Button", id="ExportWindhawk").turn(True))
+        fails("the output folder", lambda: bundler.find("Edit", id="Output").set(str(run.folder / "elsewhere")))
+        compiler = bundler.find("Edit", id="CompilerPath")
+        home = pathlib.Path(compiler.value).parents[2]
+        fails("the compiler", lambda: (window.replace(compiler, str(home)), window.keys("enter")))
+        until("a chosen compiler", lambda: bundler.find("Button", id="ResetCompiler").enabled, 20)
+        fails("no chosen compiler", bundler.find("Button", id="ResetCompiler").press)
+        until("a compiler", lambda: button("Bundle").enabled, 20)
+        bundler.go("First")
+        fails("the order", button("Move down").press)
+        fails("a module's name", lambda: bundler.find("Edit", "Name").set("Mine"))
+        fails("a combined module", lambda: from_menu("Combine with", "Third"))
+        fails("the description", lambda: bundler.find("Edit", "Description").set("Both"))
+        fails("the layout", lambda: bundler.find("ComboBox", "Settings layout").choose("Separate pages"))
+        fails("a separated module", button("Separate").press)
+        bundler.go("Second")
+        fails("a removed module", button("Remove").press)
+        fails("an added module", lambda: add(bundler, fourth))
+        tray = Tray(bundler)
+        fails("the tray menu", tray.action("Separator").click)
+        assert file.read_bytes() == before and [other.name for other in file.parent.iterdir()] == [file.name]
+    tray.icon("Renamed").click()  # Its options instead of those of the new item
+    tray.option("Left click").choose("Do nothing")
+    until("the saved changes", lambda: file.read_bytes() != before)
+    project = bundler.project()
+    assert project["administrator"] and project["arm64"] and project["exportWindhawk"] and project["name"] == "Renamed" and project["output"] == str(run.folder / "elsewhere"), project
+    assert project["icon"] == str(images / "red.svg") and sorted(module["id"] for module in project["modules"]) == ["first", "fourth", "third"], project
+    assert any(module.get("name") == "Mine" for module in project["modules"]) and not project.get("groups") and "compiler" not in project, project
+    assert project["tray"]["leftClick"] == "none" and "separator" in [item["action"] for item in project["tray"]["items"]], project
+    assert not any("Could not save" in text for text in window.texts())
+
+
+@scenario()
+def folder_that_cannot_be_written(run):
+    """Windstrap in a folder where it can't create its data says so at the start, and goes on."""
+    run.profiles()
+    kit = run.copied
+    (kit / "data").rmdir()
+    with unwritable(kit):
+        bundler = run.bundler()
+        bundler.window.shows("Windstrap can't save changes in its folder. Move it to another one.")
+        bundler.window.shows("Drop .wh.cpp files here")
+        add(bundler, mod(run.folder, "unwritten", "Unwritten"))
+        until("the new module", lambda: page(bundler, "Unwritten").exists)
+        until("the reason", lambda: any(text.startswith("Could not save your changes. Cannot write ") for text in bundler.window.texts()))
+        assert bundler.alive and not (kit / "data").exists()
+        bundler.stop()
+    bundler = run.bundler()
+    bundler.window.shows("Drop .wh.cpp files here")
+    assert (kit / "data").is_dir() and not any("can't save" in text for text in bundler.window.texts())
+
+
+@scenario(limit=120)
+def drop_files(run):
+    """Files dropped on any page are added as with Add mods…, but not while bundling."""
+    folder = run.folder / "drop"
+    folder.mkdir()
+    names = ("One", "Two", "Three", "Four", "Five")
+    files = [mod(folder, name.lower(), name) for name in names]
+    text = folder / "notes.txt"
+    text.write_text("Not a mod.", encoding="utf-8")
+    bundler = run.bundler(run.project("Dropped", tray=MENU))
+    window, title = bundler.window, lambda: bundler.find("Text", id="PageTitle").name
+
+    def drop(*files, on=None, over="1"):  # 1: a copy
+        """Drag files from the lower left of the window to the middle of a control, or of the window. Returns whether it took them."""
+        window.front()
+        left, top, right, bottom = on.area if on else frame()
+        source = DragSource(window, frame()[0] + 40, frame()[3] - 90, *files)
+        run.started.append(source)
+        try:
+            return source.drag((left + right) // 2, (top + bottom) // 2, over)
+        finally:
+            source.stop()
+
+    def frame():
+        area = W.RECT()
+        user32.GetWindowRect(C.c_void_p(window.handle), C.byref(area))
+        return area.left, area.top, area.right, area.bottom
+
+    assert drop(files[0], files[1])  # On the empty window
+    equals("the modules", lambda: sorted(named(bundler)), ["one.wh.cpp", "two.wh.cpp"])
+    until("the page of a new module", lambda: title() in ("One", "Two"))
+    assert drop(files[2])  # On a module's page
+    equals("the page", title, "Three")
+    bundler.go("App")
+    assert drop(text, files[3])
+    window.shows("notes.txt isn't a .wh.cpp file.")
+    equals("the page", title, "Four")
+    bundler.go("Tray icon")
+    assert drop(files[4], on=bundler.find("List", "Menu preview"))
+    equals("the page", title, "Five")
+    equals("the modules", lambda: sorted(named(bundler)), sorted(file.name for file in files))
+    assert drop(files[0])
+    window.shows("One is already in this app.")
+
+    before = bundler.project()["modules"]
+    start_build(bundler)
+    cancel = bundler.find("Button", id="Cancel")
+    until("the build", lambda: cancel.exists)
+    assert not drop(mod(folder, "late", "Late"), over="0")
+    assert cancel.exists, "The build was over before the files were dropped"
+    cancel.press()
+    until("the end of the build", lambda: bundler.find("Button", id="Build").exists, 20)
+    assert bundler.project()["modules"] == before
+
+
 def color_near(window, control, wanted):
     """How many pixels of this color are in the 60 pixels to the left of a control."""
     left, top, right, bottom = control.area
@@ -1353,7 +1500,7 @@ def icon_picker(run):
     """Icons are found by name, other words, and code, and the chosen one or an imported image is shown everywhere and saved."""
     folder = run.folder / "module-icons"
     pictures(folder)
-    bundler = run.bundler(three_mods(run, "Icons", groups=[{"id": "group:pair", "name": "Pair", "modules": ["first", "second"]}]))
+    bundler = run.bundler(three_mods(run, "Icon picker",groups=[{"id": "group:pair", "name": "Pair", "modules": ["first", "second"]}]))
     window, search = bundler.window, bundler.find("Edit", "Search icons")
     icon = lambda name: bundler.find("ListItem", name, inside=bundler.find("List", "Fluent icons"))
     red = lambda pixels: sum(p[2] > 200 and p[0] < 60 and p[1] < 60 for p in pixels)

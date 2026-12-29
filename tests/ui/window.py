@@ -1,7 +1,15 @@
 """Scenarios for window sizes, themes, and keyboard and mouse input."""
 
-from .apps import groups, mod
-from .driver import KINDS, UIA, C, equals, picture, runtime, stays, uia, until, user32, W
+import contextlib
+import json
+import shutil
+import subprocess
+import threading
+import time
+
+from .apps import EDITORS, LONG, MENU, SYMBOL_TARGET, groups, mod
+from .driver import CLOSE, KINDS, UIA, C, NotYet, class_name, equals, pattern, picture, runtime, send, stays, uia, until, user32, W
+from .home import CMD, OFF, PROBE, progress, symbol_server
 from .scenario import scenario
 
 
@@ -715,3 +723,717 @@ def tab_through_the_bundler(run):
         bundler.go(page)
         tab_around(window, left)
     assert bundler.file.read_bytes() == before
+
+
+SETTINGS, BUNDLER = (560, 420), (570, 430)  # The smallest sizes
+
+
+def outline(window):
+    frame = W.RECT()
+    user32.GetWindowRect(C.c_void_p(window.handle), C.byref(frame))
+    return frame.left, frame.top, frame.right, frame.bottom
+
+
+def size(window):
+    left, top, right, bottom = outline(window)
+    return right - left, bottom - top
+
+
+def inner_width(window):
+    inside = W.RECT()
+    user32.GetClientRect(C.c_void_p(window.handle), C.byref(inside))
+    return inside.right
+
+
+def caption(window, id):
+    """A button of the title bar. Windows describes them twice."""
+    return window.find("Button", id=id, inside=window.find("Pane", "AppWindow Custom Title Bar"))
+
+
+def resize(window, width, height, least=SETTINGS):
+    """Give a window this size, or the smallest one that it allows."""
+    window.resize(width, height)
+    equals("the size of the window", lambda: size(window), (max(width, least[0]), max(height, least[1])))
+
+
+def everything_fits(window, scroller, sidebar=True):
+    """Every control of the page can be scrolled into view and isn't cut off, and the ones around the page are inside the window and don't cover each other."""
+    page = window.find(id=scroller)
+    left, top, right, bottom = page.area
+    usable = uia.CreateAndCondition(uia.CreatePropertyCondition(UIA.UIA_IsKeyboardFocusablePropertyId, True), uia.CreatePropertyCondition(UIA.UIA_IsEnabledPropertyId, True))
+    inside = page.element().FindAll(UIA.TreeScope_Descendants, usable)
+    inside = [inside.GetElement(index) for index in range(inside.Length)]
+    assert inside, "There is nothing on the page"
+
+    def place(element):
+        area = element.CurrentBoundingRectangle
+        return area.left, area.top, area.right, area.bottom
+    for element in inside:
+        def fits():
+            if shown := pattern(element, "ScrollItem"):
+                shown.ScrollIntoView()
+            area = place(element)
+            return left - 1 <= area[0] < area[2] <= right + 1 and (area[3] - area[1] > bottom - top or top - 1 <= area[1] < area[3] <= bottom + 1)
+        until(f"{KINDS.get(element.CurrentControlType)} {element.CurrentName!r} at {place(element)} to fit in {(left, top, right, bottom)}", fits, 2)
+    known, frame, around_it = {tuple(element.GetRuntimeId()) for element in inside}, outline(window), []
+    found = uia.ElementFromHandle(window.handle).FindAll(UIA.TreeScope_Descendants, usable)
+    for element in map(found.GetElement, range(found.Length)):
+        area = place(element)
+        if KINDS.get(element.CurrentControlType) != "Button" or element.CurrentIsOffscreen or tuple(element.GetRuntimeId()) in known:
+            continue
+        what = f"Button {element.CurrentName!r} {element.CurrentAutomationId} at {area}"
+        assert frame[0] <= area[0] < area[2] <= frame[2] and frame[1] <= area[1] < area[3] <= frame[3], f"{what} isn't inside the window at {frame}"
+        for other, there in around_it:
+            assert area[2] <= there[0] + 1 or there[2] <= area[0] + 1 or area[3] <= there[1] + 1 or there[3] <= area[1] + 1, f"{what} covers {other}"
+        around_it.append((what, area))
+
+
+def go(window, page):
+    """Open an entry's page from the sidebar of Settings, also while the sidebar is hidden."""
+    pages = window.find(id="MenuItemsHost")
+    if not pages.exists:
+        window.find("Button", id="TogglePaneButton").press()
+    window.find("ListItem", page, inside=pages).select()
+    equals("the title", lambda: window.find("Text", id="ModuleTitle").name, page if page != "Home" else "Windstrap")
+
+
+@scenario("sizes", limit=150)
+def smallest_settings(run):
+    """Settings can't get smaller than 560 x 420, and there every control of every kind of page can be reached and is whole."""
+    window = run.app("sizes").open_settings()
+    resize(window, 100, 100)
+    everything_fits(window, "SettingsScroll")
+    for page in ("Editors Mod", "Paged", LONG, "Pair"):
+        go(window, page)
+        if page == "Editors Mod":
+            for list_ in ("Many", "Words", "Numbers", "Fonts", "Rows"):
+                window.find("Button", list_).expand()
+        everything_fits(window, "SettingsScroll")
+        if page == "Paged":
+            window.find("Button", "Group B").press()
+            until("the section", lambda: window.find("Edit", "Text B").exists)
+            everything_fits(window, "SettingsScroll")
+        window.find("ListItem", "Advanced").select() if page != "Paged" else None
+        if page != "Paged":
+            until("Advanced", lambda: window.find("ComboBox", "Debug logging").exists)
+            everything_fits(window, "SettingsScroll")
+
+
+@scenario("sizes")
+def sidebar_of_settings_at_three_widths(run):
+    """Open in a wide window, icons only below 720, and hidden behind a button below 580. Only the button in a wide window is remembered."""
+    app = run.app("sizes")
+    window = app.open_settings()
+    parts = lambda: (window.find("Window", id="PaneRoot"), window.find("Button", id="TogglePaneButton"), window.find("Text", id="ModuleTitle"))
+    pane, button, title = parts()
+    width = lambda: next((element.CurrentBoundingRectangle.right - element.CurrentBoundingRectangle.left for element in pane.matches()), 0)
+    remembered = lambda: json.loads((app.data / "window.json").read_text(encoding="utf-8")).get("paneOpen", True)
+
+    def apart():
+        """The button doesn't cover the title."""
+        a, b = button.area, title.area
+        return a[2] <= b[0] or a[3] <= b[1]
+    border = size(window)[0] - inner_width(window)
+    for wide, wanted in ((721, 226), (718, 44), (581, 44), (578, 0), (700, 44), (900, 226)):
+        resize(window, wide + border, 600)
+        equals(f"the width of the sidebar at {wide}", width, wanted)
+        until("a title beside the button", apart)
+    button.press()
+    equals("the width of the sidebar", width, 44)
+    equals("what is remembered", remembered, False)
+    for wide, wanted in ((650, 44), (570, 0), (900, 44)):
+        resize(window, wide, 600)
+        equals(f"the width of the sidebar at {wide}", width, wanted)
+        assert remembered() is False
+    window.close()
+    until("a closed window", lambda: not window.open)
+    window = app.open_settings()
+    pane, button, title = parts()
+    equals("the width of the sidebar", width, 44)
+    button.press()
+    equals("the width of the sidebar", width, 226)
+    equals("what is remembered", remembered, True)
+    for wide in (650, 570):  # The button now shows the sidebar over the page, until a page is chosen.
+        resize(window, wide, 600)
+        button.press()
+        equals("the width of the sidebar", width, 226)
+        go(window, "Plain" if wide == 650 else "Pair")
+        equals("the width of the sidebar", width, 44 if wide == 650 else 0)
+        until("a title beside the button", apart)
+        assert remembered() is True
+
+
+@scenario("sizes")
+def setting_rows_on_a_narrow_page(run):
+    """An editor moves below its label while the row is narrower than 420, and back. The draft stays."""
+    window = run.app("sizes").open_settings()
+    go(window, "Editors Mod")
+    window.find("Edit", "Color").set("blue")
+    window.find("Button", "Rows").expand()
+    for wide, narrow in ((900, ()), (560, ("Title", "Kind")), (900, ())):  # In the smallest window, only the rows of a list are that narrow.
+        resize(window, wide, 600)
+        for name, kind in (("Color", "Edit"), ("Mode", "ComboBox"), ("Title", "Edit"), ("Kind", "ComboBox")):
+            label, editor = window.find("Text", name), window.find(kind, name)
+
+            def arranged():
+                editor.scroll_to()
+                a, b = label.area, editor.area
+                return a[3] <= b[1] and abs(a[0] - b[0]) < 20 if name in narrow else a[2] <= b[0] and a[1] < b[3] and b[1] < a[3]
+            until(f"the row {name} at {wide}", arranged)
+    assert window.find("Edit", "Color").value == "blue"
+
+
+@scenario("sizes")
+def home_at_different_widths(run):
+    """Home has two to four columns of cards, and every card can be reached."""
+    window = run.app("sizes").open_settings()
+    names = ["Open Editors Mod", "Open Paged", "Open Plain", f"Open {LONG}", "Open Pair"]
+
+    def columns():
+        places = set()
+        for name in names:  # Something out of sight has no place.
+            window.find("Button", name).scroll_to()
+            places.add(window.find("Button", name).area[0])
+        return len(places)
+    for wide, wanted in ((560, 2), (900, 2), (1060, 3), (1300, 4), (1500, 4), (560, 2)):
+        resize(window, wide, 500)
+        equals(f"the columns at {wide}", columns, wanted)
+        everything_fits(window, "SettingsScroll")
+
+
+def sized_bundler(run, name="Sized", **values):
+    """A Bundler with a combined module, a module with every kind of setting, and one with long names."""
+    folder = run.folder / name.lower()
+    folder.mkdir()
+    sources = [mod(folder, "alpha", "Alpha", groups("A")), mod(folder, "beta", "Beta", groups("B")), mod(folder, "gamma", "Gamma", EDITORS), mod(folder, "long", LONG, f"- Text: x\n  $name: {LONG}")]
+    return run.bundler(run.project(name, modules=[{"source": str(source)} for source in sources],
+                                   groups=[{"id": "group:pair", "name": "Pair", "modules": ["alpha", "beta"]}], **values))
+
+
+@scenario(limit=150)
+def smallest_bundler(run):
+    """The Bundler can't get smaller than 570 x 430, and there every control of every page can be reached and is whole."""
+    empty = run.bundler(run.project("Nothing"))
+    resize(empty.window, 100, 100, BUNDLER)
+    empty.stop()
+    bundler = sized_bundler(run)
+    window = bundler.window
+    resize(window, 100, 100, BUNDLER)
+    sidebar = window.find("Button", id="TogglePaneButton")
+    for page in ("App", "Tray icon", "Alpha", "Gamma", LONG, "Pair"):
+        if not window.find(id="MenuItemsHost").exists:
+            sidebar.press()
+        bundler.go(page)
+        if page == "Pair":  # Its modules are listed below it, so the sidebar stays open.
+            sidebar.press()
+        until("a hidden sidebar", lambda: not window.find(id="MenuItemsHost").exists)
+        everything_fits(window, "PageScroll")
+        profile = window.find("Button", "Profile").area
+        buttons = [caption(window, id).area for id in ("Minimize", "Maximize", "Close")]
+        assert profile[2] <= min(area[0] for area in buttons), (profile, buttons)
+
+
+@scenario()
+def sidebar_of_the_bundler_at_three_widths(run):
+    """The same as in Settings: open, icons only below 720, and hidden behind a button below 580."""
+    bundler = sized_bundler(run, "Widths")
+    window = bundler.window
+    pane, button, title = window.find("Window", id="PaneRoot"), window.find("Button", id="TogglePaneButton"), window.find("Text", id="PageTitle")
+    width = lambda: next((element.CurrentBoundingRectangle.right - element.CurrentBoundingRectangle.left for element in pane.matches()), 0)
+    border = size(window)[0] - inner_width(window)
+    for wide, wanted in ((900, 218), (721, 218), (718, 44), (581, 44), (578, 0), (650, 44), (721, 218), (578, 0)):
+        resize(window, wide + border, 600, BUNDLER)
+        equals(f"the width of the sidebar at {wide}", width, wanted)
+        until("a title beside the button", lambda: button.area[2] <= title.area[0] or button.area[3] <= title.area[1])
+    button.press()
+    equals("the width of the sidebar", width, 218)
+    bundler.go("Gamma")
+    equals("the width of the sidebar", width, 0)
+
+
+@scenario()
+def tray_page_at_different_widths(run):
+    """The picture of the taskbar is beside the options, and above them on a page narrower than 620. The menu and the selected item stay."""
+    bundler = sized_bundler(run, "Trays", tray=MENU)
+    window = bundler.window
+    bundler.go("Tray icon")
+    menu, option = window.find("List", "Menu preview"), window.find("ListItem", "Quit app")
+    rows = lambda: [(element.CurrentName, bool(pattern(element, "SelectionItem").CurrentIsSelected)) for element in window.find("ListItem", inside=menu).matches()]
+    window.find("ListItem", "Quit", inside=menu).select()
+    wanted = until("a selected item", lambda: ("Quit", True) in rows() and rows())
+    before = bundler.file.read_bytes()
+    for wide, beside in ((1000, True), (640, False), (570, False), (1000, True), (1400, True)):
+        resize(window, wide, 700, BUNDLER)
+
+        def arranged():
+            menu.scroll_to()
+            a = menu.area
+            option.scroll_to()
+            b = option.area
+            return b[2] <= a[0] if beside else window.find("ListItem", "Quit", inside=menu).exists and a[2] > b[0]
+        until(f"the picture at {wide}", arranged)
+        equals("the menu", rows, wanted)
+    assert bundler.file.read_bytes() == before
+
+
+def maximized(window):
+    return bool(user32.IsZoomed(C.c_void_p(window.handle)))
+
+
+def through_the_states(window, title, unchanged):
+    """Maximize, restore, and minimize with the caption buttons and the title bar. Real mouse."""
+    before = size(window)
+    bar = window.find("TitleBar", title)
+    for use, wanted in ((lambda: caption(window, "Restore" if maximized(window) else "Maximize").press(), True), (lambda: caption(window, "Restore" if maximized(window) else "Maximize").press(), False),
+                        (lambda: bar.click(x=200, count=2), True), (lambda: bar.click(x=200, count=2), False)):
+        use()
+        equals("the maximized state", lambda: maximized(window), wanted)
+        until("the same contents", unchanged)
+        if not wanted:
+            equals("the size", lambda: size(window), before)
+    caption(window, "Minimize").press()
+    until("a minimized window", lambda: user32.IsIconic(C.c_void_p(window.handle)))
+    window.restore()
+    equals("the size", lambda: size(window), before)
+    until("the same contents", unchanged)
+    caption(window, "Restore" if maximized(window) else "Maximize").press()
+    until("a maximized window", lambda: maximized(window))
+    window.minimize()
+    window.restore()
+    equals("the maximized state", lambda: maximized(window), True)
+    until("the same contents", unchanged)
+
+
+@scenario("sizes")
+def maximize_and_minimize(run):
+    """The page, the draft, and the selection stay in both windows, and wide pages keep their limit of 1000. Real mouse."""
+    window = run.app("sizes").open_settings()
+    go(window, "Editors Mod")
+    window.find("Edit", "Color").set("blue")
+    window.find("Button", "Words").expand()
+    through_the_states(window, "Windstrap", lambda: window.find("Text", id="ModuleTitle").name == "Editors Mod" and window.find("Edit", "Color").value == "blue" and window.find("Button", "Words").expanded
+                       and window.find("Text", id="Status").name == "Unsaved changes")
+    left, right = window.find("Text", "Color").area[0], window.find("Edit", "Color").area[2]
+    assert 900 < right - left <= 1000, (left, right)
+    bundler = sized_bundler(run, "Maximized", tray=MENU)
+    window = bundler.window
+    bundler.go("Tray icon")
+    item = window.find("ListItem", "Quit", inside=window.find("List", "Menu preview"))
+    item.select()
+    through_the_states(window, "Windstrap Bundler", lambda: window.find("Text", id="PageTitle").name == "Tray icon" and item.selected)
+    left, right = window.find("Text", "Label").area[0], window.find("List", "Menu preview").area[2]
+    assert right - left <= 1000, (left, right)
+
+
+def on_screen(window):
+    """The window is inside the part of the screen that the taskbar leaves free. Its invisible borders can be outside."""
+    work = W.RECT()
+    user32.SystemParametersInfoW(0x30, 0, C.byref(work), 0)
+    left, top, right, bottom = outline(window)
+    return work.left - 10 <= left and right <= work.right + 10 and work.top - 10 <= top and bottom <= work.bottom + 10
+
+
+@scenario("sizes")
+def size_is_remembered(run):
+    """The size and the maximized state are saved when a window closes, and used the next time."""
+    app = run.app("sizes")
+    file = run.profiles("Sized")[0]
+    places = {"settings": app.data / "window.json", "bundler": file.parent / "window.json"}
+    openers = {"settings": app.open_settings, "bundler": lambda: run.bundler().window}
+    for kind in ("settings", "bundler"):
+        saved = lambda: json.loads(places[kind].read_text(encoding="utf-8"))
+        window = openers[kind]()
+        assert size(window) == ((865, 600) if kind == "settings" else (900, 620)), size(window)
+        resize(window, 700, 500, BUNDLER)
+        for on in (False, True, False):
+            if maximized(window) != on:
+                caption(window, "Restore" if maximized(window) else "Maximize").press()
+                equals("the maximized state", lambda: maximized(window), on)
+            window.close()
+            until("a closed window", lambda: not window.open)
+            equals("what is saved", lambda: [saved().get(key) for key in ("width", "height", "maximized")], [700, 500, on])
+            window = openers[kind]()
+            equals("the maximized state", lambda: maximized(window), on)
+            if not on:
+                equals("the size", lambda: size(window), (700, 500))
+            assert on_screen(window), outline(window)
+        window.close()
+        until("a closed window", lambda: not window.open)
+
+
+@scenario("sizes", limit=170)
+def damaged_window_file(run):
+    """Whatever is in window.json, both windows open in a usable size, and in their normal one if the file has none."""
+    screen = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
+    cases = [("", None), ("{ \"width\": 7", None), ("[1, 2]", None), ("7", None), ({"width": "wide", "height": None, "maximized": "yes", "paneOpen": 3, "startInTray": [], "profile": 5}, None),
+             ({"width": 700.5, "height": {}, "profile": "..\\nothing.json"}, None), ({"width": -5, "height": 0}, "least"), ({"width": 10 ** 12, "height": 99999}, "most")]
+    for contents, wanted in cases:
+        window = run.app("sizes", files={"window.json": contents}).open_settings()
+        run.profiles("Sized")
+        file = run.bundler_kit() / "data" / "window.json"
+        file.write_text(contents if isinstance(contents, str) else json.dumps(contents), encoding="utf-8")
+        for which, normal, least in ((window, (865, 600), SETTINGS), (run.bundler().window, (900, 620), BUNDLER)):
+            if wanted == "most":
+                assert on_screen(which) and size(which)[0] >= screen[0] - 20, (contents, size(which))
+            else:
+                equals(f"the size with {contents}", lambda: size(which), least if wanted else normal)
+            assert not maximized(which) and on_screen(which), contents
+        for program in run.started:
+            program.stop()
+        run.started.clear()
+
+
+@scenario()
+def profile_button_in_the_title_bar(run):
+    """At every width, the profile button is whole, in the middle of the window, and takes clicks everywhere. The title bar around it moves the window. The title is there unless the window is narrow."""
+    window = sized_bundler(run, "Bar").window
+    profile, title = window.find("Button", "Profile"), window.find("Text", "Windstrap Bundler")
+    window.front()
+
+    def kinds(start, end, y):
+        return {class_name(user32.WindowFromPoint(W.POINT(x, y))) for x in range(int(start), int(end), 5)}
+    for wide in (900, 1400, 570, 600, 640, 680, 720, 760, 800, 900, 720, 680, 1400, 680, 600):
+        resize(window, wide, 600, BUNDLER)
+        inner = inner_width(window)
+        whole = min(max(inner - (402 if inner < 660 else 496), 150), 300)
+
+        def in_the_middle():
+            left, _, right, _ = profile.area
+            if abs(right - left - whole) > 2 or abs(left + right - sum(outline(window)[::2])) > 6:
+                raise NotYet(f"it goes from {left} to {right} in {outline(window)} and should be {whole} wide")
+            return title.area[2] <= left if inner >= 660 else not title.exists
+
+        def right_places():
+            left, top, right, bottom = profile.area
+            y, first, last = (top + bottom) // 2, outline(window)[0] + 12, caption(window, "Minimize").area[0]
+            return kinds(left + 4, right - 3, y) == {"Microsoft.UI.Content.DesktopChildSiteBridge"} and kinds(first, left - 4, y) | kinds(right + 4, last - 4, y) == {"InputNonClientPointerSource"}
+        until(f"a whole button in the middle at {wide}", in_the_middle)
+        until(f"the places in the title bar at {wide}", right_places)
+
+
+def texts_fit(window, scroller):
+    """No text of the page goes beyond its sides."""
+    page = window.find(id=scroller)
+    left, _, right, _ = page.area
+    for element in window.find("Text", inside=page).matches():
+        area = element.CurrentBoundingRectangle
+        assert area.right <= area.left or left - 1 <= area.left <= area.right <= right + 1, (element.CurrentName, area.left, area.right, left, right)
+
+
+def tooltip(control, text):
+    """Move the mouse there, and wait for its tooltip."""
+    control.click(x=30, button="right")  # None of the controls that this is used for has a menu.
+    until(f"a tooltip with {text!r}", lambda: any(text in element.CurrentName for element in control.window.find("ToolTip").matches()))
+
+
+@scenario("sizes")
+def long_names(run):
+    """Long names wrap or end in an ellipsis, stay inside the window, and cover no control. Real mouse for the tooltips."""
+    window = run.app("sizes").open_settings()
+    for width in (560, 865):
+        resize(window, width, 600)
+        for page in ("Home", LONG, "Pair"):
+            go(window, page)
+            texts_fit(window, "SettingsScroll")
+            everything_fits(window, "SettingsScroll")
+            title = window.find("Text", id="ModuleTitle").area
+            if page == LONG:
+                assert title[2] <= window.find("Button", id="EntryEnabled").area[0]
+                window.find("Button", starts="Group A name").press()
+                until("the section", lambda: window.find("Edit", "Inner").exists)
+                everything_fits(window, "SettingsScroll")
+                crumbs = window.find(id="Crumbs")
+                name = window.find("Text", starts="Group A name", inside=crumbs)
+                until("the section's name inside the header", lambda: crumbs.area[0] <= name.area[0] < name.area[2] <= crumbs.area[2])
+                tooltip(name, "Group " + LONG)
+                window.find("Button", "More", inside=crumbs).press()  # There is no room for the way back, so it is in a menu.
+                window.find("Button", LONG, inside=window.find("Pane", "EllipsisFlyout", nth=0)).press()
+                until("the overview", lambda: window.find("Text", id="ModuleTitle").exists)
+    go(window, "Home")
+    tooltip(window.find("ListItem", LONG, inside=window.find(id="MenuItemsHost")), LONG)
+
+
+@scenario()
+def long_names_in_the_bundler(run):
+    """The same in the Bundler, also with a long file name. Real mouse for the tooltips."""
+    folder = run.folder / "long-names"
+    folder.mkdir()
+    file = folder / f"{'long-file-name-' * 6}.wh.cpp"
+    mod(folder, "long", LONG, f"- Text: x\n  $name: {LONG}").rename(file)
+    project = run.project("Long", modules=[{"source": str(file)}, {"source": str(mod(folder, "other", "Other"))}], tray=MENU)
+    project.write_text(json.dumps(json.loads(project.read_text(encoding="utf-8")) | {"name": LONG}), encoding="utf-8")
+    bundler = run.bundler(project)
+    window = bundler.window
+    for width in (570, 900):
+        resize(window, width, 600, BUNDLER)
+        for page in ("App", "Tray icon", LONG):
+            if not window.find(id="MenuItemsHost").exists:
+                window.find("Button", id="TogglePaneButton").press()
+            bundler.go(page)
+            if width == 570:
+                until("a hidden sidebar", lambda: not window.find(id="MenuItemsHost").exists)
+            texts_fit(window, "PageScroll")
+            everything_fits(window, "PageScroll")
+        assert window.find("Text", id="PageTitle").area[2] <= window.find("Button", "Move up").area[0]
+        assert window.find("Text", id="PageDetail").area[2] <= window.find("Button", "Move up").area[0]
+    tooltip(window.find("Text", id="PageTitle"), LONG)
+    tooltip(window.find("Text", id="PageDetail"), file.name)
+    tooltip(window.find("Button", "Profile"), LONG)
+
+
+def all_named(window, what):
+    """Everything that is on the window and that someone can use has a name, not only an automation ID."""
+    unnamed = window.unnamed(id_counts=False)
+    assert not unnamed, f"{what}: {unnamed}"
+
+
+def dialog_with_names(window, title, yes=False):
+    """The dialog with this title is open. Check its names, and close it."""
+    window.expect_dialog(title)
+    all_named(window, title)
+    window.answer(yes)
+    no_dialog(window)
+
+
+@scenario("editors")
+def close_right_after_a_dialog(run):
+    """A dialog that was just canceled doesn't come back after the question about unsaved settings, which can come while it still fades out."""
+    window = run.app("editors").open_settings()
+    window.find("Edit", "Color").set("UNSAVED")
+    window.find("Button", "Shortcut options").press()
+    window.menu("Enter shortcut manually…")
+    window.expect_dialog("Enter shortcut")
+    window.answer(False)
+    window.close()
+    window.expect_dialog("Unsaved settings")
+    window.answer(False)
+    no_dialog(window)
+    stays("no dialog", lambda: not window.dialog() and window.open)
+
+
+@scenario("editors", "several")
+def names_in_dialogs(run):
+    """Every control in the dialogs, menus, lists, and flyouts of Settings has a name."""
+    app = run.app("editors")
+    window = app.open_settings()
+
+    def opened(what, is_open=lambda: window.find("Menu").exists):
+        until(what, is_open)
+        all_named(window, what)
+        window.front()
+        window.keys("escape")
+        until(f"no {what}", lambda: not is_open())
+    for name in ("Rgb", "Argb"):
+        window.find("Button", "Choose color", inside=window.find("Group", name)).press()
+        opened(f"color picker of {name}", lambda: window.find("Edit", id="HexTextBox").exists)
+    mode = window.find("ComboBox", "Mode").expand()
+    opened("list of modes", lambda: mode.expanded)
+    window.replace(window.find("Edit", "Face"), "Ari")
+    opened("list of fonts", lambda: window.find("ListItem", "Arial").exists)
+    window.find("Edit", "Face").set("Arial")
+    window.find("Button", "Words").expand()
+    window.find("Button", "Item 2 actions").press()
+    opened("menu of an item")
+    window.find("Text", "Mode").context_menu()
+    opened("menu of a setting")
+    options = window.find("Button", "Shortcut options")
+    options.press()
+    opened("menu of the shortcut")
+    options.press()
+    window.menu("Enter shortcut manually…")
+    dialog_with_names(window, "Enter shortcut")
+    window.find("Edit", "Color").set("UNSAVED")
+    window.close()
+    dialog_with_names(window, "Unsaved settings")
+    window.find("ListItem", "Advanced").select()
+    window.find("Button", "Edit as YAML…").press()
+    dialog_with_names(window, "Edit settings as YAML")
+    window.find("Button", "Show log output").press()
+    dialog_with_names(window, "There is no log yet")
+    window.find("ComboBox", "Debug logging").expand()
+    opened("list of logging options", lambda: window.find("ComboBox", "Debug logging").expanded)
+    app.stop()
+
+    app = run.app("several")
+    window = app.open_settings()
+    window.find("ListItem", id="Quit").select()
+    dialog_with_names(window, "Quit Several?")
+    window.find("ListItem", id="Startup").select()
+    opened("menu of Startup")
+
+
+@scenario()
+def names_in_dialogs_of_the_bundler(run):
+    """The same for the Bundler."""
+    folder = run.folder / "named"
+    folder.mkdir()
+    sources = [mod(folder, id, id.title(), groups("A")) for id in ("alpha", "beta")]
+    run.profiles("Named", modules=[{"source": str(source)} for source in sources] + [{"id": "gone", "source": str(folder / "gone.wh.cpp")}])
+    bundler = run.bundler()
+    window, menu = bundler.window, bundler.window.find("Menu")
+
+    def opened(what, is_open=lambda: menu.exists):
+        until(what, is_open)
+        all_named(window, what)
+        window.front()
+        window.keys("escape")
+        until(f"no {what}", lambda: not is_open())
+    bundler.find("Button", "Profile").expand()
+    opened("profile menu")
+    bundler.find("Button", id="Backdrop").expand()
+    opened("menu of the background")
+    bundler.find("Button", "Profile").expand()
+    window.menu("Delete…")
+    dialog_with_names(window, "Delete Named?")
+    bundler.go("Alpha")
+    all_named(window, "page of a module")
+    bundler.find("Button", "Combine with").expand()
+    opened("menu of Combine with")
+    bundler.find("Button", "Choose module icon").press()
+    opened("icon picker", lambda: window.find("Edit", "Search icons").exists)
+    layout = bundler.find("ComboBox", "Settings layout").expand()
+    opened("list of layouts", lambda: layout.expanded)
+    window.find("ListItem", inside=bundler.find(id="MenuItemsHost"), nth=4).select()
+    bundler.find("Button", "Locate…").press_and_go_on()
+    bundler.pick(mod(folder, "other", "Other"))
+    dialog_with_names(window, "Use a different mod?")
+    bundler.go("Tray icon")
+    all_named(window, "Tray icon")
+    bundler.stop()
+
+    bundler = run.bundler(run.project("Asked", modules=[{"source": str(sources[0])}]))
+    build = bundler.find("Button", id="Build")
+    until("a compiler", lambda: build.enabled, 20)
+    build.press()
+    until("the build", lambda: bundler.find("Button", id="Cancel").exists)
+    bundler.window.close()
+    dialog_with_names(bundler.window, "Stop bundling?", True)
+    until("the end of the Bundler", lambda: not bundler.alive, 20)
+
+
+@scenario("symbols")
+def names_in_the_progress_window(run):
+    """The bar, Close, Open settings, and Restart have names, while it loads and after a failure."""
+    with symbol_server() as server:
+        program = run.program(CMD, SYMBOL_TARGET)
+        app = run.app("symbols", files=OFF | {"symbol-probe/settings.json": server.settings(True)})
+        window = progress(app)
+        until("the bar and the buttons", lambda: all(window.find(kind, name).exists for kind, name in (("ProgressBar", PROBE), ("Button", "Close"), ("Button", "Open settings"))))
+        all_named(window, "while it loads")
+        server.finish()
+        until("Restart", lambda: window.find("Button", f"Restart {PROBE}").exists, 15)
+        all_named(window, "after a failure")
+        assert program.poll() is None
+
+
+@scenario("sizes")
+def names_of_editors(run):
+    """Every kind of editor, also in open lists, has a name that starts with its setting's."""
+    window = run.app("sizes").open_settings()
+    go(window, "Editors Mod")
+    all_named(window, "closed lists")
+    for name in ("Many", "Words", "Numbers", "Fonts", "Rows"):
+        window.find("Button", name).expand()
+        all_named(window, name)
+        if name != "Rows":
+            assert window.find("Button", "Item 1 actions").exists and any(line[1] in ("Edit", "Group") and line[2].startswith("Item 1") for line in window.tree()), name
+        window.find("Button", name).expand(False)
+    window.find("Button", "Rows").expand()
+    controls = [(line[1], line[2]) for line in window.tree()]
+    for kind, name in (("Edit", "Color"), ("Edit", "Size"), ("Edit", "Ratio"), ("Slider", "Slide"), ("Button", "On"), ("Edit", "Extra"), ("ComboBox", "Mode"), ("Edit", "Key"), ("Group", "Rgb"),
+                       ("Edit", "Rgb"), ("Group", "Argb"), ("Edit", "Argb"), ("Edit", "File"), ("Edit", "Folder"), ("Edit", "Face"), ("Edit", "Title"), ("ComboBox", "Kind")):
+        assert any(found == kind and shown.startswith(name) for found, shown in controls), f"There is no {kind} named {name}"
+
+
+@contextlib.contextmanager
+def answers(what, *windows):
+    """These windows answer within a second all the time."""
+    longest, ended = [0.0] * len(windows), threading.Event()
+
+    def ask(index):
+        while not ended.wait(0.01) and windows[index].open:
+            began = time.monotonic()
+            with contextlib.suppress(OSError):  # It closed, or took too long, which also counts.
+                send(windows[index].handle, 0, limit=5000)
+            longest[index] = max(longest[index], time.monotonic() - began)
+    threads = [threading.Thread(target=ask, args=(index,), daemon=True) for index in range(len(windows))]
+    for thread in threads:
+        thread.start()
+    try:
+        yield
+    finally:
+        ended.set()
+        for thread in threads:
+            thread.join(10)
+    print(f"Longest wait during {what}: {', '.join(f'{seconds * 1000:.0f} ms' for seconds in longest)}")
+    assert max(longest) < 1, f"A window didn't answer for {max(longest):.1f} s during {what}"
+
+
+@scenario("states", "symbols", limit=120)
+def windows_answer_during_work(run):
+    """Neither window freezes for more than a second while apps are bundled, modules restart and stop slowly, or symbols load."""
+    bundler = run.bundler(run.project("Busy", modules=[{"source": str(mod(run.folder, "busy", "Busy Mod", EDITORS))}]))
+    build = bundler.find("Button", id="Build")
+    until("a compiler", lambda: build.enabled, 20)
+    with answers("a build", bundler.window):
+        build.press()
+        bundler.window.shows("Bundle ready", 60)
+    bundler.stop()
+
+    app = run.app("states")
+    window = app.open_settings()
+    equals("the module's state", lambda: app.state("moody"), "running")
+    until("the module in its process", lambda: "moody" in app.reported())
+    assert app.apply("moody", Wait=2500) == 5
+    go(window, "Moody")
+    window.find("ListItem", "Advanced").select()
+    pid = app.pid("moody")
+    with answers("a slow restart", window):
+        window.find("Button", "Restart Moody").press()
+        until("another process", lambda: app.pid("moody") not in (0, pid) and app.state("moody") == "running", 10)
+    with answers("a slow stop", window):
+        window.find("Button", id="EntryEnabled").turn(False)
+        equals("the module's state", lambda: app.state("moody"), "stopped", 10)
+    app.stop()
+
+    with symbol_server() as server:
+        program = run.program(CMD, SYMBOL_TARGET)
+        app = run.app("symbols", files=OFF | {"symbol-probe/settings.json": server.settings(False)})
+        small = progress(app)
+        with answers("a download in the progress window", small):
+            until("a bar that grows", lambda: small.find("ProgressBar", PROBE).value > 0, 10)
+            before = small.find("ProgressBar", PROBE).value
+            until("a longer bar", lambda: small.find("ProgressBar", PROBE).value > before)
+        window = app.open_settings()
+        with answers("a download in Settings", window):
+            go(window, PROBE)
+            server.finish()
+            until("the module in its program", lambda: "symbol-probe" in app.reported(), 10)
+        assert program.poll() is None
+
+
+def says_and_ends(run, program, text):
+    """Start a program that only shows a message, and close that. Nothing is left running."""
+    process = subprocess.Popen([program])
+    box = until("the message", lambda: runtime.windows(process.pid, "#32770"), 15)[0]
+    until(f"the text {text!r}", lambda: text in runtime.message_of(box))
+    user32.PostMessageW(box, CLOSE, 0, 0)
+    until("the end of every process", lambda: not run.processes.running())
+
+
+@scenario("several")
+def settings_program_by_itself(run):
+    """The program that shows Settings can't be used without the app, and says how to open it."""
+    bundle, title = run.bundles["several"]
+    run.app("several").stop()  # With its data
+    until("the end of the app", lambda: not run.processes.running())
+    says_and_ends(run, bundle / "app" / "ui" / f"{title}.exe", "Open this app from the executable beside the app folder.")
+
+
+@scenario()
+def bundler_without_its_folder(run):
+    """Windstrap.exe alone, without the app folder beside it, says what is missing."""
+    folder = run.folder / "alone"
+    folder.mkdir()
+    says_and_ends(run, shutil.copy(run.kit / "Windstrap.exe", folder), "Keep the app folder beside this executable.")
+    assert [file.name for file in folder.iterdir()] == ["Windstrap.exe"]

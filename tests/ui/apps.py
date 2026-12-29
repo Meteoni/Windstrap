@@ -252,4 +252,20 @@ def symbols(folder):
             "tray": MENU}
 
 
-APPS = {recipe.__name__: recipe for recipe in (editors, several, forms, talk, states, icons, symbols)}
+LONG = "A name that goes on and on until no window is wide enough to show the whole of it in one line, whatever its size"
+
+
+def sizes(folder):
+    """For window sizes: every kind of setting, separate pages, a combined module, and long names.
+
+    It is named like Windstrap itself, which window managers can have a rule for. They change the size of other windows.
+    """
+    long = f"- Text: {LONG}\n  $name: {LONG}\n  $description: {LONG}\n- Mode: a\n  $name: Mode\n  $options:\n    - a: {LONG}\n    - b: Short\n- Group:\n  - Inner: x\n    $name: Inner\n  $name: Group {LONG}\n"
+    rows = "- Rows:\n  - - Title: first\n      $name: Title\n    - Kind: a\n      $name: Kind\n      $options:\n        - a: A\n        - b: B\n  $name: Rows\n"
+    sources = [mod(folder, "editors", "Editors Mod", EDITORS + rows), mod(folder, "paged", "Paged", groups("A", "B", "C")), mod(folder, "plain", "Plain"),
+               mod(folder, "long", LONG, long), mod(folder, "first", "First", groups("D")), mod(folder, "second", "Second", groups("E"))]
+    return {"name": "Windstrap", "modules": [{"source": str(source)} | ({"settingsLayout": "pages"} if source.name.startswith(("paged", "long")) else {}) for source in sources],
+            "groups": [{"id": "group:pair", "name": "Pair", "description": LONG, "modules": ["first", "second"]}], "tray": MENU}
+
+
+APPS = {recipe.__name__: recipe for recipe in (sizes, editors, several, forms, talk, states, icons, symbols)}
