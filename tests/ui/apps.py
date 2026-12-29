@@ -25,7 +25,7 @@ void WhTool_ModEntryPoint() {
 // @name            {name}
 // @description     For verify-ui.py.
 // @version         1.0
-// @include         {include}
+{include and f'// @include         {include}'}
 // @architecture    x86-64
 {more}// ==/WindhawkMod==
 {block}{body}""", encoding="utf-8")
@@ -214,4 +214,25 @@ def talk(folder):
             "groups": [{"id": "group:trio", "name": "Trio", "modules": ["own", "guest", "other"]}], "tray": MENU}
 
 
-APPS = {recipe.__name__: recipe for recipe in (editors, several, forms, talk)}
+# Tool mods that end slowly, end by themselves, or refuse to load, depending on their settings.
+MOODY = r"""#include <windhawk_tool_mod.h>
+BOOL WhTool_ModInit() { return Wh_GetIntSetting(L"Load"); }
+void WhTool_ModSettingsChanged() { if (int code = Wh_GetIntSetting(L"Exit")) ExitProcess(code); }
+void WhTool_ModUninit() { Sleep(Wh_GetIntSetting(L"Wait")); }
+"""
+
+
+def states(folder):
+    """Modules for the states that Home and the tray menu show. Slow and Quitter are combined, and the menu has its own labels."""
+    moody = lambda id, name, body=MOODY: {"source": str(mod(folder, id, name, "- Load: 1\n- Exit: 0\n- Wait: 0\n", body=body))}
+    picky = "BOOL Wh_ModInit() { return Wh_GetIntSetting(L\"Load\"); }\nvoid Wh_ModSettingsChanged() {}\n"
+    inside = lambda id, name, include, load=1: {"source": str(mod(folder, id, name, f"- Load: {load}\n", include, picky))}
+    return {"name": "States", "modules": [moody("slow", "Slow"), moody("quitter", "Quitter"), moody("moody", "Moody"), moody("refuser", "Refuser", "BOOL Wh_ModInit() { return FALSE; }\n"),
+                                          inside("guest", "Guest", TARGET), inside("stranger", "Stranger", TARGET, 0), inside("aimless", "Aimless", "")],
+            "groups": [{"id": "group:crew", "name": "Crew", "modules": ["slow", "quitter"]}],
+            "tray": MENU | {"items": [{"action": "settings", "label": "Open R&D"}, {"action": "separator"}, {"action": "toggle", "module": "group:crew", "label": "Q&A"},
+                                      {"action": "restart", "module": "group:crew", "label": "Again && again"}, {"action": "toggle", "module": "moody"},
+                                      {"action": "restart", "module": "moody"}, {"action": "separator"}, {"action": "quit"}]}}
+
+
+APPS = {recipe.__name__: recipe for recipe in (editors, several, forms, talk, states)}

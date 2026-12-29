@@ -746,14 +746,16 @@ class App(runtime.App):
             return {}
 
     def open_menu(self):
-        """Right-click the tray icon. Returns the menu's window and its labels. A separator has an empty label."""
+        """Right-click the tray icon. Returns the menu's window and its labels. A separator has an empty label. `gray` has the labels that can't be chosen."""
         user32.PostMessageW(self.host, TRAY_MESSAGE, 0, RIGHT_CLICK)
         popup = until("the tray menu", lambda: runtime.windows(self.process.pid, "#32768"))[0]
         menu = until("the contents of the tray menu", lambda: send(popup, GET_MENU))
-        labels, label = [], C.create_unicode_buffer(256)
+        self.gray, labels, label = set(), [], C.create_unicode_buffer(256)
         for index in range(user32.GetMenuItemCount(menu)):
             user32.GetMenuStringW(menu, index, label, 256, 0x400)
             labels.append(label.value)
+            if label.value and user32.GetMenuState(C.c_void_p(menu), index, 0x400) & 3:
+                self.gray.add(label.value)
         return popup, labels
 
     def tray_menu(self, choose=None):
