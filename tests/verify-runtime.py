@@ -804,6 +804,21 @@ def timing_lost_report(app):
     passed("a report that couldn't be saved arrives later")
 
 
+def timing_locked_options(app):
+    assert app.ask(LOGGING, f"{INJECTED} mod") == 1
+    app.quit()
+    with app.held(f"{INJECTED}/preferences.json", share=0):
+        app.start_again()
+        until("options in use", lambda: "can't be read" in app.read(INJECTED, "controller.json")["detail"])
+    assert app.ask(DISABLE, INJECTED) == 1 and app.ask(ENABLE, INJECTED) == 1
+    app.wait("running with its options", app.runs, INJECTED)
+    app.apply(INJECTED, Answer=5)
+    log = app.data / "log.txt"
+    until("messages in the log", lambda: "inside changed" in app.log(INJECTED) or "Another program" in log.read_text(encoding="utf-8"))
+    assert app.ask(LOGGING, f"{INJECTED} off") == 1
+    passed("a module logs again after its options were in use when the app started")
+
+
 TIMING = {name.removeprefix("timing_"): check for name, check in list(globals().items()) if name.startswith("timing_")}
 
 

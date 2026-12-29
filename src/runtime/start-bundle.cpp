@@ -609,6 +609,7 @@ struct TrayHost {
         }
         module.save_preferences({{"enabled", enabled}});
         module.enabled = enabled;
+        follow_output(); // If they could only be read now.
         if (enabled) start(module);
         else stop(module, false);
     }
