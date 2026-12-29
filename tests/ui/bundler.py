@@ -1334,7 +1334,7 @@ def compiler_choice(run):
 def compiler_from_the_environment(run):
     """The environment names the compiler, and Windstrap says so and leaves it at that. A project can't name one."""
     (run.bundler_kit() / "data" / "compiler.json").unlink(missing_ok=True)
-    empty = run.folder / "no-compiler"
+    empty = run.folder / "no-compiler-in-the-environment"
     empty.mkdir()
     bundler = run.bundler(run.project("Environment", modules=[{"source": str(TRAY)}], compiler=str(empty)))
     controls = lambda: [bundler.find(kind, id=name) for kind, name in (("Edit", "CompilerPath"), ("Text", "CompilerFeedback"), ("Button", "Build"),
