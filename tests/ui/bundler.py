@@ -8,6 +8,7 @@ import struct
 import subprocess
 import uuid
 
+from . import driver
 from .apps import EDITORS, FIXTURES, MANY, MENU, groups, mod
 from .driver import C, ROOT, W, App, equals, explorer_shows, kernel32, picture, pipeline, runtime, stays, until, unwritable, user32, write_picture
 from .scenario import scenario
@@ -1415,3 +1416,190 @@ def icon_picker(run):
         window.shows("Default")
         window.keys("escape")
         until("a closed picker", lambda: not search.exists)
+
+
+class Tray:
+    """The Tray icon page of a Bundler."""
+
+    def __init__(self, bundler):
+        self.bundler, self.window = bundler, bundler.window
+        self.menu, self.icons, self.palette = (bundler.find("List", name) for name in ("Menu preview", "Tray icons", "Add to menu"))
+        bundler.go("Tray icon")
+
+    def row(self, name, nth=None):
+        return self.bundler.find("ListItem", name, inside=self.menu, nth=nth)
+
+    def select(self, name):
+        """Click an item. Keys that are pressed before it is selected would do nothing."""
+        self.row(name).click()
+        until(f"{name} to be selected", lambda: self.row(name).selected and self.focused() == name)
+
+    def action(self, name):
+        return self.bundler.find("ListItem", name, inside=self.palette)
+
+    def icon(self, name):
+        return self.bundler.find("ListItem", name, inside=self.icons)
+
+    def option(self, name, kind="ComboBox"):
+        return self.bundler.find(kind, name, inside=self.bundler.find(id="PageScroll"))
+
+    def rows(self):
+        """The labels in the picture of the menu. A star marks the selected one, and brackets one that can't be selected."""
+        found = self.bundler.find("ListItem", inside=self.menu).matches()
+        chosen = lambda element: driver.pattern(element, "SelectionItem").CurrentIsSelected
+        return [f"({element.CurrentName})" if not element.CurrentIsEnabled else element.CurrentName + "*" * bool(chosen(element)) for element in found]
+
+    def saved(self, module=None):
+        """The items in the project, as the action and what it is for or its label."""
+        tray = self.bundler.project()["tray"]
+        items = tray.get("menus", {}).get(module, []) if module else tray["items"]
+        return [" ".join(filter(None, [item["action"], item.get("module"), item.get("label") and f"'{item['label']}'", item.get("at")])) for item in items]
+
+    def expect(self, rows, saved, module=None):
+        equals("the menu", self.rows, rows)
+        equals("the project", lambda: self.saved(module), saved)
+
+    def focused(self):
+        """The name of the menu's item with the focus."""
+        self.window.take_back()
+        return next((element.CurrentName for element in self.bundler.find("ListItem", inside=self.menu).matches() if element.CurrentHasKeyboardFocus), None)
+
+
+@scenario()
+def tray_items(run):
+    """Items are added by click and Enter, moved and removed with keys, and changed by their options."""
+    bundler = run.bundler(three_mods(run, "Items", tray=MENU))
+    tray = Tray(bundler)
+    window = tray.window
+    tray.expect(["Settings", "Quit"], ["settings", "quit"])
+    tray.action("Restart module").click()
+    tray.expect(["Settings", "Quit", "Restart First*"], ["settings", "quit", "restart first"])
+    tray.select("Settings")
+    equals("the selected item", tray.rows, ["Settings*", "Quit", "Restart First"])
+    tray.action("Separator").click()
+    tray.expect(["Settings", "Separator*", "Quit", "Restart First"], ["settings", "separator", "quit", "restart first"])
+    tray.action("Enable / Disable module").focus()
+    until("the focus", lambda: tray.action("Enable / Disable module").focused)
+    window.keys("enter")
+    tray.expect(["Settings", "Separator", "Disable First*", "Quit", "Restart First"], ["settings", "separator", "toggle first", "quit", "restart first"])
+
+    # The options of an item
+    label, module, remove = tray.option("Label", "Edit"), tray.option("Module"), tray.option("Remove", "Button")
+    module.choose("Second")
+    tray.expect(["Settings", "Separator", "Disable Second*", "Quit", "Restart First"], ["settings", "separator", "toggle second", "quit", "restart first"])
+    window.replace(label, "Mine")
+    tray.expect(["Settings", "Separator", "Disable Mine*", "Quit", "Restart First"], ["settings", "separator", "toggle second 'Mine'", "quit", "restart first"])
+    assert label.focused
+    window.keys("ctrl+a", "delete")
+    tray.expect(["Settings", "Separator", "Disable Second*", "Quit", "Restart First"], ["settings", "separator", "toggle second", "quit", "restart first"])
+    tray.select("Quit")
+    until("the options of Quit", lambda: label.exists and remove.exists and not module.exists)
+    label.set("Bye")
+    tray.expect(["Settings", "Separator", "Disable Second", "Bye*", "Restart First"], ["settings", "separator", "toggle second", "quit 'Bye'", "restart first"])
+    tray.select("Separator")
+    until("only Remove", lambda: remove.exists and not label.exists and not module.exists)
+    remove.press()
+    tray.expect(["Settings", "Disable Second", "Bye", "Restart First"], ["settings", "toggle second", "quit 'Bye'", "restart first"])
+    until("the options of the icon", lambda: tray.option("Show icon").exists and not remove.exists)
+
+    # The keys
+    tray.select("Disable Second")
+    window.keys("ctrl+up")
+    tray.expect(["Disable Second*", "Settings", "Bye", "Restart First"], ["toggle second", "settings", "quit 'Bye'", "restart first"])
+    equals("the focus", tray.focused, "Disable Second")
+    window.keys("ctrl+up")
+    stays("the first one stays first", lambda: tray.rows() == ["Disable Second*", "Settings", "Bye", "Restart First"] and tray.focused() == "Disable Second", 0.3)
+    window.keys("ctrl+down", "ctrl+down", "ctrl+down", "ctrl+down")
+    tray.expect(["Settings", "Bye", "Restart First", "Disable Second*"], ["settings", "quit 'Bye'", "restart first", "toggle second"])
+    equals("the focus", tray.focused, "Disable Second")
+    window.keys("up", "delete")
+    tray.expect(["Settings", "Bye", "Disable Second*"], ["settings", "quit 'Bye'", "toggle second"])
+    equals("the focus", tray.focused, "Disable Second")
+    window.keys("escape")
+    equals("no selected item", tray.rows, ["Settings", "Bye", "Disable Second"])
+    until("the options of the icon", lambda: tray.option("Show icon").exists)
+    until("the focus in the menu", lambda: tray.focused() or tray.menu.focused)
+
+    # The empty menu
+    tray.select("Settings")
+    window.keys("delete", "delete", "delete")
+    tray.expect([], [])
+    window.shows("Drop items here")
+    until("the focus on the icon, as the menu has nothing to focus", lambda: tray.icon("Items").focused)
+    tray.action("Quit app").click()
+    tray.expect(["Quit*"], ["quit"])
+    assert "Drop items here" not in window.texts()
+    bundler.stop()
+
+    # Without a module there is nothing to enable or restart.
+    bundler = run.bundler(run.project("No module", modules=[{"source": "gone.wh.cpp"}], tray=MENU))
+    tray = Tray(bundler)
+    assert [tray.action(name).enabled for name in ("Open Settings", "Enable / Disable module", "Restart module", "Separator", "Quit app")] == [True, False, False, True, True]
+
+
+@scenario()
+def tray_icon_options(run):
+    """When the app's own icon is shown, and what its clicks do."""
+    bundler = run.bundler(three_mods(run, "Clicks", tray=MENU))
+    tray = Tray(bundler)
+    window, note = tray.window, "Neither click shows this menu."
+    icon, left, right = (tray.option(name) for name in ("Show icon", "Left click", "Right click"))
+    offered = lambda control: (control.expand(), [item.CurrentName for item in until("the choices", lambda: bundler.find("ListItem", inside=control).matches())], control.expand(False))[1]
+    saved = lambda: {key: bundler.project()["tray"].get(key) for key in ("icon", "leftClick", "rightClick")}
+    assert offered(icon) == ["Always", "Never"] and note not in window.texts()
+    for choice, value in (("Do nothing", "none"), ("Show tray menu", "menu"), ("Open Settings", "settings")):
+        left.choose(choice)
+        equals("the project", saved, {"icon": None, "leftClick": value, "rightClick": "menu"})
+    right.choose("Do nothing")
+    equals("the project", saved, {"icon": None, "leftClick": "settings", "rightClick": "none"})
+    window.shows(note)
+    left.choose("Show tray menu")
+    until("no note", lambda: note not in window.texts())
+
+    icon.choose("Never")
+    until("no other options", lambda: not left.exists and not right.exists and not tray.palette.exists)
+    equals("the project", saved, {"icon": "never", "leftClick": "menu", "rightClick": "none"})
+    window.shows("Starting the app again opens Settings.")
+    icon.choose("Always")
+    until("the other options", lambda: left.exists and right.exists and tray.palette.exists)
+    equals("the project", saved, {"icon": None, "leftClick": "menu", "rightClick": "none"})
+    bundler.stop()
+
+    bundler = run.bundler(run.project("Fallback", modules=[{"source": str(TRAY)}], tray=MENU))
+    tray = Tray(bundler)
+    icon = tray.option("Show icon")
+    assert offered(icon) == ["Always", "If no module has one", "Never"]
+    icon.choose("If no module has one")
+    equals("the project", lambda: bundler.project()["tray"].get("icon"), "fallback")
+    assert tray.option("Left click").exists and tray.palette.exists
+
+
+@scenario()
+def tray_menu_of_a_mod(run):
+    """The menu of a mod's own icon shows its items in gray, and others can be put above and below them."""
+    bundler = run.bundler(run.project("Added", modules=[{"source": str(TRAY)}, {"source": str(HEADER)}], tray=MENU))
+    tray = Tray(bundler)
+    window = tray.window
+    assert not tray.icon("Header Lifecycle Test").exists
+    tray.icon("Tray Menu Test").click()
+    own = ["(Say hello)", "(Separator)", "(Mod settings)"]
+    equals("the menu", tray.rows, own)
+    window.shows("Read from the mod's source. The actual menu can differ.")
+    assert not tray.option("Show icon").exists
+    tray.action("Open Settings").click()
+    tray.expect([*own, "(Separator)", "Added settings*"], ["settings"], "tray-menu")
+    tray.action("Quit app").click()
+    tray.expect([*own, "(Separator)", "Added settings", "Quit Added*"], ["settings", "quit"], "tray-menu")
+    tray.select("Added settings")
+    window.keys("ctrl+up")
+    tray.expect(["Added settings*", "(Separator)", *own, "(Separator)", "Quit Added"], ["settings top", "quit"], "tray-menu")
+    equals("the focus", tray.focused, "Added settings")
+    tray.action("Separator").click()
+    tray.expect(["Added settings", "Separator*", *own, "(Separator)", "Quit Added"], ["settings top", "separator top", "quit"], "tray-menu")
+    window.keys("tab")
+    tray.select("Added settings")
+    window.keys("ctrl+down", "ctrl+down")
+    tray.expect(["Separator", *own, "(Separator)", "Added settings*", "Quit Added"], ["separator top", "settings", "quit"], "tray-menu")
+    equals("the app's own menu", tray.saved, ["settings", "quit"])
+    tray.icon("Added").click()
+    equals("the app's own menu", tray.rows, ["Settings", "Quit"])
