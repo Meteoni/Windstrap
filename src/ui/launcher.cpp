@@ -673,7 +673,7 @@ struct SettingsWindow {
     void focus_on(std::string key) {
         view.DispatcherQueue().TryEnqueue(Microsoft::UI::Dispatching::DispatcherQueuePriority::Low, [this, key = std::move(key)] {
             const auto stop = stops.find(key);
-            if (stop == stops.end()) return;
+            if (stop == stops.end() || open_dialog) return; // The page is behind a dialog that was opened meanwhile.
             const auto inside = Input::FocusManager::FindFirstFocusableElement(stop->second).try_as<Control>();
             if (const auto control = inside ? inside : stop->second.try_as<Control>()) control.Focus(FocusState::Programmatic);
         });
