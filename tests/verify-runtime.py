@@ -796,6 +796,28 @@ def timing_start_while_quitting(app):
     passed("the app runs if it is started while it quits")
 
 
+def timing_end_of_session(app):
+    """Windows may end the app as soon as it has answered, and the processes of its tool mods end with it."""
+    ended = lambda module: pathlib.Path(os.environ["WINDSTRAP_TIMING_OUTPUT"]).read_text().count(f"{module} own unloaded")
+    for module in (TOOL, HYBRID):
+        app.apply(module, Delay=700)
+    time.sleep(1)
+    before = {module: ended(module) for module in (TOOL, HYBRID)}
+    began = time.monotonic()
+    user32.SendMessageW(app.host, 0x16, 1, 0)  # WM_ENDSESSION
+    took = time.monotonic() - began
+    app.process.kill()
+    app.process.wait(5)
+    time.sleep(1.5)
+    assert {module: ended(module) - count for module, count in before.items()} == {TOOL: 1, HYBRID: 1}, "Tool mods were ended before they had stopped"
+    assert took < 4.5, f"Windows calls a program hung after 5 s, and the app took {took:.1f}"
+    app.start_again()
+    for module in (TOOL, HYBRID):
+        app.apply(module, Delay=0)
+        app.wait("running at the next start", app.runs, module)
+    passed("tool mods stop properly when the session ends")
+
+
 def timing_other_error(app):
     for module in (INJECTED, HYBRID):
         app.apply(module, Label="line\nbreak")

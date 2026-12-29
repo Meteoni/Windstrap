@@ -864,7 +864,16 @@ struct TrayHost {
         try {
             if (event == WM_DESTROY) { PostQuitMessage(0); return 0; }
             if (event == WM_CLOSE) { host->ask_to_quit(); return 0; }
-            if (event == WM_ENDSESSION && w) { host->quit(); return 0; }
+            if (event == WM_ENDSESSION && w) {
+                host->quit();
+                // Windows may end this process once this returns, and the modules' processes with it. It calls a program hung after 5 seconds.
+                const auto began = GetTickCount64();
+                for (const auto& module : host->modules) {
+                    const auto waited = GetTickCount64() - began;
+                    if (module.process && waited < 4000) WaitForSingleObject(module.process.get(), static_cast<DWORD>(4000 - waited));
+                }
+                return 0;
+            }
             if (event == process_exited_message && w < host->modules.size()) { host->process_exited(host->modules[w], static_cast<DWORD>(l)); return 0; }
             if (event == settings_exited_message && host->settings_wait) {
                 UnregisterWaitEx(std::exchange(host->settings_wait, nullptr), INVALID_HANDLE_VALUE);
