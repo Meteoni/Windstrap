@@ -614,10 +614,10 @@ struct BundlerWindow {
             if (!source.ends_with(".wh.cpp")) { invalid.push_back(path.filename().wstring()); continue; }
             auto& modules = project.at("modules");
             const auto resolved = (base / path).lexically_normal();
-            if (std::ranges::any_of(modules, [&](auto const& mod) {
-                auto existing = (base / wide(mod.at("source").get<std::string>())).lexically_normal();
-                return _wcsicmp(existing.c_str(), resolved.c_str()) == 0;
-            })) continue;
+            const auto existing = std::ranges::find_if(modules, [&](auto const& mod) {
+                return _wcsicmp((base / wide(mod.at("source").template get<std::string>())).lexically_normal().c_str(), resolved.c_str()) == 0;
+            });
+            if (existing != modules.end()) { repeated.push_back(wide(module_name(existing - modules.begin()))); continue; }
             if (const auto id = parsed_id(get_source(resolved)); !id.empty()) {
                 size_t same = 0;
                 while (same < parsed_sources.size() && module_id(same) != id) ++same;

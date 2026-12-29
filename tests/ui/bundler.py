@@ -4,8 +4,8 @@ import json
 import shutil
 import uuid
 
-from .apps import FIXTURES, mod
-from .driver import ROOT, equals, stays, until
+from .apps import FIXTURES, MENU, mod
+from .driver import ROOT, equals, runtime, stays, until, user32
 from .scenario import scenario
 
 HEADER, TRAY = FIXTURES / "header-lifecycle.wh.cpp", FIXTURES / "tray-menu.wh.cpp"
@@ -140,3 +140,64 @@ def relative_output(run):
     window.restore()
     equals("the output folder", lambda: output.value, "")
     equals("the status", lambda: bundler.find("Text", id="Status").name, "Choose an output folder")
+
+
+def named(bundler):
+    """The project's modules, by file name."""
+    return [module["source"].replace("/", "\\").rsplit("\\", 1)[-1] for module in bundler.project()["modules"]]
+
+
+def add(bundler, *files):
+    """Choose files with Add mods…, in the empty window or in the sidebar."""
+    empty = bundler.find("Button", id="AddMods")
+    empty.press_and_go_on() if empty.exists else bundler.find("ListItem", "Add mods…").click()
+    bundler.pick(" ".join(f'"{file}"' for file in files))
+    bundler.window.front()
+
+
+@scenario()
+def add_mods(run):
+    """Add mods… takes several files, and says which ones it can't add."""
+    folder = run.folder / "add"
+    folder.mkdir()
+    one, two, three = (mod(folder, name.lower(), name) for name in ("One", "Two", "Three"))
+    text = folder / "notes.txt"
+    text.write_text("Not a mod.", encoding="utf-8")
+    bundler = run.bundler(run.project("Add"))
+    title = lambda: bundler.find("Text", id="PageTitle").name
+
+    bundler.find("Button", id="AddMods").press_and_go_on()
+    picker = bundler.wait_for_picker()
+    user32.PostMessageW(picker, 0x111, 2, 0)  # Cancel
+    until("a closed file picker", lambda: not runtime.windows(bundler.process.pid, "#32770"))
+    stays("nothing is added", lambda: not bundler.project()["modules"])
+
+    add(bundler, one, two)
+    equals("the modules", lambda: sorted(named(bundler)), [one.name, two.name])
+    last = bundler.project()["modules"][-1]["id"].title()
+    equals("the page", title, last)
+
+    add(bundler, text, three)
+    bundler.window.shows("notes.txt isn't a .wh.cpp file.")
+    equals("the modules", lambda: sorted(named(bundler)), [one.name, three.name, two.name])
+    equals("the page", title, "Three")
+
+    # The same mod from another folder, and the very same file.
+    other = folder / "other"
+    other.mkdir()
+    shutil.copy(one, other)
+    before = bundler.project()["modules"]
+    add(bundler, other / one.name)
+    bundler.window.shows("One is already in this app.")
+    bundler.find("Button", "Close", inside=bundler.find(id="Notice")).press()
+    until("no notice", lambda: not any("already" in shown for shown in bundler.window.texts()))
+    add(bundler, two)
+    bundler.window.shows("Two is already in this app.")
+    assert bundler.project()["modules"] == before
+
+    # A file that was moved gets its new path, and keeps its place.
+    one.unlink()
+    add(bundler, other / one.name)
+    equals("the source of One", lambda: {module["id"]: module["source"] for module in bundler.project()["modules"]}, {module["id"]: module["source"] for module in before} | {"one": str(other / one.name)})
+    bundler.go("One")
+    bundler.window.shows("This module has no settings.")
