@@ -115,6 +115,7 @@ struct TrayHost {
     ULONGLONG symbols_since = 0; // When modules began to load symbols.
     bool show_progress = false, progress_shown = false, watching_symbols = false;
     EVT_HANDLE crashes = nullptr;
+    decltype(&EvtClose) close_event = nullptr;
     const std::string shown_icon = tray.value("icon", "always");
     bool waiting_for_icon = false;
     bool started_quietly = tray_only; // Or something of the app has been seen since it started.
@@ -127,7 +128,7 @@ struct TrayHost {
     static constexpr UINT_PTR icon_timer = 0x10000, symbols_timer = 0x10001, unload_timer = 0x10002, report_timer = 0x10003;
 
     ~TrayHost() {
-        if (crashes) EvtClose(crashes);
+        if (crashes) close_event(crashes);
         engine.reset();
         if (settings_wait) UnregisterWaitEx(settings_wait, INVALID_HANDLE_VALUE);
         for (auto& module : modules) if (module.wait) UnregisterWaitEx(module.wait, INVALID_HANDLE_VALUE);
@@ -357,7 +358,12 @@ struct TrayHost {
 
     // Windhawk's crash monitor watches the same event: an application error in explorer.exe.
     void watch_explorer() {
-        crashes = EvtSubscribe(nullptr, nullptr, L"Application",
+        // Linked, Windows would look for this DLL beside the app's program first.
+        const auto library = LoadLibraryExW(L"wevtapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        const auto subscribe = reinterpret_cast<decltype(&EvtSubscribe)>(GetProcAddress(library, "EvtSubscribe"));
+        close_event = reinterpret_cast<decltype(&EvtClose)>(GetProcAddress(library, "EvtClose"));
+        if (!subscribe || !close_event) return;
+        crashes = subscribe(nullptr, nullptr, L"Application",
             L"*[System[Level=2 and EventID=1000] and EventData[Data='explorer.exe' or Data='Explorer.EXE' or Data='Explorer.exe']]",
             nullptr, this, [](EVT_SUBSCRIBE_NOTIFY_ACTION action, PVOID data, EVT_HANDLE) -> DWORD {
                 if (action == EvtSubscribeActionDeliver) PostMessageW(static_cast<TrayHost*>(data)->window, explorer_crashed_message, 0, 0);

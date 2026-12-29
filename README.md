@@ -17,7 +17,7 @@ After [building Windstrap](#build-windstrap-from-source), open **Windstrap.exe**
 
 Select a module in the sidebar to rename it, change its icon, or preview its settings. Icons can be `.svg`, `.png`, or `.ico` files, and modules can also use the built-in Fluent icons. **Home page background** puts an image, or the wallpaper of whoever uses the app, behind the top of the Home page. An app with a single entry has no Home page.
 
-**Require administrator privileges** elevates the app and everything it runs. Leave it off unless a mod needs it, as mods for system processes such as `dwm.exe` do.
+**Require administrator privileges** elevates the app and everything it runs. Leave it off unless a mod needs it, as mods for system processes such as `dwm.exe` do. Any program that can change the app's folder then decides what runs as administrator.
 
 ### Projects
 
@@ -59,7 +59,7 @@ Run the `.exe` in the output folder and keep the `app` folder beside it. The app
 - Modules with many groups of settings show each group on its own page, with a search box for all of them.
 - **Visual** and **Text**, on each module's page, switch between the settings form and the same settings as YAML.
 - **Advanced**, on each module's page, follows the Advanced tab in Windhawk: debug logging, mod settings as JSON, and, for mods that load into other programs, custom process inclusion and exclusion lists. It can also restart the module.
-- **Startup**, at the bottom of the sidebar, starts the app in the tray when you sign in. **Administrator** lets modules reach programs that run as administrator, without a prompt each time. It's a task in Task Scheduler, so turn it off before you delete the app, and turn it on again if you move or rename the app.
+- **Startup**, at the bottom of the sidebar, starts the app in the tray when you sign in. **Administrator** lets modules reach programs that run as administrator, without a prompt each time, but so can any program that changes the app's folder. In a folder such as `C:\Tools`, other accounts on the PC can change it too. It's a task in Task Scheduler, so turn it off before you delete the app, and turn it on again if you move or rename the app.
 - **Start in tray**, above it, is on by default. Turn it off to open the app's window as well when it starts with Windows. In an app without an icon of its own, it's called **Start hidden**.
 - Closing the window leaves the modules running. **Quit** is at the bottom of the sidebar and in the tray menu.
 - In a single-module app, these are under **Advanced**, as **Start in tray**, **Run at startup**, and **Quit**.

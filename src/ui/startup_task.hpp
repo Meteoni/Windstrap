@@ -2,6 +2,7 @@
 #pragma once
 #include "ui.hpp"
 #include <comdef.h>
+#include <shlobj.h>
 #include <taskschd.h>
 
 namespace kit::ui {
@@ -33,11 +34,14 @@ class StartupTask {
     // Only an administrator can change a task that runs as administrator, so let Windows ask.
     void change_as_administrator(const std::wstring& arguments, HWND owner) const {
         const auto line = arguments + L" /tn \"" + name + L"\" /f";
+        wchar_t system[MAX_PATH]{};
+        GetSystemDirectoryW(system, ARRAYSIZE(system));
+        const auto program = fs::path(system) / L"schtasks.exe";
         SHELLEXECUTEINFOW run{sizeof(run)};
         run.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
         run.hwnd = owner;
         run.lpVerb = L"runas";
-        run.lpFile = L"schtasks.exe";
+        run.lpFile = program.c_str();
         run.lpParameters = line.c_str();
         run.nShow = SW_HIDE;
         check_bool(ShellExecuteExW(&run));
@@ -57,6 +61,13 @@ public:
     StartupTask(const fs::path& program, const fs::path& state)
         : name(L"\\Windstrap\\" + program.stem().wstring() + L" for " + variable(L"USERNAME")),
           command(L"<Command>" + escape(program.wstring()) + L"</Command>"), file(state / L"startup-task.xml") {}
+
+    // Whether the user is an administrator, even if this process doesn't run as one. For others, a task can't do more than they can.
+    static bool for_administrator() {
+        TOKEN_ELEVATION_TYPE type{};
+        DWORD size = 0;
+        return IsUserAnAdmin() || (GetTokenInformation(GetCurrentProcessToken(), TokenElevationType, &type, sizeof(type), &size) && type == TokenElevationTypeLimited);
+    }
 
     // How the task starts this copy of the app.
     Startup current() const {
@@ -91,11 +102,18 @@ public:
             check_hresult(result);
             return;
         }
-        try { write_file(file, utf8(xml)); }
-        catch (const std::exception& error) { throw hresult_error(E_FAIL, hstring(wide(error.what()))); }
+        const auto contents = utf8(xml);
         std::error_code ignored;
-        try { change_as_administrator(L"/create /xml \"" + file.wstring() + L"\"", owner); }
-        catch (...) {
+        try {
+            write_file(file, contents);
+            // Keep other programs from changing the file while Windows asks. One may have done so just now.
+            const Handle locked(CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr));
+            if (locked.get() == INVALID_HANDLE_VALUE || read_file(file) != contents) throw std::runtime_error("Another program is using " + utf8(file.wstring()));
+            change_as_administrator(L"/create /xml \"" + file.wstring() + L"\"", owner);
+        } catch (const std::exception& error) {
+            fs::remove(file, ignored);
+            throw hresult_error(E_FAIL, hstring(wide(error.what())));
+        } catch (...) {
             fs::remove(file, ignored);
             throw;
         }

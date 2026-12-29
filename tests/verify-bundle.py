@@ -99,6 +99,7 @@ def verify_variants(kit, artifacts, sample_file, output_name):
             assert ctypes.windll.shell32.ExtractIconExW(str(program), -1, None, None, 0) == 1, f"{program} has no icon"
         assert {entry.name for entry in app.iterdir()} == {"engine", "licenses", "modules", "resources", "runtime", "ui"}
         assert not (bundle / "Microsoft.UI.Xaml.dll").exists()
+        assert b"wevtapi.dll" not in (bundle / f'{project["name"]}.exe').read_bytes().lower(), "Windows would look for it beside the app first"
         assert not (bundle / "windhawk").exists()
         assert catalog["tray"]["items"][1]["module"] == project["tray"]["items"][1]["module"]
         assert catalog["administrator"] == admin

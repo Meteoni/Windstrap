@@ -829,7 +829,12 @@ struct SettingsWindow {
         named<Control>(view, L"ShowLog").IsEnabled(exists);
         if (log_button) log_button.IsEnabled(exists);
     }
-    void show_log() { ShellExecuteW(handle, L"open", log_file(state).c_str(), nullptr, nullptr, SW_SHOWNORMAL); }
+    // Through Explorer, so that the text editor doesn't run as administrator when the app does.
+    void show_log() {
+        wchar_t windows[MAX_PATH]{};
+        GetWindowsDirectoryW(windows, ARRAYSIZE(windows));
+        ShellExecuteW(handle, nullptr, (fs::path(windows) / L"explorer.exe").c_str(), quote(log_file(state).wstring()).c_str(), nullptr, SW_SHOWNORMAL);
+    }
     // Whether Settings stays closed when the app starts with Windows. The host reads this.
     bool start_in_tray() const { return window_layout.flag("startInTray", true); }
     void set_start_in_tray(bool on) {
@@ -2076,7 +2081,9 @@ void SettingsWindow::render_home(StackPanel panel) {
 std::vector<SettingsWindow::StartupMode> SettingsWindow::startup_modes() const {
     // Windows always runs an app that requires administrator privileges as administrator.
     if (catalog.value("administrator", false)) return {{Startup::off, L"Off"}, {Startup::administrator, L"On"}};
-    return {{Startup::off, L"Off"}, {Startup::normal, L"Normal"}, {Startup::administrator, L"Administrator"}};
+    std::vector<StartupMode> modes{{Startup::off, L"Off"}, {Startup::normal, L"Normal"}};
+    if (StartupTask::for_administrator() || startup_task().current() == Startup::administrator) modes.push_back({Startup::administrator, L"Administrator"});
+    return modes;
 }
 
 // The index of the current choice.

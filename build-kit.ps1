@@ -164,7 +164,7 @@ if ($Target -in 'All','Runtime') {
         "-Wl,--out-implib,$build/native/ModHost/ModHost.lib",'-o',"$app/runtime/ModHost.dll"))
     Invoke-Checked $clang ($flags + @('-municode','-mwindows','-s',"$root/src/runtime/mod-host.cpp","$build/native/ModHost/ModHost.lib",'-o',"$app/runtime/ModHost.exe"))
     Copy-Item -LiteralPath "$root/src/runtime/mod-host.manifest" -Destination "$app/runtime/ModHost.exe.manifest" -Force
-    Invoke-Checked $clang ($flags + @('-municode','-mwindows','-s',"$root/src/runtime/start-bundle.cpp",'-lshell32','-lwevtapi','-o',"$support/StartBundle.exe"))
+    Invoke-Checked $clang ($flags + @('-municode','-mwindows','-s',"$root/src/runtime/start-bundle.cpp",'-lshell32','-o',"$support/StartBundle.exe"))
     Copy-Item -LiteralPath "$root/src/ui/kit.ico" -Destination "$support/default.ico" -Force
 
     Invoke-Checked $clang ($flags + @('-municode',"$root/src/cli.cpp","$root/src/authoring.cpp",'-lbcrypt','-lole32','-o',"$app/Bundle.exe"))
