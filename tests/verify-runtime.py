@@ -268,10 +268,9 @@ def verify_tray(app):
 def verify_tool_mods(app):
     """The engine loads tool mods into their own processes, whichever way they are written."""
     until("legacy tool mod", lambda: "asked=42 count=7 text=[ kept ] bytes=1,171,255 file=1 library=1" in app.log("legacy-tool"))
-    assert not (app.data / "legacy-tool" / "storage.json").exists()
     app.apply("legacy-tool", Answer=9)
     until("legacy settings", lambda: "answer=9" in app.log("legacy-tool"))
-    passed("an older tool mod hooked a function, used a DLL that it brings, and kept what it had stored")
+    passed("an older tool mod hooked a function, used a DLL that it brings, and read what was stored")
 
     header = "header-lifecycle"
     until("entry point", lambda: "entry thread" in app.log(header))
@@ -404,7 +403,6 @@ def verify_log(app):
     """All modules write to one log, wherever they run, and it doesn't grow forever."""
     module = "injected-probe"
     log, previous = app.data / "log.txt", app.data / "log-previous.txt"
-    assert not (app.data / "header-lifecycle" / "worker.log").exists(), "Logs of earlier versions must go"
     app.apply(module, Answer=61)
     until("message from another program", lambda: app.log(module).count("changed 61") == 1)
     assert all(app.ask(LOGGING, f"{name} off") == 1 for name in (module, "hybrid-probe"))
@@ -1292,7 +1290,7 @@ def main():
         "modules": [{"source": str(fixtures / f"{name}.wh.cpp")} for name in ("tray-menu", "injected-probe", "header-lifecycle", "legacy-tool", "hybrid-probe")],
         "groups": [{"id": "group:probes", "name": "Combined probes", "description": "Two modules shown as one.",
                     "modules": ["tray-menu", "injected-probe"]}],
-        "tray": {"leftClick": "settings", "rightClick": "menu", "settingsIn": "tray-menu", "settingsLabel": "App settings",
+        "tray": {"leftClick": "settings", "rightClick": "menu", "icon": "fallback", "menus": {"tray-menu": [{"action": "settings", "label": "App settings"}]},
                  "items": [{"action": "settings"}, {"action": "toggle", "module": "group:probes"}, {"action": "quit"}]},
     }
     two_apps = concurrent.futures.ThreadPoolExecutor().submit(verify_two_apps, kit, artifacts)
@@ -1305,12 +1303,11 @@ def main():
     for module in kinds:
         (bundle / "data" / module).mkdir(parents=True)
         pipeline.write_json(bundle / "data" / module / "preferences.json", {"logging": "mod"})
-    # What a tool mod stored before the engine ran it.
-    earlier = bundle / "data" / "legacy-tool"
-    pipeline.write_json(earlier / "storage.json", {"count": 7, "text": " kept ", "bytes": [1, 171, 255]})
-    (earlier / "files").mkdir()
-    (bundle / "data/header-lifecycle/worker.log").write_text("old")
-    (earlier / "files" / "note.txt").write_text("kept")
+    # What a tool mod stored under an earlier build of the app.
+    writable = bundle / "data/engine/ModsWritable"
+    (writable / "mod-storage/legacy-tool").mkdir(parents=True)
+    (writable / "legacy-tool.ini").write_text('[LocalStorage]\ncount=7\ntext=" kept "\nbytes=01ABFF\n', encoding="utf-16")
+    (writable / "mod-storage/legacy-tool/note.txt").write_text("kept")
 
     output = artifacts / "probe.txt"
     executable = artifacts / "windstrap-probe-target.exe"

@@ -5,6 +5,7 @@ import concurrent.futures
 import ctypes
 import hashlib
 import json
+import os
 import pathlib
 import struct
 import subprocess
@@ -28,11 +29,11 @@ def write_json(path, value):
     temp.replace(path)
 
 
-def build(kit, artifacts, project, expected_failure=None):
+def build(kit, artifacts, project, expected_failure=None, **environment):
     project_file = artifacts / "test-project.json"
     write_json(project_file, project)
     process = subprocess.run(
-        [kit / "app" / "Bundle.exe", project_file], capture_output=True, encoding="utf-8", errors="replace"
+        [kit / "app" / "Bundle.exe", project_file], capture_output=True, encoding="utf-8", errors="replace", env=os.environ | environment
     )
     print(process.stdout, end="")
     if expected_failure:
@@ -135,14 +136,6 @@ def verify_combined(kit, artifacts):
     exported = digest(bundle.with_name("combined Windhawk") / "x64" / "tray-menu.dll")
     assert exported == modules["tray-menu"]["exportDllSha256"] != modules["tray-menu"]["dllSha256"]
 
-    # Projects from before the menus of modules could hold more than Settings.
-    earlier = {key: value for key, value in project["tray"].items() if key not in ("icon", "menus")}
-    earlier |= {"settingsIn": "tray-menu", "settingsLabel": "Demo settings", "settingsAt": "top"}
-    build(kit, artifacts, {**project, "tray": earlier})
-    tray = json.loads(catalog_file.read_text(encoding="utf-8"))["tray"]
-    assert tray["menus"] == {"tray-menu": [{"action": "settings", "label": "Demo settings", "at": "top"}]}
-    assert tray["icon"] == "fallback" and "settingsIn" not in tray
-
     group = project["groups"][0]
     build(kit, artifacts, {**project, "groups": [{**group, "name": ""}], "backdrop": "missing.png"})
     catalog = json.loads(catalog_file.read_text(encoding="utf-8"))
@@ -159,7 +152,8 @@ def verify_combined(kit, artifacts):
         struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data)) for kind, data in chunks))
     with_icon = [{**project["modules"][0], "icon": str(module_icon)}, *project["modules"][1:]]
     before = digest(bundle / f'{project["name"]}.exe')
-    build(kit, artifacts, {**separate, "backdrop": str(picture), "icon": str(red), "modules": with_icon})
+    # A project can't name the program that compiles it.
+    build(kit, artifacts, {**separate, "backdrop": str(picture), "icon": str(red), "modules": with_icon, "compiler": sys.executable})
     catalog = json.loads(catalog_file.read_text(encoding="utf-8"))
     assert (bundle / "app" / catalog["backdrop"]).read_bytes() == picture.read_bytes()
     assert (bundle / "app" / catalog["modules"][0]["icon"]).read_bytes() == module_icon.read_bytes()
@@ -185,10 +179,11 @@ def verify_combined(kit, artifacts):
         ({"output": str(artifacts)}, "This folder already has other files"),
         ({"output": str(artifacts / "long".ljust(220 - len(str(artifacts)), "-"))}, "with a shorter path"),
         ({"output": str(artifacts / "100% mine" / "app")}, "with % in its name"),
-        ({"compiler": str(artifacts)}, "compiler was not found"),
-        ({"compiler": str(pathlib.Path(sys.executable))}, "compiler was not found"),
     ):
         build(kit, artifacts, {**project, **change}, expected)
+        assert digest(catalog_file) == published
+    for compiler in (artifacts, sys.executable):
+        build(kit, artifacts, project, "compiler was not found", WINDSTRAP_COMPILER=str(compiler))
         assert digest(catalog_file) == published
     print("Combined modules, Settings in a module's tray menu, and the Windhawk build of an API user passed")
 

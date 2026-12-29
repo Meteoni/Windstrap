@@ -145,30 +145,6 @@ public:
         }
         return target;
     }
-    // Hand what a tool mod stored under an earlier version of Windstrap to the engine, which keeps its own copy.
-    void adopt_storage(const std::string& id, const fs::path& directory) const {
-        const auto earlier = directory / L"storage.json", files = directory / L"files";
-        const auto storage = data / L"ModsWritable" / (wide(id) + L".ini"), folder = data / L"ModsWritable/mod-storage" / wide(id);
-        if (fs::exists(files) && !fs::exists(folder)) {
-            fs::create_directories(folder.parent_path());
-            fs::rename(files, folder);
-        }
-        if (!fs::exists(earlier)) return;
-        if (!fs::exists(storage)) {
-            IniSection values{L"LocalStorage", {}};
-            const auto stored = load_json(earlier);
-            for (const auto& [key, value] : stored.items()) {
-                std::wstring text;
-                if (value.is_array()) for (int byte : value) (text += L"0123456789ABCDEF"[byte >> 4]) += L"0123456789ABCDEF"[byte & 15];
-                else text = wide(value.is_string() ? value.get<std::string>() : value.dump());
-                // The engine refuses to store these too.
-                if (key.find_first_of("=\r\n") == key.npos && text.find_first_of(L"\r\n") == text.npos) values.second.emplace_back(wide(key), text);
-            }
-            fs::create_directories(storage.parent_path());
-            write_ini(storage, {values});
-        }
-        fs::remove(earlier);
-    }
     // Remove modules and builds that this version of the app no longer contains.
     void clean(const std::set<std::wstring>& current) const {
         std::error_code ignored;

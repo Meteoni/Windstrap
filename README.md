@@ -87,7 +87,7 @@ A project is a JSON file, and the command-line bundler builds the same files. Th
 ```
 
 - Paths are relative to the project file unless absolute.
-- `compiler` in the project or the `WINDSTRAP_COMPILER` environment variable selects the compiler, as a Windhawk folder or a path to `clang++.exe`.
+- The `WINDSTRAP_COMPILER` environment variable selects the compiler, as a Windhawk folder or a path to `clang++.exe`. It counts before the one chosen in Windstrap.
 - `administrator`, `arm64`, and `exportWindhawk` match the options on the **App** page. `backdrop` is `wallpaper` or the path to a `.jpg` or `.png`. **Export Windhawk files** writes the matching source and DLLs to a separate folder for use in Windhawk, with a subfolder for each architecture.
 - `settingsLayout`, on a module or a combined module, is `single` for one page of settings or `pages` for a page per group. Without it, an entry with at least three groups and more than 20 settings gets separate pages.
 - `groups` combines modules, `tray.menus` lists items to add to the tray menu of a module by its ID, at the bottom unless an item's `at` is `top`, and `tray.icon` is `always`, `fallback`, or `never`. See [combined-demo.json](examples/combined-demo.json).

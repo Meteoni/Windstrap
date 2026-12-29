@@ -14,7 +14,7 @@ int wmain(int argc, wchar_t** argv) {
             return 2;
         }
         auto project = kit::fs::absolute(argv[1]);
-        kit::bundle(kit::load_json(project), project.parent_path(), root,
+        kit::bundle(kit::load_json(project), project.parent_path(), root, kit::default_compiler(root.parent_path() / L"data"),
             [](auto progress) { std::cout << kit::utf8(progress) << '\n'; });
         return 0;
     } catch (const kit::ModuleBuildError& error) {

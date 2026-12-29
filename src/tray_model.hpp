@@ -10,33 +10,13 @@ inline std::vector<Json*> tray_menus(Json& tray) {
     return lists;
 }
 
-// Earlier projects could only add Settings, to one module, and that also hid the app's icon.
-inline void migrate_tray(Json& tray) {
-    if (auto id = tray.value("settingsIn", ""); !id.empty()) {
-        Json item{{"action", "settings"}};
-        if (auto label = tray.value("settingsLabel", ""); !label.empty()) item["label"] = label;
-        if (tray.value("settingsAt", "") == "top") item["at"] = "top";
-        tray["icon"] = "fallback";
-        tray["menus"][id] = Json::array({item});
-    }
-    for (auto key : {"settingsIn", "settingsLabel", "settingsAt"}) tray.erase(key);
-}
-
-// Populate the default menu for new projects and migrate the old per-module restart labels.
+// Check the tray menu, and make the default one for a project without it.
 inline Json tray_definition(const Json& project, const Json& modules) {
     if (!project.contains("tray")) {
-        auto items = Json::array({{{"action", "settings"}}});
-        for (const auto& module : modules) {
-            if (auto label = module.value("restartLabel", ""); !label.empty()) {
-                items.push_back({{"action", "restart"}, {"module", module.at("id")}, {"label", label}});
-            }
-        }
-        items.push_back({{"action", "separator"}});
-        items.push_back({{"action", "quit"}});
-        return {{"leftClick", "settings"}, {"rightClick", "menu"}, {"items", std::move(items)}};
+        return {{"leftClick", "settings"}, {"rightClick", "menu"},
+            {"items", Json::array({{{"action", "settings"}}, {{"action", "separator"}}, {{"action", "quit"}}})}};
     }
     auto tray = project.at("tray");
-    migrate_tray(tray);
     for (auto button : {"leftClick", "rightClick"}) {
         auto action = tray.at(button).get<std::string>();
         if (action != "settings" && action != "menu" && action != "none") {

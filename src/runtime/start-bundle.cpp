@@ -201,8 +201,6 @@ struct TrayHost {
             module.host = window;
             module.index = modules.size() - 1;
             fs::create_directories(module.state);
-            std::error_code ignored;
-            fs::remove(module.state / L"worker.log", ignored); // Earlier versions kept a log for each module, which only grew.
             module.read_preferences();
             module.enabled = module.preferences.value("enabled", Json()) != false;
             const auto path = module.state / L"settings.json";
@@ -226,8 +224,6 @@ struct TrayHost {
             module.own_menu = definition.value("trayMenu", false) && (shown_icon != "always" || !added_items(module).empty());
             if (engine) install(module, definition);
             engine_files.merge(std::set(module.target.files));
-            if (engine && module.own_process) try { engine->adopt_storage(module.id, module.state); }
-            catch (const std::exception& failure) { module.log_error(failure.what()); } // The mod starts without its earlier data.
         }
         groups = catalog.value("groups", Json::array());
         catalog = Json();

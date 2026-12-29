@@ -296,7 +296,7 @@ struct BundlerWindow {
         auto compiler_path = named<TextBox>(view, L"CompilerPath");
         compiler_path.TextChanged([this](auto&&, auto&&) { show_compiler_feedback(); refresh_footer(); });
         compiler_path.KeyDown([this, compiler_path](auto&&, Input::KeyRoutedEventArgs const& event) {
-            if (event.Key() != Windows::System::VirtualKey::Enter || compiler_check) return;
+            if (event.Key() != Windows::System::VirtualKey::Enter || compiler_check || compiler_from_environment()) return;
             event.Handled(true);
             auto path = std::wstring(compiler_path.Text());
             auto first = path.find_first_not_of(L" \t\"");
@@ -334,12 +334,9 @@ struct BundlerWindow {
     void open_project(const fs::path& path) {
         auto loaded = load_json(path, new_project());
         for (const auto& module : loaded.at("modules")) module.at("source").get_ref<const std::string&>();
-        auto stored = loaded;
-        if (loaded.contains("tray")) migrate_tray(loaded["tray"]);
         try { recover_output(loaded, path.parent_path()); } catch (const std::exception&) {} // Bundling reports what is wrong.
         clear_notice();
-        project = std::move(loaded);
-        saved_project = std::move(stored);
+        project = saved_project = std::move(loaded);
         project_path = path;
         parsed_sources.assign(project.at("modules").size(), Json::object());
         for (size_t index = 0; index < parsed_sources.size(); ++index) read_source(index);
@@ -407,7 +404,7 @@ struct BundlerWindow {
         check_output();
         if (compiler_missing) try {
             if (const auto chosen = compiler_in(chosen_compiler); compiler_problem(chosen).empty()) choose_compiler(chosen);
-            else if (const auto found = compiler_for_project(project, project_path.parent_path(), data); compiler_problem(found).empty()) check_compiler(found);
+            else if (const auto found = default_compiler(data); compiler_problem(found).empty()) check_compiler(found);
         } catch (const std::exception&) {}
         if (changed || missing_icons() != lost_icons) render();
         else refresh_footer();
@@ -479,7 +476,7 @@ struct BundlerWindow {
                 const auto path = entry.value(key, "");
                 if (!path.empty() && path != "wallpaper") entry[key] = saved_path((project_path.parent_path() / wide(path)).lexically_normal(), data);
             };
-            for (auto key : {"icon", "backdrop", "compiler", "sdk"}) move_path(copy, key);
+            for (auto key : {"icon", "backdrop"}) move_path(copy, key);
             for (auto& module : copy["modules"]) for (auto key : {"source", "icon"}) move_path(module, key);
             if (copy.contains("groups")) for (auto& group : copy["groups"]) move_path(group, "icon");
             create_project(copy);
@@ -932,7 +929,7 @@ struct BundlerWindow {
     }
 
     void compiler_feedback(std::wstring_view message, bool error = false) {
-        compiler_message = message;
+        compiler_message = compiler_from_environment() ? L"Set by WINDSTRAP_COMPILER." + (message.empty() ? L"" : L" " + std::wstring(message)) : std::wstring(message);
         compiler_failed = error;
         show_compiler_feedback();
     }
@@ -957,34 +954,23 @@ struct BundlerWindow {
         return L"Windstrap was tested with Clang " + tested + L". This is " + std::wstring(version.substr(start, version.find(L' ', start) - start)) + L".";
     }
 
-    // A project or the environment can name the compiler. Otherwise the last choice counts, and then what is installed.
-    bool compiler_from_environment() const {
-        return !project.contains("compiler") && !project.contains("sdk") && GetEnvironmentVariableW(L"WINDSTRAP_COMPILER", nullptr, 0);
-    }
+    // The environment can name the compiler. Otherwise the last choice counts, and then what is installed.
+    static bool compiler_from_environment() { return GetEnvironmentVariableW(L"WINDSTRAP_COMPILER", nullptr, 0); }
     void find_compiler() {
-        try { check_compiler(compiler_for_project(project, project_path.parent_path(), data)); }
+        try { check_compiler(default_compiler(data)); }
         catch (const std::exception& error) { compiler_feedback(wide(error.what()), true); }
     }
     void choose_compiler(const fs::path& candidate) {
         chosen_compiler = candidate;
         if (compiler_problem(candidate).empty()) try {
-            const bool environment = compiler_from_environment();
-            project.erase("compiler");
-            project.erase("sdk");
-            // The environment would override the remembered compiler, so keep the choice in the project then.
-            if (environment) project["compiler"] = saved_path(candidate, project_path.parent_path());
-            else save_json(data / L"compiler.json", {{"compiler", saved_path(candidate, data)}});
-            save_project();
+            save_json(data / L"compiler.json", {{"compiler", saved_path(candidate, data)}});
         } catch (const std::exception& error) { notice(L"Could not save your changes. " + wide(error.what())); }
         check_compiler(candidate);
     }
     void reset_compiler() {
         chosen_compiler.clear();
-        project.erase("compiler");
-        project.erase("sdk");
         std::error_code ignored;
         fs::remove(data / L"compiler.json", ignored);
-        save_project();
         find_compiler();
     }
 
@@ -996,12 +982,13 @@ struct BundlerWindow {
         compiler_missing = !problem.empty();
         named<UIElement>(view, L"GetWindhawk").Visibility(compiler_missing ? Visibility::Visible : Visibility::Collapsed);
         std::error_code ignored;
-        named<Button>(view, L"ResetCompiler").IsEnabled(!chosen_compiler.empty() || project.contains("compiler") || project.contains("sdk")
-            || fs::exists(data / L"compiler.json", ignored));
+        const bool fixed = compiler_from_environment();
+        named<Button>(view, L"SelectCompiler").IsEnabled(!fixed);
+        named<Button>(view, L"ResetCompiler").IsEnabled(!fixed && (!chosen_compiler.empty() || fs::exists(data / L"compiler.json", ignored)));
         shown_compiler = candidate.wstring();
         auto input = named<TextBox>(view, L"CompilerPath");
         input.Text(shown_compiler);
-        input.IsReadOnly(!compiler_missing);
+        input.IsReadOnly(fixed || !compiler_missing);
         compiler_feedback(problem, compiler_missing);
         if (compiler_missing) return refresh_footer();
         std::shared_ptr<void> check(CreateEventW(nullptr, TRUE, FALSE, nullptr), CloseHandleDeleter());
@@ -1015,12 +1002,10 @@ struct BundlerWindow {
                 if (compiler_check != check) return;
                 compiler_check.reset();
                 if (error.empty()) compiler = candidate;
-                auto message = error.empty() ? compiler_note(candidate, version) : error;
-                if (error.empty() && compiler_from_environment()) message = L"Set by WINDSTRAP_COMPILER." + (message.empty() ? L"" : L" " + message);
-                compiler_feedback(message, !error.empty());
+                compiler_feedback(error.empty() ? compiler_note(candidate, version) : error, !error.empty());
                 auto input = named<TextBox>(view, L"CompilerPath");
                 ToolTipService::SetToolTip(input, box_value(error.empty() ? candidate.wstring() + L"\n" + version : candidate.wstring()));
-                input.IsReadOnly(false);
+                input.IsReadOnly(compiler_from_environment());
                 refresh_footer();
             });
         }).detach();
@@ -1728,7 +1713,7 @@ struct BundlerWindow {
             const auto id = module_id(index);
             if (id.empty()) continue;
             const auto& module = project["modules"][index];
-            modules.push_back({{"id", id}, {"restartLabel", module.value("restartLabel", "")}});
+            modules.push_back(Json{{"id", id}});
             targets.emplace_back(id, wide(module_name(index)));
             const auto traits = parsed_sources[index].value("traits", Json::object());
             // Keep an icon whose menu has added items, so they can be taken out of it whatever became of the mod.
@@ -1786,15 +1771,14 @@ struct BundlerWindow {
         render();
         auto dispatcher = window.DispatcherQueue();
         auto settings = project;
-        settings["compiler"] = utf8(compiler.wstring());
         auto output = fs::absolute(project_path.parent_path() / wide(settings.at("output").get<std::string>())).lexically_normal();
-        std::thread([this, dispatcher, settings = std::move(settings), output, quit_app, cancel = build_cancel] {
+        std::thread([this, dispatcher, settings = std::move(settings), compiler = compiler, output, quit_app, cancel = build_cancel] {
             std::wstring error;
             fs::path failed, log;
             bool canceled = false, running = false;
             try {
                 if (quit_app) quit_output(settings, project_path.parent_path(), cancel.get());
-                bundle(settings, project_path.parent_path(), root, [&](std::wstring_view message) {
+                bundle(settings, project_path.parent_path(), root, compiler, [&](std::wstring_view message) {
                     dispatcher.TryEnqueue([this, cancel, message = std::wstring(message)] {
                         if (!busy || WaitForSingleObject(cancel.get(), 0) == WAIT_OBJECT_0) return;
                         progress = message;

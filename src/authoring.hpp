@@ -10,8 +10,8 @@ inline constexpr const char* upstream_commit = "1b0004cf9099d13b8020672d6130d480
 inline constexpr auto tested_compiler = "20.1.3";
 // The clang++.exe in a Windhawk folder, a compiler folder, or its bin folder. Other paths are returned as they are.
 fs::path compiler_in(const fs::path& path);
-// The compiler to use. Without one, this is a Windhawk folder that lacks it, or nothing.
-fs::path compiler_for_project(const Json& project, const fs::path& project_directory, const fs::path& data_directory);
+// The compiler that WINDSTRAP_COMPILER names, the last choice, or what is installed. Without one, this is a Windhawk folder that lacks it, or nothing.
+fs::path default_compiler(const fs::path& data_directory);
 // Why a path can't be a compiler, or nothing if it can.
 std::string compiler_problem(const fs::path& compiler);
 std::string compiler_version(const fs::path& compiler, const fs::path& support, const fs::path& diagnostics = {}, HANDLE cancel = nullptr);
@@ -43,6 +43,6 @@ void recover_output(const Json& project, const fs::path& project_directory);
 void quit_output(const Json& project, const fs::path& project_directory, HANDLE cancel);
 
 // Setting the cancel event stops the build, unless it is already publishing.
-void bundle(const Json& project, const fs::path& project_directory, const fs::path& kit_directory,
+void bundle(const Json& project, const fs::path& project_directory, const fs::path& kit_directory, const fs::path& compiler,
     const std::function<void(std::wstring_view)>& progress, HANDLE cancel = nullptr);
 }  // namespace kit

@@ -24,7 +24,7 @@ static Question original;
 __attribute__((noinline)) static int Ask() { volatile int answer = 1; return answer; }
 static int Hooked() { return original() + 41; }
 
-// What an earlier version of the app stored, and whether function hooks work.
+// What an earlier build of the app stored, and whether function hooks work.
 static DWORD WINAPI Report(LPVOID) {
     Sleep(300);
     WCHAR text[32] = L"", path[MAX_PATH] = L"";

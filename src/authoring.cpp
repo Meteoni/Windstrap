@@ -57,13 +57,7 @@ static std::vector<fs::path> windhawk_folders() {
     return folders;
 }
 
-fs::path kit::compiler_for_project(const Json& project, const fs::path& project_directory, const fs::path& data_directory) {
-    if (const auto path = project.value("compiler", ""); !path.empty()) {
-        return compiler_in(fs::absolute(project_directory / wide(path)).lexically_normal());
-    }
-    if (const auto legacy = project.value("sdk", ""); !legacy.empty()) {
-        return fs::absolute(project_directory / wide(legacy) / L"Compiler/bin/clang++.exe").lexically_normal();
-    }
+fs::path kit::default_compiler(const fs::path& data_directory) {
     wchar_t path[32768];
     DWORD length = GetEnvironmentVariableW(L"WINDSTRAP_COMPILER", path, ARRAYSIZE(path));
     if (length && length < ARRAYSIZE(path)) return compiler_in(fs::absolute(path));
@@ -490,10 +484,8 @@ static Json previous_build(const fs::path& folder, const fs::path& catalog, cons
         throw std::runtime_error("Choose a regular folder: " + utf8(folder.wstring()));
     }
     if (fs::is_empty(folder)) return Json::object();
-    auto file = folder / catalog;
-    if (catalog == app_catalog && !fs::exists(file)) file = folder / L"resources/app-catalog.json";
     Json previous;
-    try { previous = load_json(file); } catch (const Json::exception&) {}
+    try { previous = load_json(folder / catalog); } catch (const Json::exception&) {}
     if (!previous.is_object() || previous.value("appId", "") != app_id) {
         throw std::runtime_error("This folder already has other files: " + utf8(folder.wstring()));
     }
@@ -563,7 +555,7 @@ void kit::quit_output(const Json& project, const fs::path& project_directory, HA
     }
 }
 
-void kit::bundle(const Json& project, const fs::path& project_directory, const fs::path& kit_directory,
+void kit::bundle(const Json& project, const fs::path& project_directory, const fs::path& kit_directory, const fs::path& clang,
     const std::function<void(std::wstring_view)>& progress, HANDLE cancel) {
     if (project.value("version", 0) != 1 || !project.at("modules").is_array() || project.at("modules").empty()) {
         throw std::runtime_error("Add at least one .wh.cpp file to the version 1 project");
@@ -574,7 +566,6 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
     const auto output = output_folder(project, project_directory);
     const auto data = kit_directory.parent_path() / L"data";
     const auto support = kit_directory / L"authoring";
-    const auto clang = compiler_for_project(project, project_directory, data);
     const auto scratch = work_folder(output, app_id);
     const auto stage = scratch / L"portable";
     const auto payload = stage / L"app", ui = payload / L"ui";
@@ -625,7 +616,7 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
 
             source.targets = architectures(source.parsed.at("metadata"), project.value("arm64", false));
             if (source.targets.empty()) throw std::runtime_error("This mod is only for ARM64 PCs. Turn on support for them for the app.");
-            listed.push_back({{"id", id}, {"restartLabel", definition.value("restartLabel", "")}});
+            listed.push_back(Json{{"id", id}});
         } catch (const std::exception& error) { throw module_error(source, error); }
         sources.push_back(std::move(source));
     }
@@ -798,7 +789,7 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
                 if (export_windhawk) fs::copy_file(snapshot, export_stage / snapshot.filename());
                 Json module = {{"id", id}, {"name", definition.value("name", metadata.value("name", id))},
                     {"metadata", metadata}, {"schema", parsed["initialSettings"]}, {"glyph", definition.value("glyph", default_module_glyph)},
-                    {"restartLabel", definition.value("restartLabel", "")}, {"presentation", definition.value("presentation", Json::object())},
+                    {"presentation", definition.value("presentation", Json::object())},
                     {"ownProcess", own_process}, {"targets", programs}, {"libraries", libraries},
                     {"trayMenu", own_process && image.uses("shell32.dll", "Shell_NotifyIconW") &&
                         (image.uses("user32.dll", "TrackPopupMenu") || image.uses("user32.dll", "TrackPopupMenuEx"))},
@@ -863,36 +854,7 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
                 const auto prior = previous_build(publication.backup, publication.catalog, app_id);
                 if (prior.empty()) continue;
                 std::set<std::wstring> owned;
-                if (prior.contains("inventory")) {
-                    for (const auto& file : prior.at("inventory")) owned.insert(wide(file.get<std::string>()));
-                } else {
-                    // Older bundles did not record their inventory. Derive it from their catalog and the shipped templates.
-                    owned = {L"resources/app-catalog.json", L"windhawk/build-identity.json",
-                        L"runtime/Worker.exe", L"runtime/windhawk.dll", L"runtime/worker-imports.manifest"};
-                    auto prior_name = wide(prior.at("name").get<std::string>());
-                    owned.insert(prior_name + L".exe");
-                    owned.insert(prior_name + L".pri");
-                    for (const auto& [from, into] : std::initializer_list<std::pair<fs::path, fs::path>>{
-                        {kit_directory / L"templates" / (prior.value("administrator", false) ? L"administrator" : L"standard"), {}},
-                        {kit_directory / L"runtime", L"runtime"}, {kit_directory / L"licenses", L"licenses"}}) {
-                        if (!fs::is_directory(from)) continue;
-                        for (const auto& entry : fs::recursive_directory_iterator(from)) {
-                            auto relative = entry.path().lexically_relative(from);
-                            if (entry.is_regular_file() && relative != L"Launcher.exe" && relative != L"Launcher.pri") {
-                                owned.insert((into / relative).generic_wstring());
-                            }
-                        }
-                    }
-                    for (const auto& module : prior.at("modules")) {
-                        auto id = wide(module.at("id").get<std::string>());
-                        owned.insert(L"modules/" + id + L".dll");
-                        owned.insert(L"windhawk/x64/" + id + L".dll");
-                        owned.insert(L"windhawk/" + id + L".wh.cpp");
-                        for (const auto& dependency : module.value("dependencies", std::vector<std::string>{})) {
-                            owned.insert(L"runtime/" + wide(dependency));
-                        }
-                    }
-                }
+                for (const auto& file : prior.at("inventory")) owned.insert(wide(file.get<std::string>()));
                 std::set<std::wstring> owned_directories;
                 for (const auto& file : owned) {
                     for (auto parent = fs::path(file).parent_path(); !parent.empty() && parent != parent.root_path(); parent = parent.parent_path()) {

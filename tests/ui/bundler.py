@@ -871,12 +871,6 @@ def changes_that_cant_be_saved(run):
         fails("ARM64", lambda: bundler.find("Button", id="Arm64").turn(True))
         fails("the export", lambda: bundler.find("Button", id="ExportWindhawk").turn(True))
         fails("the output folder", lambda: bundler.find("Edit", id="Output").set(str(run.folder / "elsewhere")))
-        compiler = bundler.find("Edit", id="CompilerPath")
-        home = pathlib.Path(compiler.value).parents[2]
-        fails("the compiler", lambda: (window.replace(compiler, str(home)), window.keys("enter")))
-        until("a chosen compiler", lambda: bundler.find("Button", id="ResetCompiler").enabled, 20)
-        fails("no chosen compiler", bundler.find("Button", id="ResetCompiler").press)
-        until("a compiler", lambda: button("Bundle").enabled, 20)
         bundler.go("First")
         fails("the order", button("Move down").press)
         fails("a module's name", lambda: bundler.find("Edit", "Name").set("Mine"))
@@ -896,7 +890,7 @@ def changes_that_cant_be_saved(run):
     project = bundler.project()
     assert project["administrator"] and project["arm64"] and project["exportWindhawk"] and project["name"] == "Renamed" and project["output"] == str(run.folder / "elsewhere"), project
     assert project["icon"] == str(images / "red.svg") and sorted(module["id"] for module in project["modules"]) == ["first", "fourth", "third"], project
-    assert any(module.get("name") == "Mine" for module in project["modules"]) and not project.get("groups") and "compiler" not in project, project
+    assert any(module.get("name") == "Mine" for module in project["modules"]) and not project.get("groups"), project
     assert project["tray"]["leftClick"] == "none" and "separator" in [item["action"] for item in project["tray"]["items"]], project
     assert not any("Could not save" in text for text in window.texts())
 
@@ -1250,7 +1244,7 @@ int main() {
 
 @scenario()
 def compiler_choice(run):
-    """The compiler that is found, typed, browsed for, reset, missing, or set by the environment."""
+    """The compiler that is found, typed, browsed for, reset, or missing."""
     data = run.bundler_kit() / "data"
     (data / "compiler.json").unlink(missing_ok=True)
     remembered = lambda: pathlib.Path(os.path.normpath(data / json.loads((data / "compiler.json").read_text(encoding="utf-8"))["compiler"])) if (data / "compiler.json").exists() else None
@@ -1305,30 +1299,32 @@ def compiler_choice(run):
         usable()
         assert not feedback.exists and remembered() == empty / "Compiler/bin/clang++.exe"
         bundler.stop()
-        (data / "compiler.json").unlink()
-
-        # The environment counts before what is installed, and a choice made here before that.
-        bundler = run.bundler(bundler.file, WINDSTRAP_COMPILER=str(empty))
-        window, box, feedback = bundler.window, bundler.find("Edit", id="CompilerPath"), bundler.find("Text", id="CompilerFeedback")
-        build, reset = bundler.find("Button", id="Build"), bundler.find("Button", id="ResetCompiler")
-        usable()
-        assert pathlib.Path(box.value) == empty / "Compiler/bin/clang++.exe" and feedback.name == "Set by WINDSTRAP_COMPILER." and not reset.enabled
-        browse(home)
-        equals("the compiler in the project", lambda: pathlib.Path(bundler.project().get("compiler", "")), found)
-        usable()
-        assert not feedback.exists and remembered() is None and pathlib.Path(box.value) == found
-        reset.press()
-        equals("the note", lambda: feedback.name, "Set by WINDSTRAP_COMPILER.", 20)
-        assert "compiler" not in bundler.project()
-        bundler.stop()
     finally:
         os.rmdir(empty / "Compiler")  # Only the link
 
-    # The one that the project names is gone.
-    bundler.edit_file(compiler=str(empty))
-    bundler = run.bundler(bundler.file)
-    bundler.window.shows(f"Windhawk's compiler was not found in {empty}")
-    assert bundler.find("Hyperlink", id="GetWindhawk").exists and not bundler.find("Button", id="Build").enabled
+
+@scenario()
+def compiler_from_the_environment(run):
+    """The environment names the compiler, and Windstrap says so and leaves it at that. A project can't name one."""
+    (run.bundler_kit() / "data" / "compiler.json").unlink(missing_ok=True)
+    empty = run.folder / "no-compiler"
+    empty.mkdir()
+    bundler = run.bundler(run.project("Environment", modules=[{"source": str(TRAY)}], compiler=str(empty)))
+    controls = lambda: [bundler.find(kind, id=name) for kind, name in (("Edit", "CompilerPath"), ("Text", "CompilerFeedback"), ("Button", "Build"),
+                                                                      ("Button", "SelectCompiler"), ("Button", "ResetCompiler"))]
+    box, feedback, build, browse, reset = controls()
+    until("the installed compiler", lambda: build.enabled, 20)
+    found = pathlib.Path(box.value)
+    assert found.name == "clang++.exe" and not feedback.exists and browse.enabled and not reset.enabled
+    bundler.stop()
+
+    for named, shown, reason in ((found.parents[2], found, ""), (empty, empty, f" Windhawk's compiler was not found in {empty}")):
+        bundler = run.bundler(bundler.file, WINDSTRAP_COMPILER=str(named))
+        box, feedback, build, browse, reset = controls()
+        equals("the note", lambda: feedback.name, "Set by WINDSTRAP_COMPILER." + reason, 20)
+        until("the result", lambda: build.enabled == (not reason), 20)
+        assert pathlib.Path(box.value) == shown and not browse.enabled and not reset.enabled
+        bundler.stop()
 
 
 @scenario()
