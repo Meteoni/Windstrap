@@ -53,6 +53,9 @@
             <StaticResource x:Key="BreadcrumbBarNormalForegroundBrush" ResourceKey="TextFillColorSecondaryBrush"/>
             <StaticResource x:Key="BreadcrumbBarHoverForegroundBrush" ResourceKey="TextFillColorPrimaryBrush"/>
           </BreadcrumbBar.Resources>
+          <BreadcrumbBar.ItemTemplate>
+            <DataTemplate><TextBlock Text="{Binding}" TextTrimming="CharacterEllipsis" ToolTipService.ToolTip="{Binding}"/></DataTemplate>
+          </BreadcrumbBar.ItemTemplate>
         </BreadcrumbBar>
         <TextBlock x:Name="SectionOwner" FontSize="13" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Visibility="Collapsed"/>
       </StackPanel>

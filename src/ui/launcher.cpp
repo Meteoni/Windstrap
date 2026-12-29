@@ -423,6 +423,11 @@ struct SettingsWindow {
             if (same_view) show_results();
             else render();
         });
+        // The breadcrumb gives its parts any width they want, and would cut off a long name.
+        named<BreadcrumbBar>(view, L"Crumbs").LayoutUpdated([this](auto&&, auto&&) {
+            const auto crumbs = named<BreadcrumbBar>(view, L"Crumbs");
+            if (section && crumbs.ActualWidth()) limit_names(crumbs, (std::max)(100.0, crumbs.ActualWidth() - 80)); // Beside "…" and the arrow
+        });
         named<BreadcrumbBar>(view, L"Crumbs").ItemClicked([this](auto&&, BreadcrumbBarItemClickedEventArgs const& event) { if (!event.Index()) go_back(); });
         // settings.xaml gives the links other brushes than WinUI, which don't follow the theme on their own.
         view.ActualThemeChanged([this](auto&&, auto&&) {
@@ -654,6 +659,15 @@ struct SettingsWindow {
     void clear_search() {
         query.clear();
         named<AutoSuggestBox>(view, L"Search").Text(L"");
+    }
+    // Limit the width of each name of the breadcrumb, but not of its symbols.
+    static void limit_names(const DependencyObject& tree, double width) {
+        for (int index = 0; index < Media::VisualTreeHelper::GetChildrenCount(tree); ++index) {
+            const auto child = Media::VisualTreeHelper::GetChild(tree, index);
+            const auto name = child.try_as<TextBlock>();
+            if (!name) limit_names(child, width);
+            else if (name.TextTrimming() == TextTrimming::CharacterEllipsis && name.MaxWidth() != width) name.MaxWidth(width);
+        }
     }
     // Drawing the page again takes the focus from the control that was used. Give it to the one in its place, once that can take it.
     void focus_on(std::string key) {
