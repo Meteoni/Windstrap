@@ -828,6 +828,7 @@ def timing_locked_options(app):
 
 def timing_damaged_options(app):
     app.quit()
+    until("the old copy unloaded", lambda: not app.enters(INJECTED), 15)  # Its program may still wait to write debug output.
     preferences = app.data / INJECTED / "preferences.json"
     damaged = '{"enabled": true, "exclude": ["windstrap-timing-target.exe"'
     preferences.write_text(damaged)
