@@ -8,6 +8,7 @@ import ctypes as C
 import ctypes.wintypes as W
 import importlib.util
 import json
+import os
 import pathlib
 import shutil
 import struct
@@ -30,7 +31,7 @@ user32, kernel32 = runtime.user32, runtime.kernel32
 gdi32, ntdll = C.WinDLL("gdi32"), C.WinDLL("ntdll")
 
 for name in ("IsWindowVisible", "IsIconic", "IsWindow", "SetForegroundWindow", "GetForegroundWindow", "ShowWindowAsync", "GetDC", "GetWindowRect",
-             "PrintWindow", "ReleaseDC", "GetClassNameW", "SendMessageTimeoutW", "WindowFromPoint", "GetAncestor", "SetWindowPos"):
+             "PrintWindow", "ReleaseDC", "GetClassNameW", "SendMessageTimeoutW", "WindowFromPoint", "GetAncestor", "SetWindowPos", "SetThreadDpiAwarenessContext"):
     getattr(user32, name).restype = C.c_void_p
 user32.SendMessageTimeoutW.argtypes = [C.c_void_p, W.UINT, C.c_size_t, C.c_ssize_t, W.UINT, W.UINT, C.c_void_p]
 user32.WindowFromPoint.argtypes = [W.POINT]
@@ -775,6 +776,18 @@ def task(name):
 
 # Folders
 
+def explorer_shows(folder, selected=None):
+    """Wait for an Explorer window with this folder, which must be one of the test, and with this file selected. Closes only this window."""
+
+    def close():
+        for window in comtypes.client.CreateObject("Shell.Application", dynamic=True).Windows():
+            with contextlib.suppress(comtypes.COMError, AttributeError, TypeError):  # Closing just now, or not a folder
+                if pathlib.Path(window.Document.Folder.Self.Path) == folder and (not selected or [pathlib.Path(item.Path) for item in window.Document.SelectedItems()] == [selected]):
+                    window.Quit()
+                    return True
+    until(f"an Explorer window with {selected or folder}", close, 15)
+
+
 @contextlib.contextmanager
 def unwritable(folder):
     """Nothing new can be written to this folder."""
@@ -827,7 +840,9 @@ gate = Gate()
 def picture(window):
     """The width, the height, and the pixels of a window, also if something covers it. A pixel has 4 bytes: blue, green, red, and an empty one."""
     area = W.RECT()
+    earlier = user32.SetThreadDpiAwarenessContext(C.c_void_p(-4))  # The size in real pixels, which is what PrintWindow draws.
     user32.GetWindowRect(C.c_void_p(window), C.byref(area))
+    user32.SetThreadDpiAwarenessContext(C.c_void_p(earlier))
     width, height = area.right - area.left, area.bottom - area.top
     if width <= 0 or height <= 0:
         return 0, 0, b""
@@ -959,9 +974,9 @@ class App(runtime.App):
 class Bundler:
     """A Bundler window with a project file."""
 
-    def __init__(self, kit, file):
+    def __init__(self, kit, file, environment):
         self.file = file
-        self.process = subprocess.Popen([kit / "app" / "ui" / "Windstrap.exe", *([file] if file else [])])
+        self.process = subprocess.Popen([kit / "app" / "ui" / "Windstrap.exe", *([file] if file else [])], env=os.environ | environment)
         pid = self.process.pid
         handle = until("the Bundler's window", lambda: [window for window in runtime.windows(pid, "WinUIDesktopWin32WindowClass")
                                                         if user32.IsWindowVisible(C.c_void_p(window))], 20)[0]

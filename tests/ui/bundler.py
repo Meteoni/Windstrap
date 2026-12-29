@@ -1,12 +1,15 @@
 """Scenarios for the Bundler."""
 
 import json
+import os
 import pathlib
 import shutil
+import struct
+import subprocess
 import uuid
 
 from .apps import EDITORS, FIXTURES, MANY, MENU, groups, mod
-from .driver import C, ROOT, App, equals, kernel32, pipeline, runtime, stays, until, unwritable, user32
+from .driver import C, ROOT, W, App, equals, explorer_shows, kernel32, picture, pipeline, runtime, stays, until, unwritable, user32, write_picture
 from .scenario import scenario
 
 HEADER, TRAY = FIXTURES / "header-lifecycle.wh.cpp", FIXTURES / "tray-menu.wh.cpp"
@@ -823,3 +826,403 @@ def notices(run):
         bundler.find("Button", "Close", inside=bundler.find(id="Notice")).press()
         equals("the end of the page", height, before)
         assert not any("text.txt" in shown for shown in bundler.window.texts())
+
+
+def color_near(window, control, wanted):
+    """How many pixels of this color are in the 60 pixels to the left of a control."""
+    left, top, right, bottom = control.area
+    frame = W.RECT()
+    user32.GetWindowRect(C.c_void_p(window.handle), C.byref(frame))
+    width, height, pixels = picture(window.handle)
+    close = lambda at: all(abs(pixels[at + 2 - channel] - wanted[channel]) < 40 for channel in range(3))
+    scale = width / (frame.right - frame.left)  # The picture is in real pixels.
+    return sum(close((int((y - frame.top) * scale) * width + int((x - frame.left) * scale)) * 4) for y in range(top - 8, bottom + 8) for x in range(left - 60, left))
+
+
+def pictures(folder):
+    """A red SVG, a green PNG, a blue ICO, and a damaged PNG."""
+    folder.mkdir()
+    (folder / "red.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="16" height="16" fill="#f00"/></svg>', encoding="utf-8")
+    write_picture(folder / "green.png", 64, 64, b"\0\xff\0\0" * 64 * 64)
+    write_picture(folder / "blue.png", 64, 64, b"\xff\0\0\0" * 64 * 64)
+    image = (folder / "blue.png").read_bytes()
+    (folder / "blue.ico").write_bytes(struct.pack("<HHHBBBBHHII", 0, 1, 1, 64, 64, 0, 0, 1, 24, len(image), 22) + image)
+    (folder / "damaged.png").write_bytes(b"not a picture")
+    return {"red.svg": (255, 0, 0), "green.png": (0, 255, 0), "blue.ico": (0, 0, 255)}
+
+
+def reopen(window):
+    """What makes the Bundler look at the files again."""
+    window.minimize()
+    window.restore()
+
+
+@scenario()
+def app_name(run):
+    """The name is saved as typed, the profile and the default output folder follow it, and one that can't be a file name is explained."""
+    file, = run.profiles("Before", modules=[{"source": str(TRAY)}], customOutput=False)
+    bundler = run.bundler()
+    bundler.file = file
+    window, name, output = bundler.window, bundler.find("Edit", id="AppName"), bundler.find("Edit", id="Output")
+    caption = lambda: bundler.find("Text", inside=bundler.find("Button", "Profile")).name
+    folder = lambda: output.value.rsplit("\\", 2)[1:]
+    problem = "A name can't contain \\ / : * ? \" < > | or end with a space or period."
+    build = bundler.find("Button", id="Build")
+    until("a compiler", lambda: build.enabled, 20)
+
+    window.replace(name, "My app")
+    equals("the name in the project", lambda: bundler.project()["name"], "My app")
+    equals("the caption of the profile", caption, "My app")
+    equals("the output folder", folder, ["Windstrap Bundles", "My app"])
+    assert build.enabled and problem not in window.texts()
+    window.type(" ")  # On its way to the next word.
+    equals("the status", lambda: status(bundler), "Enter a valid app name")
+    stays("no problem while typing", lambda: problem not in window.texts() and not build.enabled)
+    window.keys("tab")
+    window.shows(problem)
+    window.replace(name, "One.")
+    window.keys("tab")
+    window.shows(problem)
+    assert bundler.project()["name"] == "One." and not build.enabled
+    window.replace(name, "One: two")
+    window.shows(problem)
+    assert name.focused and status(bundler) == "Enter a valid app name" and not build.enabled
+
+    window.keys("ctrl+a", "delete")
+    equals("the status", lambda: status(bundler), "Enter an app name")
+    assert problem not in window.texts() and not build.enabled and caption() == "Untitled"
+    window.keys("tab")
+    equals("the name", lambda: name.value, "Tray Menu Test")
+    equals("the name in the project", lambda: (bundler.project()["name"], bundler.project()["customName"]), ("Tray Menu Test", False))
+    equals("the caption of the profile", caption, "Tray Menu Test")
+    equals("the output folder", folder, ["Windstrap Bundles", "Tray Menu Test"])
+    until("Bundle to be enabled", lambda: build.enabled)
+
+
+@scenario()
+def app_icon(run):
+    """The app's icon can be an SVG, PNG, or ICO file, a damaged one changes nothing, and a missing one is named until it is back."""
+    folder = run.folder / "app-icons"
+    colors = pictures(folder)
+    bundler = run.bundler(run.project("Icon", modules=[{"source": str(TRAY)}]))
+    window, caption, reset = bundler.window, bundler.find("Text", id="IconLabel"), bundler.find("Button", id="ResetIcon")
+    build, lost = bundler.find("Button", id="Build"), "The file was moved or deleted."
+    until("a compiler", lambda: build.enabled, 20)
+    assert caption.name == "Default icon" and not reset.enabled
+
+    def choose(file):
+        bundler.find("Button", id="ChooseIcon").press_and_go_on()
+        bundler.pick(folder / file)
+        window.front()
+    for file, color in colors.items():
+        choose(file)
+        equals("the caption", lambda: caption.name, file)
+        equals("the icon in the project", lambda: bundler.project().get("icon"), str(folder / file))
+        until("the picture", lambda: color_near(window, caption, color) > 100)
+        assert reset.enabled
+    choose("damaged.png")
+    window.shows("Could not open damaged.png.")
+    assert caption.name == "blue.ico" and bundler.project()["icon"] == str(folder / "blue.ico") and color_near(window, caption, colors["blue.ico"]) > 100
+
+    (folder / "blue.ico").rename(folder / "away.ico")
+    reopen(window)
+    window.shows(lost)
+    equals("the status", lambda: status(bundler), "The app icon is missing")
+    assert not build.enabled and page(bundler, "App").help == "The app icon is missing"
+    (folder / "away.ico").rename(folder / "blue.ico")
+    reopen(window)
+    until("the picture", lambda: color_near(window, caption, colors["blue.ico"]) > 100 and lost not in window.texts() and build.enabled)
+
+    (folder / "blue.ico").unlink()
+    bundler.stop()
+    bundler = run.bundler(bundler.file)  # It went while the project was closed.
+    window, caption, reset, build = bundler.window, bundler.find("Text", id="IconLabel"), bundler.find("Button", id="ResetIcon"), bundler.find("Button", id="Build")
+    window.shows(lost)
+    equals("the status", lambda: status(bundler), "The app icon is missing")
+    choose("green.png")
+    until("another icon", lambda: lost not in window.texts() and color_near(window, caption, colors["green.png"]) > 100)
+    until("Bundle to be enabled", lambda: build.enabled, 20)
+    reset.press()
+    equals("the caption", lambda: caption.name, "Default icon")
+    until("the default icon", lambda: not color_near(window, caption, colors["green.png"]) and not reset.enabled)
+    assert "icon" not in bundler.project()
+
+
+@scenario()
+def home_background(run):
+    """The Home page background: none, the wallpaper, or a picture. Only apps with a Home page have one."""
+    folder = run.folder / "backgrounds"
+    colors = pictures(folder)
+    bundler = run.bundler(run.project("Background", modules=[{"source": str(TRAY)}, {"source": str(mod(folder, "other", "Other"))}]))
+    window, caption, preview = bundler.window, bundler.find("Text", id="BackdropLabel"), bundler.find(id="BackdropPreview")
+    build, lost = bundler.find("Button", id="Build"), "The file was moved or deleted."
+    until("a compiler", lambda: build.enabled, 20)
+    assert caption.name == "None" and not preview.exists
+
+    def choose(item, file=None):
+        bundler.find("Button", id="Backdrop").expand()
+        if not file:
+            return window.menu(item)
+        bundler.find("MenuItem", item).press_and_go_on()
+        bundler.pick(folder / file)
+        window.front()
+    choose("Live wallpaper")
+    equals("the caption", lambda: caption.name, "Live wallpaper")
+    equals("the background in the project", lambda: bundler.project().get("backdrop"), "wallpaper")
+    until("the small picture", lambda: preview.exists)
+    choose("Image…", "green.png")
+    equals("the caption", lambda: caption.name, "green.png")
+    equals("the background in the project", lambda: bundler.project().get("backdrop"), str(folder / "green.png"))
+    until("the small picture", lambda: color_near(window, caption, colors["green.png"]) > 200)
+    choose("Image…", "damaged.png")
+    window.shows("Could not open damaged.png.")
+    assert caption.name == "green.png" and bundler.project()["backdrop"] == str(folder / "green.png")
+
+    (folder / "green.png").rename(folder / "away.png")
+    reopen(window)
+    window.shows(lost)
+    equals("the status", lambda: status(bundler), "The Home page background is missing")
+    assert not build.enabled and not preview.exists
+    (folder / "away.png").rename(folder / "green.png")
+    reopen(window)
+    until("the small picture", lambda: preview.exists and lost not in window.texts() and build.enabled)
+    (folder / "green.png").unlink()
+    bundler.stop()
+    bundler = run.bundler(bundler.file)  # It went while the project was closed.
+    window, caption, preview, build = bundler.window, bundler.find("Text", id="BackdropLabel"), bundler.find(id="BackdropPreview"), bundler.find("Button", id="Build")
+    window.shows(lost)
+    equals("the status", lambda: status(bundler), "The Home page background is missing")
+    choose("Image…", "blue.png")
+    until("another picture", lambda: lost not in window.texts() and color_near(window, caption, (0, 0, 255)) > 200)
+    until("Bundle to be enabled", lambda: build.enabled, 20)
+    choose("None")
+    equals("the caption", lambda: caption.name, "None")
+    until("no small picture", lambda: not preview.exists)
+    assert "backdrop" not in bundler.project()
+
+    bundler.go("Other")
+    bundler.find("Button", "Remove").press()
+    bundler.go("App")
+    until("no card", lambda: not caption.exists and not bundler.find("Button", id="Backdrop").exists)
+
+
+@scenario()
+def output_folder(run):
+    """An output folder that can't be used is explained below the box, and Browse… and Reset find one that can."""
+    used, empty, file = run.folder / "used", run.folder / "empty", run.folder / "file.txt"
+    used.mkdir()
+    empty.mkdir()
+    (used / "mine.txt").write_text("Mine", encoding="utf-8")
+    file.write_text("Mine", encoding="utf-8")
+    bundler = run.bundler(run.project("Output", modules=[{"source": str(TRAY)}]))
+    window, output, reset, build = bundler.window, bundler.find("Edit", id="Output"), bundler.find("Button", id="ResetOutput"), bundler.find("Button", id="Build")
+    until("a compiler", lambda: build.enabled, 20)
+    for path, reason in ((used.drive + "\\", "Choose a folder below the drive root."), (file, "Choose a regular folder: "), (used, "This folder already has other files: ")):
+        window.replace(output, str(path))
+        equals("the folder in the project", lambda: bundler.project()["output"], str(path))
+        stays("no problem while typing", lambda: reason not in " ".join(window.texts()), 0.3)
+        window.keys("tab")
+        equals("the reason", lambda: bundler.find("Text", id="OutputFeedback").name, reason + (str(path) if reason.endswith(" ") else ""))
+        equals("the status", lambda: status(bundler), "Choose another output folder")
+        assert not build.enabled and reset.enabled
+    assert contents(used) == {pathlib.Path("mine.txt"): b"Mine"} and file.read_text(encoding="utf-8") == "Mine"
+
+    def browse(folder):
+        bundler.find("Button", id="Browse").press_and_go_on()
+        bundler.pick(folder)
+        window.front()
+    for folder, wanted in ((used, used / "Output"), (empty, empty)):
+        browse(folder)
+        equals("the output folder", lambda: output.value, str(wanted))
+        equals("the folder in the project", lambda: bundler.project()["output"], str(wanted))
+        until("no problem", lambda: not bundler.find("Text", id="OutputFeedback").exists and build.enabled)
+    assert [entry.name for entry in used.iterdir()] == ["mine.txt"]
+
+    documents = C.create_unicode_buffer(260)
+    C.windll.shell32.SHGetFolderPathW(None, 5, None, 0, documents)
+    reset.press()
+    equals("the output folder", lambda: output.value, f"{documents.value}\\Windstrap Bundles\\Output")
+    equals("the project", lambda: (bundler.project()["output"], bundler.project()["customOutput"]), (output.value, False))
+    until("Reset to be disabled", lambda: not reset.enabled)
+
+
+# A compiler that says what version.txt beside it says, once wait.txt is gone. For anything else, it starts the compiler that real.txt names, or fails.
+COMPILER = r"""
+#include <windows.h>
+#include <stdio.h>
+#include <string>
+static std::wstring folder;
+static std::string read(const wchar_t* name) {
+    std::string text;
+    if (FILE* file = _wfopen((folder + name).c_str(), L"rb")) {
+        char part[1024];
+        for (size_t size; (size = fread(part, 1, sizeof(part), file)) > 0;) text.append(part, size);
+        fclose(file);
+    }
+    return text;
+}
+int main() {
+    wchar_t path[32768];
+    GetModuleFileNameW(nullptr, path, 32768);
+    folder.assign(path, wcsrchr(path, L'\\') + 1);
+    std::wstring line = GetCommandLineW();
+    if (line.find(L"--version") != line.npos) {
+        while (GetFileAttributesW((folder + L"wait.txt").c_str()) != INVALID_FILE_ATTRIBUTES) Sleep(20);
+        fputs(read(L"version.txt").c_str(), stdout);
+        return 0;
+    }
+    std::string real = read(L"real.txt");
+    if (real.empty()) { fputs("nothing works\n", stdout); return 1; }
+    line = L"\"" + std::wstring(real.begin(), real.end()) + L"\"" + line.substr(line[0] == L'"' ? line.find(L'"', 1) + 1 : line.find(L' '));
+    STARTUPINFOW startup{sizeof(startup)};
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(nullptr, line.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &startup, &process)) return 1;
+    WaitForSingleObject(process.hProcess, INFINITE);
+    DWORD code = 1;
+    GetExitCodeProcess(process.hProcess, &code);
+    return code;
+}
+"""
+
+
+@scenario()
+def compiler_choice(run):
+    """The compiler that is found, typed, browsed for, reset, missing, or set by the environment."""
+    data = run.bundler_kit() / "data"
+    (data / "compiler.json").unlink(missing_ok=True)
+    remembered = lambda: pathlib.Path(os.path.normpath(data / json.loads((data / "compiler.json").read_text(encoding="utf-8"))["compiler"])) if (data / "compiler.json").exists() else None
+    bundler = run.bundler(run.project("Compiler", modules=[{"source": str(TRAY)}]))
+    window, box, feedback = bundler.window, bundler.find("Edit", id="CompilerPath"), bundler.find("Text", id="CompilerFeedback")
+    build, reset, link = bundler.find("Button", id="Build"), bundler.find("Button", id="ResetCompiler"), bundler.find("Hyperlink", id="GetWindhawk")
+    usable = lambda: until("Bundle to be enabled", lambda: build.enabled, 20)
+    usable()
+    found = pathlib.Path(box.value)
+    home = found.parents[2]
+    assert found.is_file() and found.name == "clang++.exe" and not feedback.exists and not link.exists and not reset.enabled
+    assert status(bundler) == "1 module" and remembered() is None
+
+    window.replace(box, str(home))
+    equals("the hint", lambda: feedback.name, "Press Enter to use this folder.")
+    equals("the status", lambda: status(bundler), "Choose a compiler")
+    assert not build.enabled and remembered() is None
+    window.keys("enter")
+    usable()
+    assert pathlib.Path(box.value) == found and remembered() == found and reset.enabled and not feedback.exists
+    window.replace(box, "")
+    window.keys("delete", "enter")
+    equals("what is remembered", remembered, None)
+    usable()
+    assert pathlib.Path(box.value) == found and not reset.enabled
+
+    # A folder without a compiler, and what happens once it has one
+    empty = run.folder / "no-compiler"
+    empty.mkdir()
+
+    def browse(folder):
+        bundler.find("Button", id="SelectCompiler").press_and_go_on()
+        bundler.pick(folder)
+        window.front()
+    browse(empty)
+    equals("the reason", lambda: feedback.name, f"Windhawk's compiler was not found in {empty}")
+    equals("the status", lambda: status(bundler), "Choose a compiler")
+    assert link.exists and not build.enabled and reset.enabled and remembered() is None
+    reset.press()
+    usable()
+    assert pathlib.Path(box.value) == found and not link.exists and not reset.enabled
+    browse(home)
+    equals("what is remembered", remembered, found)
+    usable()
+    browse(empty)
+    until("the reason", lambda: link.exists)
+    assert remembered() == found
+    subprocess.run(["cmd", "/c", "mklink", "/J", empty / "Compiler", home / "Compiler"], check=True, capture_output=True)
+    try:
+        reopen(window)
+        until("the compiler to be used", lambda: pathlib.Path(box.value) == empty / "Compiler/bin/clang++.exe" and not link.exists)
+        usable()
+        assert not feedback.exists and remembered() == empty / "Compiler/bin/clang++.exe"
+        bundler.stop()
+        (data / "compiler.json").unlink()
+
+        # The environment counts before what is installed, and a choice made here before that.
+        bundler = run.bundler(bundler.file, WINDSTRAP_COMPILER=str(empty))
+        window, box, feedback = bundler.window, bundler.find("Edit", id="CompilerPath"), bundler.find("Text", id="CompilerFeedback")
+        build, reset = bundler.find("Button", id="Build"), bundler.find("Button", id="ResetCompiler")
+        usable()
+        assert pathlib.Path(box.value) == empty / "Compiler/bin/clang++.exe" and feedback.name == "Set by WINDSTRAP_COMPILER." and not reset.enabled
+        browse(home)
+        equals("the compiler in the project", lambda: pathlib.Path(bundler.project().get("compiler", "")), found)
+        usable()
+        assert not feedback.exists and remembered() is None and pathlib.Path(box.value) == found
+        reset.press()
+        equals("the note", lambda: feedback.name, "Set by WINDSTRAP_COMPILER.", 20)
+        assert "compiler" not in bundler.project()
+        bundler.stop()
+    finally:
+        os.rmdir(empty / "Compiler")  # Only the link
+
+    # The one that the project names is gone.
+    bundler.edit_file(compiler=str(empty))
+    bundler = run.bundler(bundler.file)
+    bundler.window.shows(f"Windhawk's compiler was not found in {empty}")
+    assert bundler.find("Hyperlink", id="GetWindhawk").exists and not bundler.find("Button", id="Build").enabled
+
+
+@scenario()
+def other_compilers(run):
+    """A compiler that is being checked, isn't Windhawk's, doesn't work, or has another version."""
+    bundler = run.bundler(run.project("Compilers", modules=[{"source": str(TRAY)}]))
+    window, box, feedback, build = bundler.window, bundler.find("Edit", id="CompilerPath"), bundler.find("Text", id="CompilerFeedback"), bundler.find("Button", id="Build")
+    until("a compiler", lambda: build.enabled, 20)
+    real = box.value
+    folder = run.folder / "own-compiler"
+    (folder / "bin").mkdir(parents=True)
+    source, program = folder / "compiler.cpp", folder / "bin" / "clang++.exe"
+    source.write_text(COMPILER, encoding="utf-8")
+    built = subprocess.run([real, "--driver-mode=g++", "-target", "x86_64-w64-mingw32", "-std=c++23", "-stdlib=libc++", "-static", source, "-o", program], capture_output=True, text=True, timeout=60)
+    assert not built.returncode, built.stderr
+    wait = folder / "bin" / "wait.txt"
+    wait.write_text("")
+    (folder / "bin" / "version.txt").write_text("Something else 1.0")
+    window.replace(box, str(folder))
+    window.keys("enter")
+    equals("the status", lambda: status(bundler), "Checking compiler…")
+    stays("Bundle is disabled meanwhile", lambda: not build.enabled and status(bundler) == "Checking compiler…")
+    assert box.value == str(program)
+    wait.unlink()
+    equals("the reason", lambda: feedback.name, f"This isn't Windhawk's compiler: {program}", 20)
+    equals("the status", lambda: status(bundler), "Choose a compiler")
+    assert not build.enabled
+
+    def check(expected, usable):
+        window.front()
+        box.click(15)
+        until("the focus", lambda: box.focused)
+        window.keys("enter")
+        equals("the note", lambda: feedback.name, expected, 20)
+        equals("Bundle", lambda: build.enabled, usable)
+    (folder / "bin" / "version.txt").write_text("clang version 1.2.3 (somewhere)\nTarget: x86_64\n")
+    check("This compiler could not build a Windows x64 DLL. Choose the one that comes with Windhawk.", False)
+    (folder / "bin" / "real.txt").write_text(real)
+    check("This isn't Windhawk's compiler. Mods that use WinRT won't compile.", True)
+    header = folder / "include" / "winrt" / "base.h"
+    header.parent.mkdir(parents=True)
+    header.write_text("")
+    check("Windstrap was tested with Clang 20.1.3. This is 1.2.3.", True)
+    bundler.find("Button", id="ResetCompiler").press()
+    equals("the compiler", lambda: box.value, real)
+
+
+@scenario()
+def show_in_explorer(run):
+    """Open folder shows the finished app, and Show in folder shows the damaged file."""
+    bundler = run.bundler(run.project("Explored", modules=[{"source": str(mod(run.folder, "explored", "Explored Mod"))}]))
+    bundle(bundler)
+    bundler.find("Button", "Open folder").press()
+    explorer_shows(bundler.file.parent / "out")
+    bundler.window.minimize()
+    bundler.file.write_text("{", encoding="utf-8")
+    bundler.window.restore()
+    bundler.window.shows("Could not open Explored.json.")
+    bundler.find("Button", "Show in folder").press()
+    explorer_shows(bundler.file.parent, bundler.file)

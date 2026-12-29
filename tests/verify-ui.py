@@ -86,9 +86,9 @@ class Run:
                                           "output": str(file.parent / "out"), "modules": []} | values)
         return file
 
-    def bundler(self, file=None):
+    def bundler(self, file=None, **environment):
         """Start the Bundler with a project file, or with its last profile. It is a copy with its own data folder."""
-        bundler = driver.Bundler(self.bundler_kit(), file)
+        bundler = driver.Bundler(self.bundler_kit(), file, environment)
         self.started.append(bundler)
         return bundler
 
