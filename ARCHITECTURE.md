@@ -96,7 +96,7 @@ Explain the choice near any source whose metadata requests a higher-privilege Wi
 
 ## Verification
 
-`verify-bundle.py` compiles the fixtures in both privilege modes. It verifies source and DLL identity across the portable and Windhawk outputs, combined modules, and rebundling rollback. `verify-runtime.py` runs a generated app and checks the engine, tool mods in their own processes, the settings API, and the tray menu integration against 64-bit and 32-bit target processes that the test owns. The optional Desktop Tools tests use the user’s own copies of the two modules. See [test instructions](README.md#test-windstrap) and the [release checks](RELEASING.md).
+`verify-bundle.py` compiles the fixtures in both privilege modes. It verifies source and DLL identity across the portable and Windhawk outputs, combined modules, and rebundling rollback. `verify-runtime.py` runs a generated app and checks the engine, tool mods in their own processes, the settings API, and the tray menu integration against 64-bit and 32-bit target processes that the test owns. `verify-ui.py` uses the Bundler and the Settings window through UI Automation. Its scenarios are in `tests/ui`. The optional Desktop Tools tests use the user’s own copies of the two modules. See [test instructions](README.md#test-windstrap) and the [release checks](RELEASING.md).
 
 ## References for the implementation
 
