@@ -3,6 +3,7 @@
 #include "ui.hpp"
 #include <functional>
 #include <optional>
+#include <winrt/Windows.UI.ViewManagement.h>
 
 namespace kit::ui {
 using Choices = std::vector<std::pair<std::string, std::wstring>>;
@@ -153,6 +154,7 @@ private:
     std::vector<int> rows;  // The item that each row of the picture shows, or -1 for the module's own.
     bool rendering = false;
     std::optional<bool> beside;
+    const double text_size = Windows::UI::ViewManagement::UISettings().TextScaleFactor(); // From 1 to 2.25. Large texts need more room.
     std::optional<Drag> dragged;
     StackPanel body{nullptr}, details;
     Border side_pane{nullptr};
@@ -315,7 +317,7 @@ private:
     }
 
     void place(double width) {
-        const bool fits = width >= 620;
+        const bool fits = width >= 300 + 320 * text_size;
         if (beside == fits || !width) return;
         beside = fits;
         side_pane.Child(nullptr);
@@ -512,7 +514,7 @@ private:
         };
         auto choice = [&](std::wstring_view title, const Choices& choices, const std::string& value, auto change, std::wstring_view detail = {}) {
             auto control = combo(title, choices, value);
-            control.Width(190);
+            control.Width(190 * text_size);
             control.SelectionChanged(on([change](TrayEditor& self, auto const& sender, auto&&) {
                 change(self, selection(sender.template as<ComboBox>()));
                 self.render_menu();

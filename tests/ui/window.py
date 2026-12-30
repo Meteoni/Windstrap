@@ -1965,6 +1965,84 @@ def large_texts_in_the_bundler_and_the_progress_window(run):
             fits_with_large_texts(window, "PageScroll", line)
 
 
+def letters(window, area):
+    """How wide the letters in a place on the screen are together."""
+    shown = Picture(window.handle)
+    columns = list(zip(*shown.part(area)))
+    behind = collections.Counter(itertools.chain(*columns)).most_common(1)[0][0]
+    marked = [index for index, column in enumerate(columns) if any(contrast(color, behind) > 2 for color in column)]
+    assert marked, f"There is no text at {area}"
+    return (marked[-1] - marked[0] + 1) / shown.scale
+
+
+def still(read):
+    """What this returns once it no longer changes, such as a place while the page scrolls."""
+    values = [read()]
+
+    def same():
+        time.sleep(0.15)
+        values.append(read())
+        return values[-1] == values[-2]
+    until("a page that stands still", same)
+    return values[-1]
+
+
+CHOICE_SIZES = (900, 620), (930, 620), (1000, 620), (1300, 700), BUNDLER  # The picture beside the options leaves them the least room in between.
+
+
+@scenario(limit=200)
+def choices_with_large_texts(run):
+    """The choices on the Tray icon page are as wide as before with normal texts. With a text size of 200%, they grow with their texts, but not beyond the page."""
+    folder = run.folder / "choices"
+    folder.mkdir()
+    file = run.project("Choices", modules=[{"source": str(mod(folder, "alpha", "Alpha", groups("A")))}, {"source": str(mod(folder, "long", LONG, groups("B")))}], tray=MENU)
+    clicks = {"Left click": "Open Settings", "Right click": "Show tray menu"}
+    found = {}
+    for text_size in (100, 200):
+        run.change_windows(text_size=text_size)
+        bundler = run.bundler(file)
+        window = bundler.window
+        page = window.find(id="PageScroll")
+        for least in CHOICE_SIZES:
+            resize(window, *least, BUNDLER)
+            if not window.find(id="MenuItemsHost").exists:
+                window.find("Button", id="TogglePaneButton").press()
+            bundler.go("Tray icon")
+
+            widths = {}
+            for name, text in clicks.items():
+                choice = window.find("ComboBox", name, inside=page).scroll_to()
+                left, top, right, bottom = still(lambda: choice.area)
+                widths[name] = right - left
+                widths[text] = letters(window, (left + 6, top + 6, right - 34, bottom - 6))  # Without the arrow
+                title = window.find("Text", name, inside=page).area
+                assert title[2] <= left + 5 and title[2] - title[0] >= 30, f"{name!r} at {title} has no room beside {(left, top, right, bottom)} at {least}"
+            whole = window.find("Text", "Open Settings", inside=window.find("List", "Add to menu")).scroll_to()
+            widths["whole"] = letters(window, still(lambda: whole.area))
+            found[text_size, least] = widths
+            everything_fits(window, "PageScroll")
+
+            # A long name of a module ends where the page does.
+            window.find("ListItem", "Enable / Disable module", inside=window.find("List", "Add to menu")).click()
+            window.find("ComboBox", "Module", inside=page).choose(LONG)
+            until("the module in the project", lambda: any(item.get("module") == "long" for item in bundler.project()["tray"]["items"]))
+            everything_fits(window, "PageScroll")
+            module = window.find("ComboBox", "Module", inside=page)
+            until("the closed list", lambda: not module.expanded)
+            left, _, right, _ = still(lambda: module.area)
+            widths["Module"] = right - left
+            window.find("Button", "Remove", inside=page).press()
+        bundler.stop()
+    for least in CHOICE_SIZES:
+        small, large = found[100, least], found[200, least]
+        assert abs(large["Left click"] - large["Right click"]) <= 8, f"The choices have different widths at {least}: {large}"
+        assert all(small[name] in (190, 198) for name in (*clicks, "Module")), small  # Windows counts 4 pixels on each side at times.
+        growth = large["whole"] / small["whole"]
+        assert growth > 1.5, (small, large)
+        for text in clicks.values():
+            assert large[text] >= small[text] * growth * 0.97, f"{text!r} is cut off at {least}: {large[text]} wide instead of {small[text] * growth:.0f}"
+
+
 @contextlib.contextmanager
 def answers(what, *windows):
     """These windows answer within a second all the time."""
