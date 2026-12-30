@@ -257,6 +257,8 @@ struct SettingsWindow {
     bool preview = false;
     bool has_backdrop = false;
     bool closing = false;
+    int deciding = 0; // Requests to close or quit that wait for the text boxes.
+    std::optional<uint32_t> requested_page; // Asked for meanwhile.
     enum class Leave { no, close, quit };
     ContentDialog open_dialog{nullptr};
     Leave asking = Leave::no;  // What the open dialog asks about.
@@ -554,8 +556,9 @@ struct SettingsWindow {
             ask_host(host, HostAction::settings_closed);
             // The host may have asked for a page before it knew. Now it opens Settings again once this process has ended.
             if (MSG missed; PeekMessageW(&missed, handle, open_settings_message, open_settings_message, PM_REMOVE)) {
-                PostMessageW(host, RegisterWindowMessageW(open_settings_name), missed.wParam, 0);
+                requested_page = static_cast<uint32_t>(missed.wParam);
             }
+            if (requested_page) PostMessageW(host, RegisterWindowMessageW(open_settings_name), *requested_page, 0);
             RemovePropW(handle, instance_property.c_str());
             RemovePropW(handle, settings_window_property);
             Application::Current().Exit();
@@ -585,6 +588,10 @@ struct SettingsWindow {
             return result;
         }
         if (message == open_settings_message) {
+            if (const auto settings = reinterpret_cast<SettingsWindow*>(data); settings->deciding || settings->closing) {
+                settings->requested_page = static_cast<uint32_t>(w); // Not lost if the window closes.
+                return 0;
+            }
             ShowWindow(hwnd, IsIconic(hwnd) ? SW_RESTORE : SW_SHOW);
             SetForegroundWindow(hwnd);
             reinterpret_cast<SettingsWindow*>(data)->open_module(static_cast<uint32_t>(w));
@@ -670,10 +677,14 @@ struct SettingsWindow {
     void show_message(std::wstring_view title, const hstring& detail = {}) { show(dialog_with(view.XamlRoot(), hstring(title), detail, {}, L"Close")); }
     // Ask only if something is unsaved. A text box tells about its last change a moment later, so a message can overtake it.
     void leave_once_typed(Leave how) {
+        ++deciding;
         view.DispatcherQueue().TryEnqueue(Microsoft::UI::Dispatching::DispatcherQueuePriority::Low, [this, how] {
+            --deciding;
             if (closing) return;
             if (!unsaved()) return go(how);
-            if (how == Leave::quit) {
+            const auto page = std::exchange(requested_page, std::nullopt);
+            if (page) open_module(*page);
+            if (page || how == Leave::quit) {
                 ShowWindow(handle, IsIconic(handle) ? SW_RESTORE : SW_SHOW);
                 SetForegroundWindow(handle);
             }
@@ -693,6 +704,7 @@ struct SettingsWindow {
             return;
         }
         closing = false;
+        requested_page.reset(); // The window is still open.
         show_message(L"The app did not respond");
     }
     // Ask before the window closes or the app quits, and do that.
