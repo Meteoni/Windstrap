@@ -9,6 +9,7 @@ import concurrent.futures
 import contextlib
 import ctypes as C
 import ctypes.wintypes as W
+import faulthandler
 import http.server
 import importlib.util
 import json
@@ -1345,10 +1346,38 @@ def timing_group(app):
 
 
 TIMING = {name.removeprefix("timing_"): check for name, check in list(globals().items()) if name.startswith("timing_")}
+TIMING_LIMIT = 300
+
+
+def tell_what_hangs(app):
+    """Shortly before the timing checks are ended: what they wait for, and what the app is doing. What could hang as well comes last."""
+    print("\nThe timing checks take too long. What they are doing:", flush=True)
+    faulthandler.dump_traceback(file=sys.stdout, all_threads=True)
+    if app.process.poll() is not None:
+        return print(f"The app has ended with {app.process.returncode}", flush=True)
+    dump = app.data.parent.with_name("app.dmp")  # With the stack of each thread
+    with dump.open("wb") as file:
+        saved = C.WinDLL("dbghelp").MiniDumpWriteDump(C.c_void_p(int(app.process._handle)), app.process.pid, C.c_void_p(msvcrt.get_osfhandle(file.fileno())), 0, None, None, None)
+    print(f"{'Saved' if saved else 'Could not save'} {dump}. The app's windows:", flush=True)
+    name = C.create_unicode_buffer(256)
+    for window in windows(app.process.pid):
+        user32.GetClassNameW(C.c_void_p(window), name, 256)
+        print(f"  {window:#x} {name.value}, visible: {bool(user32.IsWindowVisible(C.c_void_p(window)))}, enabled: {bool(user32.IsWindowEnabled(C.c_void_p(window)))}", flush=True)
+    for module in (HYBRID, TOOL, INJECTED, OTHER):
+        try:
+            print(f"  {module}: {app.situation(module)}", flush=True)
+        except (OSError, ValueError, KeyError) as error:
+            print(f"  {module}: {error!r}", flush=True)
+    result = C.c_size_t()
+    answers = user32.SendMessageTimeoutW(C.c_void_p(app.host), 0, 0, 0, 0, 3000, C.byref(result))
+    print(f"The app {'answers' if answers else 'does not answer'} a message", flush=True)
+    for box in windows(app.process.pid, "#32770"):
+        print(f"  {box:#x} says: {message_of(box)}", flush=True)
 
 
 def verify_timing(kit, artifacts, names):
     """Requests that overlap, or that come while something else goes wrong."""
+    began = time.monotonic()
     fixture = (ROOT / "tests/fixtures/timing-hybrid.wh.cpp").read_text(encoding="utf-8")
     sources = []
     for module, unwanted in ((HYBRID, None), (TOOL, "windstrap-timing-target.exe"), (INJECTED, "windhawk-mod.exe"), (OTHER, "windhawk-mod.exe")):
@@ -1365,6 +1394,9 @@ def verify_timing(kit, artifacts, names):
     shutil.copy(pathlib.Path(os.environ["SystemRoot"]) / "System32/cmd.exe", executable)
     target = subprocess.Popen([executable, "/k"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
     app = TimingApp(bundle, target)
+    witness = threading.Timer(TIMING_LIMIT - 15 - (time.monotonic() - began), tell_what_hangs, (app,))
+    witness.daemon = True
+    witness.start()
     try:
         for module in (HYBRID, TOOL, INJECTED, OTHER):
             app.wait("first start", app.runs, module)
@@ -1372,6 +1404,7 @@ def verify_timing(kit, artifacts, names):
             TIMING[name](app)
         app.quit()
     finally:
+        witness.cancel()
         if app.process.poll() is None:
             app.process.kill()
         target.kill()
@@ -1379,7 +1412,7 @@ def verify_timing(kit, artifacts, names):
 
 def verify_timing_unseen(kit, artifacts, names=()):
     command = [sys.executable, "-X", "utf8", __file__, kit, "--on-this-desktop", artifacts, "--timing", *names]
-    code, output = run_unseen(command, artifacts / "timing.log", 300)
+    code, output = run_unseen(command, artifacts / "timing.log", TIMING_LIMIT)
     print(output, end="", flush=True)
     assert code == 0, "The timing checks failed"
 
