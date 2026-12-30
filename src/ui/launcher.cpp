@@ -257,8 +257,10 @@ struct SettingsWindow {
     bool preview = false;
     bool has_backdrop = false;
     bool closing = false;
+    enum class Leave { no, close, quit };
     ContentDialog open_dialog{nullptr};
-    std::function<Windows::Foundation::IAsyncAction()> question; // What to ask in place of the open dialog.
+    Leave asking = Leave::no;  // What the open dialog asks about.
+    Leave request = Leave::no; // What to ask about in its place.
     bool remember_pane = false;
     Microsoft::UI::Dispatching::DispatcherQueueTimer timer{nullptr}, second_click{nullptr};
     POINT opened_at{};
@@ -535,7 +537,7 @@ struct SettingsWindow {
         navigation.ItemInvoked([this, quit_item, again = std::make_shared<bool>(false)](auto&&, NavigationViewItemInvokedEventArgs const& event) {
             if (std::exchange(*again, true)) return; // A screen reader's selection comes twice.
             view.DispatcherQueue().TryEnqueue([again] { *again = false; });
-            if (event.InvokedItemContainer() == quit_item) quit();
+            if (event.InvokedItemContainer() == quit_item) leave(Leave::quit);
             else if (event.InvokedItemContainer() == named<NavigationViewItem>(view, L"ShowLog")) show_log();
             else if (event.InvokedItemContainer() == named<NavigationViewItem>(view, L"Startup")) open_startup_menu();
             else if (event.InvokedItemContainer() == named<NavigationViewItem>(view, L"StartInTray")) {
@@ -593,11 +595,11 @@ struct SettingsWindow {
             if (!settings->unsaved()) return 0;
             ShowWindow(hwnd, IsIconic(hwnd) ? SW_RESTORE : SW_SHOW);
             SetForegroundWindow(hwnd);
-            settings->view.DispatcherQueue().TryEnqueue([settings] { settings->quit(); });
+            settings->view.DispatcherQueue().TryEnqueue([settings] { settings->leave(Leave::quit); });
             return 1;
         }
         if (message == WM_CLOSE && reinterpret_cast<SettingsWindow*>(data)->unsaved()) {
-            reinterpret_cast<SettingsWindow*>(data)->close_unsaved();
+            reinterpret_cast<SettingsWindow*>(data)->leave(Leave::close);
             return 0;
         }
         reinterpret_cast<SettingsWindow*>(data)->window_layout.on_message(hwnd, message, w);
@@ -646,58 +648,57 @@ struct SettingsWindow {
     }
 
     bool unsaved() const { return !closing && std::ranges::any_of(pages, [](const ModulePage& page) { return page.changed() || !page.typed.empty(); }); }
-    // Show a dialog. A question about closing the window can take its place, and brings it back if the user stays.
-    fire_and_forget show(ContentDialog dialog) {
-        bool replaced = false; // Rather than closed by the user, after which it still fades out for a moment.
-        const auto closing_starts = dialog.Closing(auto_revoke, [&](auto&&, auto&&) { replaced = question != nullptr; });
+    // Show a dialog. Returns whether the user agreed. Every dialog comes through here, because a window can only show one at a time:
+    // a question about leaving takes the place of any other, which comes back if the user stays, unless it is about leaving too.
+    Windows::Foundation::IAsyncOperation<bool> show(ContentDialog dialog, Leave about = Leave::no) {
+        bool agreed = false, replaced = false; // Rather than closed by the user, after which it still fades out for a moment.
+        const auto closing_starts = dialog.Closing(auto_revoke, [&](auto&&, auto&&) {
+            replaced = request != Leave::no;
+            asking = Leave::no; // The same question can be asked again.
+        });
         try {
             do {
                 const auto closed = dialog.ShowAsync();
                 open_dialog = dialog;
-                co_await closed;
+                asking = about;
+                agreed = co_await closed == ContentDialogResult::Primary;
                 if (open_dialog != dialog) break; // Another one opened while this one was closing.
                 open_dialog = nullptr;
-                if (!question) break;
-                co_await std::exchange(question, nullptr)();
-            } while (replaced && !closing);
+                if (agreed && (about == Leave::quit || about == request)) request = Leave::no;
+                if (request == Leave::no) break;
+                co_await leave(std::exchange(request, Leave::no));
+            } while (replaced && about == Leave::no && !closing);
         } catch (const hresult_error&) {} // Another dialog is open.
+        co_return agreed;
     }
-    void show_message(std::wstring_view title, const hstring& detail = {}) {
-        ContentDialog dialog;
-        dialog.XamlRoot(view.XamlRoot());
-        dialog.Title(box_value(hstring(title)));
-        if (!detail.empty()) dialog.Content(paragraph(detail));
-        dialog.CloseButtonText(L"Close");
-        show(dialog);
-    }
-    bool replace_dialog(std::function<Windows::Foundation::IAsyncAction()> next) {
-        if (!open_dialog) return false;
-        question = std::move(next);
-        open_dialog.Hide();
-        return true;
-    }
-    Windows::Foundation::IAsyncAction close_unsaved() {
-        if (replace_dialog([this] { return close_unsaved(); })) co_return;
-        if (IsIconic(handle)) ShowWindow(handle, SW_RESTORE);
-        if (!co_await confirm(view.XamlRoot(), L"Unsaved settings", L"You have unsaved settings changes. Are you sure you want to discard them?",
-            L"Discard changes", L"Keep editing")) co_return;
-        closing = true;
-        PostMessageW(handle, WM_CLOSE, 0, 0);
-    }
-    Windows::Foundation::IAsyncAction quit() {
-        if (replace_dialog([this] { return quit(); })) co_return;
-        const auto name = catalog.at("name").get<std::string>();
-        const bool discard = unsaved();
-        if (!co_await confirm(view.XamlRoot(), label("Quit " + name + "?"), discard ? L"You have unsaved settings changes. Are you sure you want to discard them?" : L"",
-            L"Quit", L"Cancel", discard ? ContentDialogButton::Close : ContentDialogButton::Primary)) co_return;
-        window_layout.on_message(handle, WM_CLOSE, 0);
-        closing = true; // The host asks whether anything is unsaved.
-        if (!ask_host(host, HostAction::quit)) {
-            closing = false;
-            co_await confirm(view.XamlRoot(), L"The app did not respond", {}, {}, L"Close");
+    void show_message(std::wstring_view title, const hstring& detail = {}) { show(dialog_with(view.XamlRoot(), hstring(title), detail, {}, L"Close")); }
+    // Ask before the window closes or the app quits, and do that.
+    Windows::Foundation::IAsyncAction leave(Leave how) {
+        if (asking == how) co_return;
+        if (open_dialog) {
+            request = how;
+            open_dialog.Hide();
             co_return;
         }
-        window.Close();
+        if (IsIconic(handle)) ShowWindow(handle, SW_RESTORE);
+        const auto root = view.XamlRoot();
+        const hstring warning = unsaved() ? L"You have unsaved settings changes. Are you sure you want to discard them?" : L"";
+        if (how == Leave::close) {
+            if (!co_await show(dialog_with(root, L"Unsaved settings", warning, L"Discard changes", L"Keep editing"), how)) co_return;
+            closing = true;
+            PostMessageW(handle, WM_CLOSE, 0, 0);
+            co_return;
+        }
+        const auto title = label("Quit " + catalog.at("name").get<std::string>() + "?");
+        if (!co_await show(dialog_with(root, title, warning, L"Quit", L"Cancel", warning.empty() ? ContentDialogButton::Primary : ContentDialogButton::Close), how)) co_return;
+        window_layout.on_message(handle, WM_CLOSE, 0);
+        closing = true; // The host asks whether anything is unsaved.
+        if (ask_host(host, HostAction::quit)) {
+            window.Close();
+            co_return;
+        }
+        closing = false;
+        show_message(L"The app did not respond");
     }
     // Show the module with this key. Returns false when no module has it.
     bool open_module(uint32_t key) {
@@ -2123,13 +2124,13 @@ int32_t SettingsWindow::startup_mode() const {
 
 fire_and_forget SettingsWindow::set_startup(Startup mode, std::function<void()> done) {
     const bool ask = mode == Startup::administrator && StartupTask::for_administrator() && StartupTask::unprotected(app_folder());
-    if (!ask || co_await confirm(view.XamlRoot(), L"Other programs can change this app",
+    if (!ask || co_await show(dialog_with(view.XamlRoot(), L"Other programs can change this app",
             L"Any program can change the files in this app's folder. The changed app would then run as administrator each time you sign in.",
-            L"Turn on anyway", L"Cancel")) {
+            L"Turn on anyway", L"Cancel"))) {
         try { startup_task().set(mode, handle); }
         catch (const hresult_error& error) { if (error.code() != HRESULT_FROM_WIN32(ERROR_CANCELLED)) not_saved(error.message()); }
     }
-    done();
+    if (!closing) done();
 }
 
 void SettingsWindow::show_startup() {
@@ -2414,7 +2415,7 @@ void SettingsWindow::render_advanced(const Entry& entry, StackPanel panel) {
             });
         });
         row(L"Run at startup", {}, startup);
-        row(L"Quit " + wide(catalog.at("name").get<std::string>()), {}, button(L"Quit", [this] { quit(); }));
+        row(L"Quit " + wide(catalog.at("name").get<std::string>()), {}, button(L"Quit", [this] { leave(Leave::quit); }));
     }
     if (!combined) {
         auto identity = secondary(about(*members.front()));

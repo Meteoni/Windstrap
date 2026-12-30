@@ -209,6 +209,51 @@ def request_during_a_dialog(run):
     assert app.alive and app.saved("inside")["Text"] == "here" and app.saved("second")["Key"] == "ctrl+alt+75"
 
 
+@scenario("several", limit=150)
+def leave_while_a_question_is_open(run):
+    """Whatever question is open, X and Quit in the tray menu ask theirs about unsaved settings. If the user stays, only a question that isn't about leaving comes back."""
+    run.startup_task("Several")
+    app = run.app("several")
+    window = app.open_settings("second")
+    word = window.find("Edit", "Word")
+    word.set("UNSAVED")
+    leaving = {"Unsaved settings": window.close, "Quit Several?": lambda: app.tray_menu("Quit")}
+    others = {"Reset all settings to defaults?": window.find("Button", id="Restore").press,
+              "Other programs can change this app": lambda: choose(window, "Startup", "Administrator")}
+    for title, open_it in (others | leaving).items():
+        for question, ask in leaving.items():
+            open_it()
+            window.expect_dialog(title)
+            ask()
+            window.expect_dialog(question)
+            window.answer(False)
+            if title in others:
+                window.expect_dialog(title)
+                window.answer(False)
+            no_dialog(window)
+            stays(f"nothing else after {question} during {title}", lambda: not window.dialog() and app.alive and word.value == "UNSAVED", 0.6)
+
+    window.close()
+    window.expect_dialog("Unsaved settings")
+    app.tray_menu("Quit")
+    window.expect_dialog("Quit Several?")
+    window.close()
+    window.expect_dialog("Unsaved settings")
+    window.answer(True)
+    until("closed Settings", lambda: not window.open)
+    stays("the app", lambda: app.alive, 0.6)
+
+    window = app.open_settings("second")
+    window.find("Edit", "Word").set("UNSAVED")
+    window.close()
+    window.expect_dialog("Unsaved settings")
+    app.tray_menu("Quit")
+    window.expect_dialog("Quit Several?")
+    window.answer(True)
+    until("the end of the app", lambda: not app.alive and not window.open, 15)
+    assert app.saved("second")["Word"] == "two"
+
+
 @scenario()
 def keys_in_questions_of_the_bundler(run):
     """Escape and Enter both keep the project, the mod, and the build, because the safe button is marked. Real keyboard."""

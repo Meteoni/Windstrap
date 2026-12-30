@@ -254,8 +254,8 @@ inline void set_accessible_name(const DependencyObject& control, std::wstring_vi
     Automation::AutomationProperties::SetName(control, value);
 }
 
-// Ask a question. Escape, and another dialog that is already open, count as no.
-inline Windows::Foundation::IAsyncOperation<bool> confirm(XamlRoot root, hstring title, hstring detail, hstring yes, hstring no,
+// A question, or a message if there is nothing to agree to.
+inline ContentDialog dialog_with(const XamlRoot& root, const hstring& title, const hstring& detail, const hstring& yes, const hstring& no,
     ContentDialogButton preferred = ContentDialogButton::Close) {
     ContentDialog dialog;
     dialog.XamlRoot(root);
@@ -264,7 +264,12 @@ inline Windows::Foundation::IAsyncOperation<bool> confirm(XamlRoot root, hstring
     dialog.PrimaryButtonText(yes);
     dialog.CloseButtonText(no);
     dialog.DefaultButton(preferred);
-    try { co_return co_await dialog.ShowAsync() == ContentDialogResult::Primary; }
+    return dialog;
+}
+
+// Ask a question. Escape, and another dialog that is already open, count as no.
+inline Windows::Foundation::IAsyncOperation<bool> confirm(XamlRoot root, hstring title, hstring detail, hstring yes, hstring no) {
+    try { co_return co_await dialog_with(root, title, detail, yes, no).ShowAsync() == ContentDialogResult::Primary; }
     catch (const hresult_error&) { co_return false; }
 }
 
