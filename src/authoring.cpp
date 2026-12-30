@@ -15,6 +15,7 @@
 #include <cwctype>
 #include <limits>
 #include <map>
+#include <ranges>
 #include <regex>
 #include <set>
 
@@ -513,19 +514,19 @@ static std::string checked_app_id(const Json& project) {
     return id;
 }
 
+// The name only depends on the app and its output, so a later build finds what an interrupted one left behind.
+static fs::path work_folder(const fs::path& output, const std::string& app_id) { return output.parent_path() / (L".windstrap-" + wide(app_id)); }
+
 static fs::path output_folder(const Json& project, const fs::path& project_directory) {
     auto output = fs::absolute(project_directory / wide(project.at("output").get<std::string>())).lexically_normal();
     if (output != output.root_path() && !output.has_filename()) output = output.parent_path();
     if (output == output.root_path()) throw std::runtime_error("Choose a folder below the drive root.");
-    // The linker replaces each % in the folder that it works in with a random character. From about 200 characters on, nothing in the app works.
+    // The linker replaces each % in the folder that it works in with a random character.
     if (output.parent_path().native().find(L'%') != std::wstring::npos) throw std::runtime_error("Choose a folder that isn't inside one with % in its name. The compiler can't write there.");
     if (output.native().size() > 198) throw std::runtime_error("Choose a folder with a shorter path. The app wouldn't work there.");
     return output;
 }
 static fs::path export_folder(const fs::path& output) { return output.parent_path() / (output.filename().wstring() + L" Windhawk"); }
-
-// The name only depends on the app and its output, so a later build finds what an interrupted one left behind.
-static fs::path work_folder(const fs::path& output, const std::string& app_id) { return output.parent_path() / (L".windstrap-" + wide(app_id)); }
 
 static constexpr auto export_catalog = L"build-identity.json";
 
@@ -577,16 +578,46 @@ static void check_overwriting(const fs::path& folder, const Json& files, const J
     }
 }
 
-static void move_into_place(const fs::path& from, const fs::path& to, DWORD flags = 0, const fs::path& in_use = {}) {
+static void move_into_place(const fs::path& from, const fs::path& to, DWORD flags = 0) {
     for (int attempt = 0;; ++attempt) {
         if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH | flags)) return;
         DWORD error = GetLastError();
         if (attempt == 60 || (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION)) {
-            win_error(("Cannot write " + utf8((in_use.empty() ? to : in_use).wstring()) + ". Close programs that use it").c_str(), error);
+            win_error(("Cannot write " + utf8(to.wstring()) + ". Close programs that use it").c_str(), error);
         }
         Sleep(100);
     }
 }
+
+// Replaces files in a folder so that the ones from before can come back.
+struct Replacement {
+    fs::path folder, earlier; // `earlier` keeps copies of what was there.
+    std::vector<fs::path> placed;
+
+    void place(const fs::path& from, const fs::path& file) {
+        const auto to = (folder / file).make_preferred();
+        for (const auto& target : {to, earlier / file}) fs::create_directories(target.parent_path());
+        if (fs::exists(to)) fs::copy_file(to, earlier / file);
+        move_into_place(from, to, MOVEFILE_REPLACE_EXISTING);
+        placed.push_back(file);
+    }
+    // Returns the files that another program keeps in place. The first file lists the others, so it stays with them.
+    std::string undo() {
+        std::string left;
+        std::error_code ignored;
+        for (const auto& file : placed | std::views::reverse) {
+            if (!left.empty() && file == placed.front()) break;
+            const auto to = (folder / file).make_preferred();
+            try {
+                if (fs::exists(earlier / file)) move_into_place(earlier / file, to, MOVEFILE_REPLACE_EXISTING);
+                else fs::remove(to);
+            } catch (const std::exception&) { left += '\n' + utf8(to.wstring()); }
+            for (auto parent = file.parent_path(); !parent.empty(); parent = parent.parent_path()) fs::remove(folder / parent, ignored); // Fails if there is anything else.
+        }
+        fs::remove(folder, ignored);
+        return left;
+    }
+};
 
 static void remove_folder(const fs::path& folder) {
     std::error_code error;
@@ -947,41 +978,36 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
         Json known = Json::array();
         for (const auto& before : earlier) for (const auto& file : before.catalog.at("inventory")) known.push_back(file);
         check_overwriting(output, catalog["inventory"], known);
-        if (export_windhawk) {
-            const auto files = inventory(export_stage, {}, export_catalog);
-            check_overwriting(exported, files, earlier_exported);
-            fs::create_directories(exported);
-            // List the earlier files as well until all is done, so that the next build knows them if this one is interrupted.
-            identity["inventory"] = files;
-            for (const auto& file : earlier_exported) identity["inventory"].push_back(file);
-            save_json(exported / export_catalog, identity);
-            for (size_t index = 1; index < files.size(); ++index) {
-                const auto file = wide(files[index].get<std::string>());
-                fs::create_directories((exported / file).parent_path());
-                move_into_place(export_stage / file, exported / file, MOVEFILE_REPLACE_EXISTING);
-            }
-            if (remove_files(exported, earlier_exported, files)) {
-                identity["inventory"] = files;
-                save_json(exported / export_catalog, identity);
-            }
-        }
-        // The app stays the earlier build until its program is replaced.
-        const auto internal = output / L"app", shared = output / archive_name, earlier_archive = scratch / L"earlier.zip";
+        const auto export_files = export_windhawk ? inventory(export_stage, {}, export_catalog) : Json::array();
+        check_overwriting(exported, export_files, earlier_exported);
+        // The app stays the earlier build until its program is replaced. If that fails, everything from before has to be back.
+        const auto internal = output / L"app";
+        Replacement new_export{exported, scratch / L"earlier-export", {}}, new_zip{output, scratch / L"earlier-zip", {}};
         try {
+            if (export_windhawk) {
+                // List the earlier files as well until all is done, so that the next build knows them if this one is interrupted.
+                identity["inventory"] = export_files;
+                for (const auto& file : earlier_exported) identity["inventory"].push_back(file);
+                save_json(export_stage / export_catalog, identity);
+                for (const auto& file : export_files) new_export.place(export_stage / wide(file.get<std::string>()), wide(file.get<std::string>()));
+            }
             fs::create_directories(internal);
-            // Another program can have the earlier zip open. Find out while the app can still stay as it is.
-            if (fs::exists(archive) && fs::exists(shared)) move_into_place(shared, earlier_archive, 0, shared);
             move_into_place(built, internal / build);
+            if (fs::exists(archive)) new_zip.place(archive, archive_name);
             move_into_place(program, output / filename, MOVEFILE_REPLACE_EXISTING);
-        } catch (...) {
+        } catch (const std::exception& error) {
             std::error_code ignored;
-            if (fs::exists(earlier_archive, ignored)) fs::rename(earlier_archive, shared, ignored);
             remove_folder(internal / build);
-            for (const auto& empty : {internal, output}) fs::remove(empty, ignored); // Fails if there is anything else.
-            throw;
+            fs::remove(internal, ignored); // Fails if there is anything else.
+            const auto left = new_zip.undo() + (export_windhawk ? new_export.undo() : "");
+            if (left.empty()) throw;
+            throw std::runtime_error(std::string(error.what()) + "\nThe app is still the earlier build, but another program keeps these new files in place:" + left);
         }
         for (const auto& before : earlier) remove_files(output, before.catalog.at("inventory"), catalog["inventory"]);
-        if (fs::exists(archive)) move_into_place(archive, shared, MOVEFILE_REPLACE_EXISTING);
+        if (export_windhawk && remove_files(exported, earlier_exported, export_files)) try {
+            identity["inventory"] = export_files;
+            save_json(exported / export_catalog, identity);
+        } catch (const std::exception&) {} // The longer list does no harm.
         remove_folder(scratch);
     } catch (...) {
         remove_folder(scratch);

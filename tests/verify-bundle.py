@@ -12,6 +12,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 import zipfile
 import zlib
@@ -353,6 +354,45 @@ def verify_zip(kit, artifacts, fixture):
     return "The zip for sharing had the whole app, and no settings, logs, or other files"
 
 
+def verify_failed_publish(kit, artifacts, fixture):
+    """If a build can't be published, the app, its zip, and the export for Windhawk stay as they were."""
+    folder = artifacts / "publish"
+    folder.mkdir()
+    text = fixture.read_text(encoding="utf-8")
+    module, = (line.split()[-1] for line in text.splitlines() if line.startswith("// @id"))
+    first, second = folder / "first.wh.cpp", folder / "second.wh.cpp"
+    first.write_text(text, encoding="utf-8")
+    second.write_text(text.replace(module, "added"), encoding="utf-8")
+    project = {"version": 1, "appId": str(uuid.uuid4()), "name": "Publish", "output": str(folder / "app"), "exportWindhawk": True, "zip": True,
+               "modules": [{"source": str(first)}]}
+    bundle, export = folder / "app", folder / "app Windhawk"
+    contents = lambda: {file: file.read_bytes() for root in (bundle, export) for file in root.rglob("*") if file.is_file()}
+    program, library = bundle / "Publish.exe", export / "x64" / f"{module}.dll"
+
+    build(kit, folder, project)
+    before = contents()
+    first.write_text(text + "\n// Changed\n", encoding="utf-8")
+    project["modules"].append({"source": str(second)})
+    for used in (program, library, bundle / "Publish.zip"):
+        with used.open("rb"):  # Python doesn't let others replace it meanwhile.
+            build(kit, folder, project, f"{used.name}. Close programs that use it")
+        assert contents() == before, f"A build that failed because of {used.name} left changes"
+    print("A build that couldn't be published left the app, its zip, and the export for Windhawk as they were")
+
+    with concurrent.futures.ThreadPoolExecutor() as pool, program.open("rb"):
+        attempt = pool.submit(build, kit, folder, project, f"keeps these new files in place:\n{export / 'x64' / 'added.dll'}\n")
+        while not (export / "x64/added.dll").exists():
+            assert not attempt.done(), attempt.result()
+            time.sleep(0.01)
+        with (export / "x64/added.dll").open("rb"):
+            attempt.result()
+    left = contents()
+    assert {file for file in left if left[file] != before.get(file)} == {export / "x64/added.dll", export / "build-identity.json"} and before.keys() <= left.keys()
+    build(kit, folder, project)
+    assert library.is_file() and (export / "added.wh.cpp").is_file()
+    print("A build that couldn't put a file of the export back named it, and the next one went on from there")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kit", nargs="?", type=pathlib.Path, default=ROOT / "dist" / "Windstrap")
@@ -428,10 +468,13 @@ def main():
     print("Malformed settings, an incompatible architecture, and code that doesn't compile were rejected; last bundle stayed usable")
     with concurrent.futures.ThreadPoolExecutor() as pool:
         zipped = pool.submit(verify_zip, kit, artifacts, fixture)
+        others = [pool.submit(check, kit, artifacts, fixture) for check in (verify_failed_publish,)]
         verify_source_encoding(kit, artifacts, example, fixture)
         verify_combined(kit, artifacts)
         verify_architectures(kit, artifacts)
         print(zipped.result())
+        for check in others:
+            check.result()
     if args.reference_mods:
         verify_variants(kit, artifacts, ROOT / "examples" / "desktop-tools.json", "desktop-tools")
 
