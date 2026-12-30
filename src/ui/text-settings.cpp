@@ -3,12 +3,12 @@
 #define YAML_DECLARE_STATIC
 #include <yaml.h>
 #include <algorithm>
-#include <array>
 #include <charconv>
 #include <climits>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <format>
 #include <optional>
 #include <regex>
 
@@ -17,16 +17,22 @@ namespace kit {
 static std::string yaml_text(const std::string& value) {
     static constexpr std::string_view words[]{"true", "false", "null", "yes", "no", "on", "off", "y", "n", ".inf", ".nan"};
     const auto is_word = [&](std::string_view word) { return _stricmp(value.c_str(), word.data()) == 0; };
-    const auto unprintable = [](unsigned char character) { return character < 0x20 || character == 0x7F; };
+    const auto unprintable = [](unsigned char character) { return character < 0x20; };
+    // Characters that YAML doesn't allow, or takes for line breaks or a byte order mark, also between quotes.
+    const auto special = [](wchar_t character) {
+        return (character >= 0x7F && character <= 0x9F) || character == 0x2028 || character == 0x2029 || character == 0xFEFF || character >= 0xFFFE;
+    };
     const bool plain = !value.empty() && value.front() != ' ' && value.back() != ' ' && value.back() != ':'
         && !std::strchr("-?:,[]{}#&*!|>'\"%@`~=<", value.front())
         && value.find(": ") == value.npos && value.find(" #") == value.npos
         && std::ranges::none_of(value, unprintable) && std::ranges::none_of(words, is_word)
         // Numbers, dates and times.
         && !(std::strchr("0123456789.+", value.front()) && value.find_first_not_of("0123456789abcdefABCDEFxXo.:+-_") == value.npos)
-        // Line breaks and a byte order mark in Unicode.
-        && std::ranges::none_of(std::array{"\xC2\x85", "\xE2\x80\xA8", "\xE2\x80\xA9", "\xEF\xBB\xBF"}, [&](auto mark) { return value.find(mark) != value.npos; });
-    return plain ? value : Json(value).dump();
+        && std::ranges::none_of(wide(value), special);
+    if (plain) return value;
+    std::wstring quoted;
+    for (const auto character : wide(Json(value).dump())) quoted += special(character) ? std::format(L"\\u{:04x}", static_cast<unsigned>(character)) : std::wstring(1, character);
+    return utf8(quoted);
 }
 
 // Render settings in their own order.

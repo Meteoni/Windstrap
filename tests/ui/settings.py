@@ -302,6 +302,21 @@ def numbers_as_text(run):
 
 
 @scenario("editors")
+def special_characters_as_text(run):
+    """Characters that YAML doesn't allow, or takes for line breaks, stay as they are in settings that go through the text. Others aren't escaped."""
+    special = "a\x7fb\x80c\x85d\x9fe\u2028f\u2029g\ufeffh\ufffei\uffffj"
+    readable = "\u00a0\u00fc: \u65e5\u672c \U0001F600"
+    values = {"Color": special, "Extra": readable}
+    app = run.app("editors", files={"editors/settings.json": {"version": 1, "sparse": True, "values": values, "draft": values, "yaml": ""}})
+    window = app.open_settings()
+    yaml = as_text(window)
+    assert readable in yaml.value, ascii(yaml.value)
+    yaml.set(yaml.value + "\nSize: 3\n")
+    apply(window)
+    saves(app, "editors", Color=special, Extra=readable, Size=3)
+
+
+@scenario("editors")
 def mistake_while_the_module_changes(run):
     """What is wrong with the settings stays on the page when the module is turned off or on. That doesn't answer it."""
     app = run.app("editors")
