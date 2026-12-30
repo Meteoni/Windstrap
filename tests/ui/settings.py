@@ -302,6 +302,30 @@ def numbers_as_text(run):
 
 
 @scenario("editors")
+def mistake_while_the_module_changes(run):
+    """What is wrong with the settings stays on the page when the module is turned off or on. That doesn't answer it."""
+    app = run.app("editors")
+    window = app.open_settings()
+    switch, yaml = window.find("Button", id="EntryEnabled"), as_text(window)
+
+    def lasts(what):
+        until(what, lambda: what in status(window))
+        for on in (False, True):
+            switch.turn(on)
+            equals("the state", lambda: app.state("editors"), "running" if on else "stopped")
+            until("the switch", lambda: switch.enabled and switch.on == on)
+            stays(what, lambda: what in status(window))
+    yaml.set("Slide: 101")
+    apply(window)
+    lasts("Slide expects an integer between 0 and 100")
+    advanced(window)
+    lasts("Slide expects an integer between 0 and 100")
+    window.find("Edit", "Settings of Editors Mod as JSON").set("{")
+    window.find("Button", "Save").press()
+    lasts("Invalid JSON data")
+
+
+@scenario("editors")
 def values_from_before_a_range(run):
     """A number that was saved before the mod gave it a range stays, and is shown as it is, until the user changes it."""
     app = run.app("editors")

@@ -58,10 +58,11 @@ struct Reset {
 struct Notice {
     std::wstring text;
     bool failed = false;
+    bool about_settings = false; // Nothing that the module does later answers it.
 
     Notice() = default;
     template <std::convertible_to<std::wstring_view> Text>
-    Notice(const Text& text, bool failed = false) : text(std::wstring_view(text)), failed(failed) {}
+    Notice(const Text& text, bool failed = false, bool about_settings = false) : text(std::wstring_view(text)), failed(failed), about_settings(about_settings) {}
     void clear() { *this = Notice(); }
     Status status() const { return {failed ? Status::Kind::error : Status::Kind::none, text}; }
 };
@@ -327,7 +328,7 @@ struct SettingsWindow {
                 page.yaml_text = page.committed_yaml = written;
             } catch (const std::exception&) {
                 page.damaged = true;
-                page.notice = {L"Could not load saved settings. Apply to replace them with the ones shown here.", true};
+                page.notice = {L"Could not load saved settings. Apply to replace them with the ones shown here.", true, true};
             }
             page.collapsed = Json::object();
             try {
@@ -618,8 +619,8 @@ struct SettingsWindow {
             page.read_controller();
             // The status says what happened.
             if (!before.first.empty() && before != std::pair(page.controller_state, page.enabled)) {
-                page.notice.clear();
-                if (current && std::ranges::any_of(entries[*current].modules, [&](size_t index) { return &pages[index] == &page; })) notice.clear();
+                if (!page.notice.about_settings) page.notice.clear();
+                if (!notice.about_settings && current && std::ranges::any_of(entries[*current].modules, [&](size_t index) { return &pages[index] == &page; })) notice.clear();
             }
         }
         DWORD pid = 0;
@@ -2228,8 +2229,8 @@ void SettingsWindow::render_advanced(const Entry& entry, StackPanel panel) {
                     page->replace_draft(merge_defaults(page->defaults, settings_from_yaml(values.dump(), page->schema), true));
                     page->yaml_text.clear();
                     page->typed.erase("yaml");
-                } catch (const Json::exception&) { return tell({L"Invalid JSON data", true}); }
-                catch (const std::exception& error) { return tell({wide(error.what()), true}); }
+                } catch (const Json::exception&) { return tell({L"Invalid JSON data", true, true}); }
+                catch (const std::exception& error) { return tell({wide(error.what()), true, true}); }
                 notice.clear();
                 *kept = box.Text();
                 page->typed.erase("json");
@@ -2558,7 +2559,7 @@ void SettingsWindow::apply(ModulePage& page) {
             : L"Settings saved, but the app did not respond.", !done};
         page.saved_at = done ? GetTickCount64() : 0;
         page.read_controller(); // Applying can start the module. poll() would clear the notice because of that.
-    } catch (const std::exception& error) { page.notice = {L"Could not save settings. " + wide(error.what()), true}; }
+    } catch (const std::exception& error) { page.notice = {L"Could not save settings. " + wide(error.what()), true, true}; }
     refresh_status();
 }
 
@@ -2580,9 +2581,9 @@ bool SettingsWindow::read_texts(bool open_mistake) {
             page.notice.clear();
             continue;
         } catch (const SettingsTextError& error) {
-            page.notice = {wide(error.what()), true};
+            page.notice = {wide(error.what()), true, true};
             line = error.line;
-        } catch (const std::exception& error) { page.notice = {wide(error.what()), true}; }
+        } catch (const std::exception& error) { page.notice = {wide(error.what()), true, true}; }
         if (open_mistake) {
             if (advanced) {
                 advanced = false;
