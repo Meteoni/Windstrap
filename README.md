@@ -8,9 +8,15 @@ Mods are loaded by a bundled copy of Windhawk's own engine, whether they run in 
 
 <img src="docs/screenshots/home.png" width="800" alt="The Home page of a bundled app named MultiWM, with four modules that are running, each with a Settings button and a switch">
 
-## Bundle an app
+## Get Windstrap
 
-After [building Windstrap](#build-windstrap-from-source), open **Windstrap.exe** in `dist/Windstrap`. Keep the `app` folder beside it.
+Download the zip from the [latest release](https://github.com/Meteoni/Windstrap/releases/latest), extract it, and open **Windstrap.exe**. Keep the `app` folder beside it. You need 64-bit (x64) Windows 11. The programs aren't signed, so Windows may warn you when you first open them.
+
+To update Windstrap, close it and replace `Windstrap.exe` and the `app` folder with the new ones. Keep `data`, which has your projects.
+
+You can also [build it from source](#build-windstrap-from-source). It's in `dist/Windstrap` then.
+
+## Bundle an app
 
 1. Drop your `.wh.cpp` files in the window or choose **Add mods…**.
 2. On the **App** page, set the name and icon.
@@ -69,7 +75,7 @@ To update an app, quit it and copy the new version's `.exe` and `app` folder ove
 - Modules with many groups of settings show each group on its own page, with a search box for all of them.
 - **Visual** and **Text**, on each module's page, switch between the settings form and the same settings as YAML.
 - **Advanced**, on each module's page, follows the Advanced tab in Windhawk: debug logging, mod settings as JSON, and, for mods that load into other programs, custom process inclusion and exclusion lists. It can also restart the module.
-- **Startup**, at the bottom of the sidebar, starts the app in the tray when you sign in. **Administrator** lets modules reach programs that run as administrator, without a prompt each time, but so can any program that changes the app's folder. In a folder such as `C:\Tools`, other accounts on the PC can change it too. It's a task in Task Scheduler, so turn it off before you delete the app, and turn it on again if you move or rename the app.
+- **Startup**, at the bottom of the sidebar, starts the app in the tray when you sign in. **Administrator** lets modules reach programs that run as administrator, without a prompt each time, but so can any program that changes the app's folder. In a folder such as `C:\Tools`, other accounts on the PC can change it too. The app asks before it turns this on if its programs or libraries can be changed without administrator rights. It's a task in Task Scheduler, so turn it off before you delete the app, and turn it on again if you move or rename the app.
 - **Start in tray**, above it, is on by default. Turn it off to open the app's window as well when it starts with Windows. In an app without an icon of its own, it's called **Start hidden**.
 - Closing the window leaves the modules running. **Quit** is at the bottom of the sidebar and in the tray menu.
 - In a single-module app, these are under **Advanced**, as **Start in tray**, **Run at startup**, and **Quit**.
@@ -88,7 +94,7 @@ Mods that use symbols download them from Microsoft the first time they load, whi
 
 ## Command line
 
-A project is a JSON file, and the command-line bundler builds the same files. The examples use mods from this repository.
+A project is a JSON file, and the command-line bundler builds the same files. The examples use mods from this repository and a Windstrap [built in it](#build-windstrap-from-source). In the download, the same programs are `Windstrap.exe` and `app\Bundle.exe`.
 
 ```powershell
 & '.\dist\Windstrap\Windstrap.exe' '.\examples\combined-demo.json'

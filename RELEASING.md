@@ -1,6 +1,6 @@
 # Preparing a Windstrap release
 
-The Git source tree contains the build scripts, public example, and tests. Dependency caches, generated bundles, local handoff files, screenshots, and reference mod copies stay in the development workspace.
+The Git source tree contains the build scripts, public example, and tests. Dependency caches, generated bundles, local handoff files, screenshots other than the README's in `docs/screenshots`, and reference mod copies stay in the development workspace.
 
 ## Source release
 
