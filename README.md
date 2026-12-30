@@ -136,6 +136,15 @@ python tests/verify-ui.py --only settings --only window/back-to-the-overview
 
 `--only` runs one area or scenario. For each failure, a picture of every window, its UI tree, and the app's data are saved in `build\ui-failures`.
 
+The same script can also take random walks, which aren't part of a normal run:
+
+```powershell
+python tests/verify-ui.py --walk settings --seeds 5
+python tests/verify-ui.py --walk bundler --seed 7 --shorten
+```
+
+A walk takes 200 random actions in Settings or in the Bundler and compares the window, the files, and the app with a model after each. It fails if a window crashes, freezes, or is empty, shows something else than what is saved, loses unsaved edits without asking, shows an error that doesn't name what failed, or leaves a process after Quit. The same seed always gives the same actions. `--shorten` repeats a failed walk with fewer steps and writes the ones that are needed to `build\walks`, where `--steps` can read them.
+
 `verify-flags.py` checks that mods are compiled with the same flags as in Windhawk. `check-mods.py` bundles every mod in a folder, such as a copy of [windhawk-mods](https://github.com/ramensoftware/windhawk-mods), and lists the ones that can't be. Name some mods to check only those:
 
 ```powershell

@@ -275,4 +275,12 @@ def sizes(folder):
             "groups": [{"id": "group:pair", "name": "Pair", "description": LONG, "modules": ["first", "second"]}], "tray": MENU}
 
 
-APPS = {recipe.__name__: recipe for recipe in (sizes, editors, several, forms, talk, states, icons, halves, symbols)}
+def walk(folder):
+    """For the random walks: the entries of Several, one with every kind of setting, and a tray menu that also switches the combined module."""
+    app = several(folder)
+    menu = app["tray"]["items"]
+    return app | {"name": "Walk", "modules": app["modules"] + [{"source": str(mod(folder, "editors", "Editors Mod", EDITORS))}],
+                  "tray": app["tray"] | {"items": [*menu[:3], {"action": "toggle", "module": "group:pair"}, *menu[3:]]}}
+
+
+APPS = {recipe.__name__: recipe for recipe in (sizes, editors, several, forms, talk, states, icons, halves, symbols, walk)}

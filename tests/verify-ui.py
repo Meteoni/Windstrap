@@ -7,10 +7,12 @@ import argparse
 import concurrent.futures
 import contextlib
 import faulthandler
+import importlib
 import importlib.util
 import json
 import os
 import pathlib
+import random
 import re
 import shutil
 import subprocess
@@ -24,6 +26,7 @@ import uuid
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 VENV = ROOT / "build" / "venv"
 FAILURES = ROOT / "build" / "ui-failures"
+WALKS = ROOT / "build" / "walks"
 AREAS = ("settings", "advanced", "home", "bundler", "window")
 
 if not importlib.util.find_spec("comtypes"):
@@ -34,9 +37,9 @@ if not importlib.util.find_spec("comtypes"):
                      "  python -m venv build\\venv\n  build\\venv\\Scripts\\python -m pip install comtypes")
 
 sys.path.insert(0, str(ROOT / "tests"))
-from ui import driver, windows_settings
+from ui import driver, walk, windows_settings
 from ui.apps import APPS
-from ui.scenario import SCENARIOS
+from ui.scenario import SCENARIOS, Scenario
 
 
 class Run:
@@ -235,6 +238,49 @@ def perform(run, scenario):
     return f"    {where}\n    {error}\n    {evidence}"
 
 
+def walk_scenario(kind, label, steps):
+    """The steps of a walk as a scenario. What it did is noted in build\\walks, also if the run ends early."""
+    WALKS.mkdir(parents=True, exist_ok=True)
+    log = WALKS / f"{kind.name}-{label}.txt"
+    log.write_text("", encoding="utf-8")
+
+    def note(line):
+        with log.open("a", encoding="utf-8") as file:
+            file.write(line + "\n")
+    return Scenario("walk", f"{kind.name}-{label}", walk.walk(kind, steps, note), kind.apps, 120 + 12 * len(steps))
+
+
+def shorten_walk(run, kind, label, steps, reached):
+    """Leave out steps of a walk while it still breaks the same rule. Writes down what is left, for --steps."""
+    def failure(steps):
+        outcome = perform(run, walk_scenario(kind, f"{label}-shorter", steps))
+        driver.deadline = None
+        run.finish()
+        return re.search(r"Rule (\d)", outcome)[1] if outcome and "Rule " in outcome else None
+    steps = steps[:reached]
+    if not (rule := failure(steps)):
+        return "    It passes when it is repeated up to that step"
+
+    def fails(part):
+        left = walk.possible(kind, part)
+        print(f"    {len(left)} steps", flush=True)
+        return len(left) < len(steps) and failure(left) == rule
+    least = walk.possible(kind, walk.shorten(steps, fails))
+    file = WALKS / f"{kind.name}-{label}.json"
+    file.write_text(json.dumps(least, ensure_ascii=False, indent=1), encoding="utf-8")
+    return "\n".join([f"    Fewest steps, also in {file}:", *(f"      {name} {json.dumps(choice, ensure_ascii=False)}" for name, choice in least)])
+
+
+def walks(args):
+    """The walks that were asked for, as (kind, label, steps)."""
+    kind = importlib.import_module(f"ui.walk_{args.walk}")
+    if args.steps:
+        return [(kind, args.steps.stem, json.loads(args.steps.read_text(encoding="utf-8")))]
+    first = random.randrange(100000) if args.seed is None else args.seed
+    print(f"Seeds {first} to {first + args.seeds - 1}, {args.actions} actions each", flush=True)
+    return [(kind, f"seed-{seed}", walk.plan(kind, seed, args.actions)) for seed in range(first, first + args.seeds)]
+
+
 def main():
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description=__doc__)
@@ -243,6 +289,13 @@ def main():
     parser.add_argument("--list", action="store_true", help="list the scenarios instead of running them")
     parser.add_argument("--limit", type=int, default=2700, help="seconds after which the whole run is ended (default: 2700)")
     parser.add_argument("--keep", action="store_true", help="keep the bundled apps in build\\ui-*")
+    parser.add_argument("--walk", choices=("settings", "bundler"), help="take random actions in this window instead of running scenarios. See walk.py")
+    parser.add_argument("--seed", type=int, help="the first seed of the walks. The same seed gives the same actions (default: a random one)")
+    parser.add_argument("--seeds", type=int, default=1, help="how many walks to take, each with the next seed (default: 1)")
+    parser.add_argument("--actions", type=int, default=200, help="how many actions a walk has (default: 200)")
+    parser.add_argument("--steps", type=pathlib.Path, help="take the steps in this file, which --shorten wrote")
+    parser.add_argument("--shorten", action="store_true", help="repeat a walk that failed with fewer steps, until none can be left out")
+    parser.add_argument("--plan", action="store_true", help="print the steps instead of taking them")
     args = parser.parse_args()
 
     names = lambda scenario: (scenario.area, f"{scenario.area}/{scenario.name}")
@@ -253,6 +306,14 @@ def main():
         for scenario in chosen:
             print(f"{scenario.area}/{scenario.name}  {(scenario.run.__doc__ or '').strip().splitlines()[0] if scenario.run.__doc__ else ''}")
         return 0
+    planned = {}
+    if args.walk:
+        planned = {f"walk/{kind.name}-{label}": (kind, label, steps) for kind, label, steps in walks(args)}
+        if args.plan:
+            for label, (_, _, steps) in planned.items():
+                print(label, *(f"{name} {json.dumps(choice, ensure_ascii=False)}" for name, choice in steps), sep="\n")
+            return 0
+        chosen = [walk_scenario(*how) for how in planned.values()]
     kit = args.kit.resolve()
     if not (kit / "app" / "Bundle.exe").is_file():
         parser.error(f"build Windstrap first; could not find {kit / 'app' / 'Bundle.exe'}")
@@ -282,6 +343,8 @@ def main():
                 failed.append(label)
             driver.deadline = None
             run.finish()
+            if problem and args.shorten and (reached := re.search(r"(?:after|in) step (\d+):", problem)):
+                print(shorten_walk(run, *planned[label], int(reached[1])), flush=True)
     finally:
         run.restore_windows()
         run.remove_tasks()
@@ -289,7 +352,7 @@ def main():
         processes.limit(0)  # Otherwise closing the job would end this process before it returns its result.
         if not args.keep:
             shutil.rmtree(folder, ignore_errors=True)
-    print(f"{len(chosen) - len(failed)} of {len(chosen)} scenarios passed in {time.monotonic() - began:.0f} s")
+    print(f"{len(chosen) - len(failed)} of {len(chosen)} {'walks' if args.walk else 'scenarios'} passed in {time.monotonic() - began:.0f} s")
     if failed:
         print("Failed: " + ", ".join(failed))
     return 1 if failed else 0
