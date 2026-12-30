@@ -274,8 +274,12 @@ def quick_clicks(run):
     equals("the module's state", lambda: app.state("plain"), "running")
     agree = lambda: switch.enabled and app.state("plain") == ("running" if app.options("plain").get("enabled", True) else "stopped") and \
         switch.on == app.options("plain").get("enabled", True)
+    preferences = app.data / "plain" / "preferences.json"
+    saved = lambda: preferences.stat().st_mtime_ns if preferences.exists() else 0
     for count in (2, 5, 4):
+        before = saved()
         switch.click(count=count)
+        until("a click to arrive", lambda: saved() != before)  # Until then, everything still agrees as before.
         until("agreement", agree, 10)
         stays("the switch, the file, and the module agree", agree)
         assert "enabled" in app.options("plain"), "No click arrived"
