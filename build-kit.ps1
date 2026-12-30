@@ -50,12 +50,15 @@ function Invoke-Checked([string]$program, [string[]]$arguments) {
 
 # Download a pinned file, and keep it only if it is the one this script was written for.
 function Get-Pinned([string]$url, [string]$destination, [string]$hash) {
-    if (!(Test-Path $destination)) { Invoke-Checked curl.exe @('-fLsS', $url, '-o', $destination) }
-    $actual = (Get-FileHash -LiteralPath $destination).Hash
+    if ((Test-Path -LiteralPath $destination) -and (Get-FileHash -LiteralPath $destination).Hash -eq $hash) { return }
+    # An interrupted download only leaves the .part file, which the next one replaces.
+    Invoke-Checked curl.exe @('-fLsS', $url, '-o', "$destination.part")
+    $actual = (Get-FileHash -LiteralPath "$destination.part").Hash
     if ($actual -ne $hash) {
-        Move-Item -LiteralPath $destination "$destination.rejected" -Force
+        Move-Item -LiteralPath "$destination.part" "$destination.rejected" -Force
         throw "$url has an unexpected SHA-256 hash: $actual. It was kept as $destination.rejected."
     }
+    Move-Item -LiteralPath "$destination.part" $destination -Force
 }
 
 if ($Restore) {
@@ -159,7 +162,7 @@ if ($Target -in 'All','Runtime') {
         }
     }
     New-Item -ItemType Directory -Force "$app/runtime" | Out-Null
-    $flags = @('--driver-mode=g++','--target=x86_64-w64-windows-gnu','-fuse-ld=lld','-stdlib=libc++','-std=c++23','-O2','-static','-DUNICODE','-D_UNICODE',"-I$deps/include")
+    $flags = @('--driver-mode=g++','--target=x86_64-w64-windows-gnu','-fuse-ld=lld','-stdlib=libc++','-std=c++23','-O2','-static','-DUNICODE','-D_UNICODE','-D_WIN32_WINNT=0x0A00','-DNTDDI_VERSION=0x0A000008',"-I$deps/include")
     # Left by builds from before tool mods ran in the engine.
     Remove-Item -LiteralPath "$app/runtime/Worker.exe", "$app/runtime/windhawk.dll", "$app/runtime/worker-imports.manifest" -ErrorAction Ignore
     New-Item -ItemType Directory -Force "$build/native/ModHost" | Out-Null
@@ -172,6 +175,7 @@ if ($Target -in 'All','Runtime') {
 
     Invoke-Checked $clang ($flags + @('-municode',"$root/src/cli.cpp","$root/src/authoring.cpp",'-lbcrypt','-lole32','-o',"$app/Bundle.exe"))
     Invoke-Checked $clang ($flags + @('-municode',"$root/tests/fixtures/protection.cpp",'-o',"$build/native/Protection.exe")) # Only for verify-bundle.py
+    Invoke-Checked $clang ($flags + @('-municode',"$root/tests/fixtures/saving.cpp",'-o',"$build/native/Saving.exe")) # Only for verify-bundle.py
 }
 
 if ($Target -ne 'Runtime') {

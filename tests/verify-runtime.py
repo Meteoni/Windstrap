@@ -957,6 +957,16 @@ def timing_other_error(app):
     passed("a change of one module keeps the error of another")
 
 
+def timing_error_of_one(app):
+    with app.held(f"engine/Mods/{INJECTED}.ini"):
+        assert not app.ask(DISABLE, INJECTED)
+        assert app.runs(OTHER), f"It got the error of the module before it: {app.situation(OTHER)}"
+    app.wait("off once its file is free", app.rests, INJECTED)
+    assert app.ask(ENABLE, INJECTED) == 1
+    app.wait("on again", app.runs, INJECTED)
+    passed("the error of a module isn't reported for the ones after it")
+
+
 def timing_failed_disable(app):
     with app.held(f"engine/Mods/{INJECTED}.ini"):
         assert not app.ask(DISABLE, INJECTED)

@@ -60,7 +60,7 @@ struct TrayHost {
         void save_report() {
             // This is only what Settings shows, so go on without it and try again later, for example when the file is in use.
             try {
-                save_json(state / L"controller.json", reported, false); // Every start writes it again, so a power cut may lose it.
+                save_json(state / L"controller.json", reported, OnDisk::any); // Every start writes it again, so a power cut may lose it.
                 unsaved = false;
             } catch (const std::exception&) {
                 unsaved = true;
@@ -78,7 +78,7 @@ struct TrayHost {
             if (unreadable) throw std::runtime_error("The saved options can't be read");
             auto changed = preferences;
             changed.update(changes);
-            save_json(preferences_file(state), changed);
+            save_json(preferences_file(state), changed, OnDisk::soon);
             preferences = std::move(changed);
         }
         Json saved_settings() const {
@@ -168,7 +168,7 @@ struct TrayHost {
         }
         try {
             fs::create_directories(state);
-            if (!fs::exists(state / L"host.json")) save_json(state / L"host.json", load_host_state());
+            if (!fs::exists(state / L"host.json")) save_json(state / L"host.json", load_host_state(), OnDisk::soon);
             else write_file(state / L"host.json.tmp", {}); // Another program may only have the file itself open.
         } catch (const std::exception&) {
             throw std::runtime_error(utf8(name) + " can't save changes in its folder. Move it to another one.");
@@ -228,7 +228,7 @@ struct TrayHost {
                 flatten_values(draft, values);
                 if (!fs::exists(path) || values != stored["values"] || declared != stored.value("declared", Json())) {
                     save_json(path, {{"version", 1}, {"sparse", sparse}, {"values", values}, {"draft", draft},
-                        {"yaml", stored.value("yaml", "")}, {"declared", declared}});
+                        {"yaml", stored.value("yaml", "")}, {"declared", declared}}, OnDisk::soon);
                 }
             } catch (const std::exception&) {} // Leave a damaged snapshot available for repair in Settings.
             module.own_menu = definition.value("trayMenu", false) && (shown_icon != "always" || !added_items(module).empty());
@@ -288,7 +288,7 @@ struct TrayHost {
         return Json::object();
     }
 
-    void save_host_state() const { save_json(state / L"host.json", {{"enginePaused", engine_paused}}); }
+    void save_host_state() const { save_json(state / L"host.json", {{"enginePaused", engine_paused}}, OnDisk::soon); }
 
     // The user's choice for when the app starts with Windows, which Settings saves.
     bool start_in_tray() const {
@@ -331,6 +331,7 @@ struct TrayHost {
         if (!engine && error.empty()) error = "The Windhawk engine could not start";
         std::set<std::wstring> wanted, off;
         bool critical = false;
+        std::string outcome; // Of the changed module. The others only share an error of the engine itself.
         for (auto& module : modules) {
             std::string detail = error.empty() ? module.problem : error;
             const bool active = module.enabled && !module.stopping && !module.ended && !paused(module) && module.problem.empty() && !module.unreadable;
@@ -369,16 +370,16 @@ struct TrayHost {
                 else if (!module.process && (!detail.empty() || (!active && !module.ended))) module.report("stopped", detail);
             } else if (!detail.empty()) module.report("stopped", detail);
             else if (!active || !module.failed) module.report(module.stopping ? "stopping" : active ? "running" : "stopped", module.enabled && engine_paused ? "Paused" : "");
-            if (changed == &module && !detail.empty()) error = detail;
+            if (changed == &module) outcome = detail;
         }
         // Reach the programs of modules that are off as well, so that turning them on doesn't take a new session.
         if (!wanted.empty()) wanted.merge(off);
         if (engine) try { engine->follow(wanted, critical); }
         catch (const std::exception& failure) {
-            error = failure.what();
-            for (auto& module : modules) if (module.enabled) module.report("stopped", error);
+            outcome = failure.what();
+            for (auto& module : modules) if (module.enabled) module.report("stopped", outcome);
         }
-        if (changed && !error.empty()) throw std::runtime_error(error);
+        if (changed && !outcome.empty()) throw std::runtime_error(outcome);
     }
 
     // Windhawk's crash monitor watches the same event: an application error in explorer.exe.

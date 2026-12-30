@@ -411,6 +411,12 @@ def verify_long_paths(kit, artifacts, fixture):
         assert not output(1).exists()
         for _ in range(2):  # The second one has to remove the first.
             bundle = build(kit, place, project | {"output": str(output(0))})
+        # The files for the zip have longer paths than those of the app. They have to go as well when the build fails after that.
+        taken = bundle / f"{name} 2.zip"
+        taken.write_text("mine")
+        build(kit, place, project | {"output": str(output(0)), "appVersion": "2"}, "Bundle would overwrite your file")
+        assert not bundle.with_name(f".windstrap-{project['appId']}").exists(), "The work folder of a build that failed is left"
+        taken.unlink()
         app = app_folder(bundle)
         inventory = json.loads((app / "resources/app-catalog.json").read_text(encoding="utf-8"))["inventory"]
         assert {str(file.relative_to(bundle).as_posix()) for file in bundle.rglob("*") if file.is_file()} == set(inventory)
@@ -437,6 +443,15 @@ def verify_long_paths(kit, artifacts, fixture):
         lengths = list(pool.map(check, enumerate(cases)))
     assert lengths[:2] == [longest] * 2 and max(lengths) == longest, lengths
     print("Apps in the longest folders that the Bundler accepts had all their files, and longer ones were refused")
+
+
+def verify_saving(artifacts):
+    """Settings are saved while the last ones are still being written to the disk."""
+    folder = artifacts / "saving"
+    done = subprocess.run([ROOT / "build/native/Saving.exe", folder], capture_output=True, text=True)
+    assert done.returncode == 10, f"It ended with {done.returncode}: {done.stdout}"
+    assert json.loads((folder / "settings.json").read_text(encoding="utf-8")) == "last"
+    print("Settings that were saved one after the other were all there")
 
 
 def verify_protection(artifacts):
@@ -502,6 +517,7 @@ def main():
     print(f"Test output: {artifacts}")
 
     verify_protection(artifacts)
+    verify_saving(artifacts)
     verify_list_items(kit, artifacts)
     example = ROOT / "examples" / "settings-demo.json"
     app, catalog = verify_variants(kit, artifacts, example, "fixture")

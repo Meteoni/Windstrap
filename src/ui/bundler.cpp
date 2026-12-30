@@ -506,7 +506,7 @@ struct BundlerWindow {
     }
     void create_project(const Json& contents) {
         const auto path = data / wide("project-" + contents.at("appId").get<std::string>() + ".json");
-        try { save_json(path, contents); }
+        try { save_json(path, contents, OnDisk::soon); }
         catch (const std::exception& error) { return notice(L"Could not save the project. " + wide(error.what())); }
         switch_project(path);
     }
@@ -581,7 +581,7 @@ struct BundlerWindow {
         try {
             project["customOutput"] = output_was_edited;
             project["customName"] = name_was_edited;
-            save_json(project_path, project);
+            save_json(project_path, project, OnDisk::soon);
             saved_project = project;
         } catch (const std::exception& error) { notice(L"Could not save your changes. " + wide(error.what())); }
     }
@@ -985,7 +985,7 @@ struct BundlerWindow {
     void choose_compiler(const fs::path& candidate) {
         chosen_compiler = candidate;
         if (compiler_problem(candidate).empty()) try {
-            save_json(data / L"compiler.json", {{"compiler", saved_path(candidate, data)}});
+            save_json(data / L"compiler.json", {{"compiler", saved_path(candidate, data)}}, OnDisk::soon);
         } catch (const std::exception& error) { notice(L"Could not save your changes. " + wide(error.what())); }
         check_compiler(candidate);
     }

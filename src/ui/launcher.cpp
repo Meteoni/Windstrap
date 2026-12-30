@@ -101,7 +101,7 @@ struct ModulePage : ModuleState {
         flatten_values(snapshot, flat);
         // Keep the structured editor state and the flattened values that mods read in one atomic file.
         save_json(directory / L"settings.json", {{"version", 1}, {"sparse", true},
-            {"values", flat}, {"draft", snapshot}, {"yaml", yaml_text}, {"declared", declared_names(defaults)}});
+            {"values", flat}, {"draft", snapshot}, {"yaml", yaml_text}, {"declared", declared_names(defaults)}}, OnDisk::soon);
         committed = std::move(snapshot);
         committed_yaml = yaml_text;
         damaged = false;
@@ -1295,7 +1295,7 @@ Expander SettingsWindow::grouping(ModulePage& module, std::string path, std::wst
     auto remember = [page, path, persist = !preview](bool collapsed) {
         try {
             page->collapsed[path] = collapsed;
-            if (persist) save_json(page->directory / L"sections.json", page->collapsed);
+            if (persist) save_json(page->directory / L"sections.json", page->collapsed, OnDisk::soon);
         } catch (const std::exception& error) { page->notice = {wide(error.what()), true}; }
     };
     section.Expanding([remember](auto&&, auto&&) { remember(false); });

@@ -630,9 +630,13 @@ struct Replacement {
 };
 
 static void remove_folder(const fs::path& folder) {
+    // The files for the zip can have longer paths than check_length allows. This form of a path has no limit.
+    auto path = folder.native();
+    if (!path.starts_with(L"\\\\")) path.insert(0, L"\\\\?\\");
+    else if (!path.starts_with(L"\\\\?\\")) path.replace(0, 2, L"\\\\?\\UNC\\");
     std::error_code error;
     // A program that was just stopped, or an antivirus, can hold a file for a moment.
-    for (int attempt = 0; fs::remove_all(folder, error), error && attempt < 10; ++attempt) Sleep(50);
+    for (int attempt = 0; fs::remove_all(path, error), error && attempt < 10; ++attempt) Sleep(50);
 }
 
 struct ReleaseMutexDeleter { void operator()(void* lock) const { ReleaseMutex(lock); } };

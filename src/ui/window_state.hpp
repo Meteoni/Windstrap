@@ -26,7 +26,7 @@ struct WindowState {
         if (path.empty() || values == saved) return true;
         try {
             fs::create_directories(path.parent_path());
-            save_json(path, values);
+            save_json(path, values, OnDisk::soon);
             saved = values;
             return true;
         } catch (const std::exception&) { return false; }

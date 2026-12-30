@@ -3,11 +3,18 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <condition_variable>
+#include <cstddef>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <thread>
+#include <vector>
 #include <json.hpp>
 
 namespace kit {
@@ -53,19 +60,82 @@ inline void write_file(const fs::path& path, std::string_view contents) {
     output.close();
 }
 
-// Waits until the file is on the disk, so that a power cut can't lose it. That can take a second while the disk is busy.
-inline void save_json(const fs::path& path, const Json& value, bool wait_for_disk = true) {
+// Makes Windows write saved files to the disk on a thread of its own, because that can take a second while the disk is busy.
+// It finishes what is left before the program ends.
+struct DiskWriter {
+    void add(const fs::path& path) {
+        { std::lock_guard lock(mutex); waiting.insert(path); }
+        changed.notify_one();
+    }
+    ~DiskWriter() {
+        { std::lock_guard lock(mutex); ending = true; }
+        changed.notify_one();
+        thread.join();
+    }
+
+private:
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::set<fs::path> waiting;
+    bool ending = false;
+    std::thread thread{[this] {
+        for (std::unique_lock lock(mutex);;) {
+            changed.wait(lock, [this] { return ending || !waiting.empty(); });
+            if (waiting.empty()) return;
+            const auto path = waiting.extract(waiting.begin()).value();
+            lock.unlock();
+            // Others can read, replace, and delete the file meanwhile.
+            HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+            if (file != INVALID_HANDLE_VALUE) {
+                FlushFileBuffers(file);
+                CloseHandle(file);
+            }
+            lock.lock();
+        }
+    }};
+};
+
+// Replaces a file that is open, which MoveFileEx can't, if whoever has it open allows that. DiskWriter does.
+inline bool replace_open_file(const fs::path& from, const fs::path& to) {
+    static_assert(FileRenameInfoEx == 22, "The headers number it by the Windows version that they are for");
+    HANDLE file = CreateFileW(from.c_str(), DELETE | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    const auto& name = to.native();
+    const auto bytes = name.size() * sizeof(wchar_t);
+    std::vector<std::max_align_t> buffer((sizeof(FILE_RENAME_INFO) + bytes) / sizeof(std::max_align_t) + 1);
+    auto info = reinterpret_cast<FILE_RENAME_INFO*>(buffer.data());
+    info->Flags = FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+    info->FileNameLength = static_cast<DWORD>(bytes);
+    std::memcpy(info->FileName, name.c_str(), bytes);
+    const bool replaced = SetFileInformationByHandle(file, FileRenameInfoEx, info, static_cast<DWORD>(sizeof(FILE_RENAME_INFO) + bytes));
+    CloseHandle(file);
+    return replaced;
+}
+
+// When a saved file has to be on the disk, so that a power cut can't lose it.
+enum class OnDisk {
+    now,   // Before save_json returns
+    soon,  // Right after it, for threads that a window or a tray icon waits for
+    any,   // Whenever Windows writes it
+};
+
+inline void save_json(const fs::path& path, const Json& value, OnDisk on_disk = OnDisk::now) {
     auto temporary = path;
     temporary += L".tmp";
     write_file(temporary, value.dump(2));
     for (int attempt = 0;; ++attempt) {
-        if (MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | (wait_for_disk ? MOVEFILE_WRITE_THROUGH : 0))) return;
+        if (MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | (on_disk == OnDisk::now ? MOVEFILE_WRITE_THROUGH : 0))) break;
         DWORD error = GetLastError();
+        if (on_disk == OnDisk::soon && error == ERROR_ACCESS_DENIED && replace_open_file(temporary, path)) break;
         if (attempt == 4 || (error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED)) {
             DeleteFileW(temporary.c_str());
             win_error(("Cannot write " + utf8(path.wstring())).c_str(), error);
         }
         Sleep(10);
+    }
+    if (on_disk == OnDisk::soon) {
+        static DiskWriter writer;
+        writer.add(path);
     }
 }
 
