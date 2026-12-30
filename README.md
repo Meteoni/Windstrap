@@ -93,6 +93,12 @@ In a single-module app, these options and **Quit** are under **Advanced**, and *
 - [Building and testing Windstrap](BUILDING.md)
 - [How it works](ARCHITECTURE.md)
 
+## Credits
+
+- [Windhawk](https://windhawk.net/) by [Ramen Software](https://github.com/ramensoftware/windhawk) makes all of this possible. Windstrap reads mods with its parser, and bundled apps run them with its engine, slightly changed. Windstrap is a separate project, so please report problems with it [here](https://github.com/Meteoni/Windstrap/issues) and not to Windhawk.
+- The mods in a bundled app belong to their authors. Check a mod's license before you share an app that contains it.
+- Windstrap also uses [JSON for Modern C++](https://github.com/nlohmann/json), [LibYAML](https://github.com/yaml/libyaml), [LLVM-MinGW](https://github.com/mstorsjo/llvm-mingw), and Microsoft's [Windows App SDK](https://github.com/microsoft/WindowsAppSDK) and [Fluent icons](https://learn.microsoft.com/windows/apps/design/iconography/segoe-fluent-icons-font).
+
 ## License
 
 Windstrap is licensed under GPL-3.0-only. See [LICENSE](LICENSE) and the [third-party notices](THIRD-PARTY.md).
