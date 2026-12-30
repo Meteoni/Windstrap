@@ -5,7 +5,7 @@ The Git source tree contains the build scripts, public example, and tests. Depen
 ## Source release
 
 1. Review the staged file list and commit metadata, including the email address that will appear in public history.
-2. Build from the candidate revision using the [source build instructions](README.md#build-windstrap-from-source). Run the [test scripts](README.md#test-windstrap) from that checkout, including `check-mods.py` after moving to another Windhawk release.
+2. Build from the candidate revision using the [source build instructions](BUILDING.md#build). Run the [test scripts](BUILDING.md#test) from that checkout, including `check-mods.py` after moving to another Windhawk release.
 3. When ready to publish, choose the version and tag the tested commit. GitHub generates the source ZIP and tarball from that tag. [GitHub releases](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases)
 
 ## Portable binary release

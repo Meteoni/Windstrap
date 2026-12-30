@@ -51,7 +51,7 @@ $replacements = [ordered]@{
     $oldTag = $Tag
     (Get-VersionFlag $oldTag) = $flag
 }
-foreach ($file in 'build-kit.ps1','src/authoring.hpp','src/authoring.cpp','README.md','THIRD-PARTY.md') {
+foreach ($file in 'build-kit.ps1','src/authoring.hpp','src/authoring.cpp','BUILDING.md','THIRD-PARTY.md') {
     $text = $updated = [IO.File]::ReadAllText("$root/$file")
     foreach ($entry in $replacements.GetEnumerator()) { $updated = $updated.Replace($entry.Key, $entry.Value) }
     if ($updated -ne $text) {

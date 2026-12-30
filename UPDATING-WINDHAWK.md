@@ -5,7 +5,7 @@ Windstrap builds Windhawk's own engine and settings parser, so those follow it b
 1. Run `.\update-windhawk.ps1` with the release's tag. It stops if the engine patch no longer applies, reports compiler flags that differ, and lists the rows below whose files changed. The two files that the patch changes, `mod.cpp` and `customization_session.cpp`, are always among them.
 2. For each of those rows, compare the two versions of Windhawk's file in `build/deps`, and change Windstrap's to match. Add new parts to the table.
 3. Install that Windhawk version for its compiler, and run `.\build-kit.ps1 -Restore`.
-4. Run the [tests](README.md#test-windstrap), including `check-mods.py` with a current copy of the mod collection. Compare the mods that fail with the last run.
+4. Run the [tests](BUILDING.md#test), including `check-mods.py` with a current copy of the mod collection. Compare the mods that fail with the last run.
 5. Update an app that was bundled before, and check that its settings are still there and its mods still load.
 
 Keep Windhawk's behavior and wording unless there is a reason not to. The differences that are meant are in the last section.
