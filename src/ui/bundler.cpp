@@ -1227,7 +1227,8 @@ struct BundlerWindow {
             auto item = add_item(menu, group->at("id").get<std::string>(), label(group_name(*group)), group->value("glyph", default_group_glyph), image_path(*group));
             group_items.emplace(group->at("id").get<std::string>(), item);
             for (auto index : block) add_module(item.MenuItems(), index);
-            item.IsExpanded(true);
+            // Beside a sidebar with only icons, an expanded item means an open flyout. Without one, the next click would seem to do nothing.
+            item.IsExpanded(navigation.IsPaneOpen() || navigation.DisplayMode() == NavigationViewDisplayMode::Minimal);
             item.RegisterPropertyChangedCallback(NavigationViewItem::IsExpandedProperty(), [this](auto&&, auto&&) { refresh_footer(); });
         }
         auto add = add_item(menu, {}, L"Add mods…", "\xEE\x9C\x90");

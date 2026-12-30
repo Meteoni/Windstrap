@@ -1617,6 +1617,35 @@ def names(run):
 
 
 @scenario()
+def modules_beside_icons(run):
+    """While the sidebar only shows icons, one click on a combined module lists its modules beside it, also after the sidebar changed."""
+    bundler = run.bundler(three_mods(run, "Icons only", groups=[{"id": "group:pair", "name": "Pair", "modules": ["first", "second"]}]))
+    window, title = bundler.window, lambda: bundler.find("Text", id="PageTitle").name
+    member = bundler.find("ListItem", "Second", inside=bundler.find(id="ChildrenFlyout"))
+
+    def opens():
+        page(bundler, "Pair").click()
+        until("the modules", lambda: member.exists)
+        member.select()
+        equals("the title", title, "Second")
+    icons = lambda: until("a sidebar with icons", lambda: page(bundler, "Pair").exists and not page(bundler, "Second").exists and page(bundler, "Pair").area[2] - page(bundler, "Pair").area[0] < 100)
+    window.resize(700, 700)
+    icons()
+    opens()
+    for direction in ("Move up", "Move down"):
+        bundler.find("Button", direction).press()
+        equals("the order", lambda: bundler.project()["groups"][0]["modules"], ["second", "first"] if direction == "Move up" else ["first", "second"])
+        opens()
+    window.resize(1250, 800)
+    bundler.find("Button", "Move up").press()
+    until("the modules in a wide sidebar", lambda: page(bundler, "Second").exists)
+    bundler.find("Button", id="TogglePaneButton").press()
+    icons()
+    bundler.find("Button", "Move down").press()
+    opens()
+
+
+@scenario()
 def settings_preview(run):
     """The preview shows the defaults and can be opened and closed, but not edited."""
     settings = groups("A") + "- Color: red\n  $name: Color\n- On: true\n  $name: On\n- Words: [one, two]\n  $name: Words\n"
