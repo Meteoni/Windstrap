@@ -257,9 +257,9 @@ struct SettingsWindow {
     bool preview = false;
     bool has_backdrop = false;
     bool closing = false;
-    int deciding = 0; // Requests to close or quit that wait for the text boxes.
-    std::optional<uint32_t> requested_page; // Asked for meanwhile.
     enum class Leave { no, close, quit };
+    Leave waiting = Leave::no; // For the text boxes, before it is decided. Quit replaces close.
+    std::optional<uint32_t> requested_page; // Asked for meanwhile.
     ContentDialog open_dialog{nullptr};
     Leave asking = Leave::no;  // What the open dialog asks about.
     Leave request = Leave::no; // What to ask about in its place.
@@ -588,7 +588,7 @@ struct SettingsWindow {
             return result;
         }
         if (message == open_settings_message) {
-            if (const auto settings = reinterpret_cast<SettingsWindow*>(data); settings->deciding || settings->closing) {
+            if (const auto settings = reinterpret_cast<SettingsWindow*>(data); settings->waiting != Leave::no || settings->closing) {
                 settings->requested_page = static_cast<uint32_t>(w); // Not lost if the window closes.
                 return 0;
             }
@@ -677,10 +677,10 @@ struct SettingsWindow {
     void show_message(std::wstring_view title, const hstring& detail = {}) { show(dialog_with(view.XamlRoot(), hstring(title), detail, {}, L"Close")); }
     // Ask only if something is unsaved. A text box tells about its last change a moment later, so a message can overtake it.
     void leave_once_typed(Leave how) {
-        ++deciding;
-        view.DispatcherQueue().TryEnqueue(Microsoft::UI::Dispatching::DispatcherQueuePriority::Low, [this, how] {
-            --deciding;
-            if (closing) return;
+        if (std::exchange(waiting, (std::max)(waiting, how)) != Leave::no) return;
+        view.DispatcherQueue().TryEnqueue(Microsoft::UI::Dispatching::DispatcherQueuePriority::Low, [this] {
+            const auto how = std::exchange(waiting, Leave::no);
+            if (closing) return; // go() has seen it.
             if (!unsaved()) return go(how);
             const auto page = std::exchange(requested_page, std::nullopt);
             if (page) open_module(*page);
@@ -694,6 +694,7 @@ struct SettingsWindow {
     // Close the window or quit the app without asking.
     void go(Leave how) {
         closing = true; // The host asks whether anything is unsaved.
+        how = (std::max)(how, waiting); // The host leaves a Quit that still waits to this window.
         if (how == Leave::close) {
             PostMessageW(handle, WM_CLOSE, 0, 0);
             return;

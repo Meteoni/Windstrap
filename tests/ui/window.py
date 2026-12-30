@@ -10,7 +10,7 @@ import threading
 import time
 
 from .apps import EDITORS, LONG, MENU, SYMBOL_TARGET, TARGET, groups, mod
-from .driver import CLOSE, KINDS, ROOT, UIA, C, NotYet, Window, class_name, equals, passing, pattern, picture, process_of, runtime, send, stays, task, uia, until, user32, W, write_picture
+from .driver import CLOSE, KINDS, ROOT, UIA, C, NotYet, Window, class_name, equals, kernel32, ntdll, passing, pattern, picture, process_of, runtime, send, stays, task, uia, until, user32, W, write_picture
 from .home import CMD, OFF, PROBE, choose, progress, symbol_server
 from .scenario import scenario
 from .settings import as_text, edit_shortcut, key, shortcut
@@ -270,6 +270,48 @@ def leave_right_after_typing(run):
             no_dialog(window)
             word.set("two")
             equals("the status", lambda: window.find("Text", id="Status").name != "Unsaved changes", True)
+
+
+@scenario("several", limit=150)
+def quit_in_the_same_instant_as_x(run):
+    """If X and Quit arrive together, Quit counts, in either order. With unsaved text it asks first."""
+    def together(app, window, *requests):
+        # Settings finds both waiting once it goes on. It takes sent messages in their order, before any other work.
+        process = C.c_void_p(kernel32.OpenProcess(0x800, False, window.pid))
+        assert not ntdll.NtSuspendProcess(process)
+        try:
+            for request in requests:
+                if request == "X":
+                    assert user32.SendNotifyMessageW(C.c_void_p(window.handle), CLOSE, 0, 0)
+                else:
+                    assert app.ask(runtime.QUIT) == 1
+                time.sleep(0.3)  # The host passes Quit on a moment after it answers. It waits 2 seconds for Settings.
+        finally:
+            ntdll.NtResumeProcess(process)
+            kernel32.CloseHandle(process)
+
+    for requests in (("X", "Quit"), ("Quit", "X")):
+        label = " then ".join(requests)
+        for number in range(3):
+            app = run.app("several")
+            window = app.open_settings("second")
+            together(app, window, *requests)
+            until(f"the end of the app after {label} at try {number + 1}", lambda: not app.alive and not window.open, 15)
+
+        app = run.app("several")
+        window = app.open_settings("second")
+        word = window.find("Edit", "Word")
+        word.set("UNSAVED")
+        together(app, window, *requests)
+        window.expect_dialog("Quit Several?")
+        window.answer(False)
+        no_dialog(window)
+        stays(f"nothing else after {label}", lambda: not window.dialog() and app.alive and word.value == "UNSAVED", 0.6)
+        app.ask(runtime.QUIT)
+        window.expect_dialog("Quit Several?")
+        window.answer(True)
+        until("the end of the app", lambda: not app.alive and not window.open, 15)
+        assert app.saved("second")["Word"] == "two"
 
 
 @scenario()
