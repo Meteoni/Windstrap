@@ -1079,6 +1079,27 @@ def settings_after_an_upgrade(run):
     saves(app, "editors", **{"Color": "green", "Added": None, "Fresh.Inner": None})
 
 
+@scenario("editors")
+def upgrade_from_before_declared_settings(run):
+    """An app from before it remembered which settings its version had: nothing that the user emptied or removed comes back. Later versions add their settings as usual."""
+    def upgrade(*added):
+        def change(catalog):
+            catalog["modules"][0]["schema"] += [{"key": key, "name": key, "value": "new"} for key in added]
+        return change
+    draft = {"Color": "blue", "Fonts": ["Arial"]}
+    old = {"version": 1, "sparse": True, "values": {"Color": "blue", "Fonts[0]": "Arial"}, "draft": draft, "yaml": ""}
+    app = run.app("editors", files={"editors/settings.json": old}, catalog=upgrade("Added"))
+    until("the list of its settings", lambda: "Added" in app.read("editors", "settings.json").get("declared", []))
+    assert app.saved("editors") == old["values"], app.saved("editors")
+    window = app.open_settings()
+    assert window.find("Edit", "Color").value == "blue" and not window.find("Button", id="Apply").enabled
+    app.stop()
+
+    app = run.app("editors", clean=False, catalog=upgrade("Added", "Later"))
+    until("the list of its settings", lambda: "Later" in app.read("editors", "settings.json").get("declared", []))
+    assert app.saved("editors") == old["values"] | {"Later": "new"}, app.saved("editors")
+
+
 @scenario("forms")
 def dependent_settings(run):
     """Settings that depend on others in groups and list items, a drop-down that the mod fills, and names in the language of Windows."""

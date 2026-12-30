@@ -220,7 +220,8 @@ struct TrayHost {
                 const auto declared = declared_names(defaults);
                 const bool sparse = stored.value("sparse", false);
                 auto draft = stored.value("draft", Json::object());
-                if (sparse) add_new_settings(defaults, stored.value("declared", Json::array()), draft);
+                // Apps from before 2026-12-30 didn't save `declared`. What is missing there may be new or removed by the user, so it stays that way.
+                if (sparse && stored.contains("declared")) add_new_settings(defaults, stored["declared"], draft);
                 draft = merge_defaults(defaults, draft, sparse);
                 if (sparse) draft = settings_snapshot(draft);
                 Json values = Json::object();
