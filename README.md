@@ -6,6 +6,8 @@ Turn [Windhawk](https://windhawk.net/) mods into a standalone Windows 11 tray ap
 
 Mods are loaded by a bundled copy of Windhawk's own engine, whether they run in their own process, target other programs such as Explorer, or do both.
 
+<img src="docs/screenshots/home.png" width="800" alt="The Home page of a bundled app named MultiWM, with four modules that are running, each with a Settings button and a switch">
+
 ## Bundle an app
 
 After [building Windstrap](#build-windstrap-from-source), open **Windstrap.exe** in `dist/Windstrap`. Keep the `app` folder beside it.
@@ -14,6 +16,8 @@ After [building Windstrap](#build-windstrap-from-source), open **Windstrap.exe**
 2. On the **App** page, set the name and icon.
 3. Under **Output**, choose a folder. Compiling mods takes [Windhawk](https://windhawk.net/)'s own compiler, which is part of the optional development tools in its installer. Windstrap finds it if Windhawk is running or installed. Otherwise, choose the folder Windhawk is in. **Reset** goes back to finding it automatically.
 4. Choose **Bundle**.
+
+<img src="docs/screenshots/bundler.png" width="800" alt="The App page of the Bundler, with the name, icon, Home page background, and output folder of an app, and its modules in the sidebar">
 
 Select a module in the sidebar to rename it, change its icon, or preview its settings. Icons can be `.svg`, `.png`, or `.ico` files, and modules can also use the built-in Fluent icons. **Home page background** puts an image, or the wallpaper of whoever uses the app, behind the top of the Home page. An app with a single entry has no Home page.
 
@@ -32,6 +36,8 @@ Open a module's page and use **Combine with** to show several modules as one. Th
 ### Tray icon
 
 The **Tray icon** page shows the menu as users will see it. Drag items into it, drag them around to reorder them, and drag them out to remove them. Clicking an item in **Add to menu** adds it too. Select an item to change its label or module, or the app's icon to set what a left or right click does. With the keyboard, Ctrl+Up and Ctrl+Down move the selected item and Delete removes it.
+
+<img src="docs/screenshots/tray-icon.png" width="800" alt="The Tray icon page of the Bundler, with what a click does, the items that can be added, and a preview of the menu above the taskbar">
 
 If a mod already has a tray icon, the app doesn't need a second one. Select the app's icon and set **Show icon** to **If no module has one** or **Never**. The first brings the app's icon back while the module's isn't there, for example when the module is off. Without any icon, starting the app again opens Settings.
 
@@ -56,6 +62,8 @@ It opens that mod's settings page and works from both kinds of mods. See [windst
 Run the `.exe` in the output folder and keep the `app` folder beside it. The app creates `data` there for settings and logs. Keep `data` when you move the app.
 
 To update an app, quit it and copy the new version's `.exe` and `app` folder over the old ones, for example by extracting its zip there. Settings stay. The app removes the files of the old version when it starts.
+
+<img src="docs/screenshots/settings.png" width="800" alt="The settings of a module in a bundled app, with a page for each group, a search box, and a switch between Visual and Text">
 
 - **Home** turns modules on and off, shows how each one is doing, and opens their settings. An app with a single module opens straight to its settings.
 - Modules with many groups of settings show each group on its own page, with a search box for all of them.
