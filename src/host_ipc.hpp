@@ -7,7 +7,7 @@ namespace kit {
 inline constexpr PCWSTR host_window_class = L"Windstrap.TrayHost";
 inline constexpr PCWSTR settings_window_property = L"Windstrap.Settings";
 inline constexpr UINT open_settings_message = WM_APP + 9;
-// Sent to Settings before the app quits. Returns whether it asks about unsaved changes, and then quits the app itself.
+// Sent to Settings before the app quits. Returns whether Settings quits the app itself, once nothing is unsaved or the user agrees.
 inline constexpr UINT confirm_quit_message = WM_APP + 16;
 // Posted by mods and by the settings window's launcher. wParam is the module_key to show, or 0 for Home.
 inline constexpr PCWSTR open_settings_name = L"Windstrap.OpenSettings";

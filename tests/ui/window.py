@@ -254,6 +254,24 @@ def leave_while_a_question_is_open(run):
     assert app.saved("second")["Word"] == "two"
 
 
+@scenario("several", limit=150)
+def leave_right_after_typing(run):
+    """X and Quit ask about text that was typed only an instant before. Text boxes tell the app about it a moment later, so each is tried several times."""
+    app = run.app("several")
+    window = app.open_settings("second")
+    word = window.find("Edit", "Word")
+    for question, ask in (("Unsaved settings", window.close), ("Quit Several?", lambda: app.ask(runtime.QUIT))):
+        for number in range(10):
+            word.set(f"UNSAVED {number}")
+            ask()
+            until(f"{question} at try {number + 1}", lambda: window.dialog() == question or not window.open)
+            assert window.open and app.alive, f"The text was lost without a question at try {number + 1} of {question}"
+            window.answer(False)
+            no_dialog(window)
+            word.set("two")
+            equals("the status", lambda: window.find("Text", id="Status").name != "Unsaved changes", True)
+
+
 @scenario()
 def keys_in_questions_of_the_bundler(run):
     """Escape and Enter both keep the project, the mod, and the build, because the safe button is marked. Real keyboard."""

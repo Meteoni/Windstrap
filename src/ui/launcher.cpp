@@ -590,17 +590,13 @@ struct SettingsWindow {
             reinterpret_cast<SettingsWindow*>(data)->open_module(static_cast<uint32_t>(w));
             return 0;
         }
-        if (message == confirm_quit_message) {
-            auto settings = reinterpret_cast<SettingsWindow*>(data);
-            if (!settings->unsaved()) return 0;
-            ShowWindow(hwnd, IsIconic(hwnd) ? SW_RESTORE : SW_SHOW);
-            SetForegroundWindow(hwnd);
-            settings->view.DispatcherQueue().TryEnqueue([settings] { settings->leave(Leave::quit); });
-            return 1;
-        }
-        if (message == WM_CLOSE && reinterpret_cast<SettingsWindow*>(data)->unsaved()) {
-            reinterpret_cast<SettingsWindow*>(data)->leave(Leave::close);
-            return 0;
+        if (message == confirm_quit_message || message == WM_CLOSE) {
+            const auto settings = reinterpret_cast<SettingsWindow*>(data);
+            if (!settings->closing) {
+                settings->leave_once_typed(message == WM_CLOSE ? Leave::close : Leave::quit);
+                return message == confirm_quit_message; // The host leaves it to this window then.
+            }
+            if (message == confirm_quit_message) return 0;
         }
         reinterpret_cast<SettingsWindow*>(data)->window_layout.on_message(hwnd, message, w);
         return DefSubclassProc(hwnd, message, w, l);
@@ -672,6 +668,33 @@ struct SettingsWindow {
         co_return agreed;
     }
     void show_message(std::wstring_view title, const hstring& detail = {}) { show(dialog_with(view.XamlRoot(), hstring(title), detail, {}, L"Close")); }
+    // Ask only if something is unsaved. A text box tells about its last change a moment later, so a message can overtake it.
+    void leave_once_typed(Leave how) {
+        view.DispatcherQueue().TryEnqueue(Microsoft::UI::Dispatching::DispatcherQueuePriority::Low, [this, how] {
+            if (closing) return;
+            if (!unsaved()) return go(how);
+            if (how == Leave::quit) {
+                ShowWindow(handle, IsIconic(handle) ? SW_RESTORE : SW_SHOW);
+                SetForegroundWindow(handle);
+            }
+            leave(how);
+        });
+    }
+    // Close the window or quit the app without asking.
+    void go(Leave how) {
+        closing = true; // The host asks whether anything is unsaved.
+        if (how == Leave::close) {
+            PostMessageW(handle, WM_CLOSE, 0, 0);
+            return;
+        }
+        window_layout.on_message(handle, WM_CLOSE, 0);
+        if (ask_host(host, HostAction::quit)) {
+            window.Close();
+            return;
+        }
+        closing = false;
+        show_message(L"The app did not respond");
+    }
     // Ask before the window closes or the app quits, and do that.
     Windows::Foundation::IAsyncAction leave(Leave how) {
         if (asking == how) co_return;
@@ -685,20 +708,12 @@ struct SettingsWindow {
         const hstring warning = unsaved() ? L"You have unsaved settings changes. Are you sure you want to discard them?" : L"";
         if (how == Leave::close) {
             if (!co_await show(dialog_with(root, L"Unsaved settings", warning, L"Discard changes", L"Keep editing"), how)) co_return;
-            closing = true;
-            PostMessageW(handle, WM_CLOSE, 0, 0);
+            go(how);
             co_return;
         }
         const auto title = label("Quit " + catalog.at("name").get<std::string>() + "?");
         if (!co_await show(dialog_with(root, title, warning, L"Quit", L"Cancel", warning.empty() ? ContentDialogButton::Primary : ContentDialogButton::Close), how)) co_return;
-        window_layout.on_message(handle, WM_CLOSE, 0);
-        closing = true; // The host asks whether anything is unsaved.
-        if (ask_host(host, HostAction::quit)) {
-            window.Close();
-            co_return;
-        }
-        closing = false;
-        show_message(L"The app did not respond");
+        go(how);
     }
     // Show the module with this key. Returns false when no module has it.
     bool open_module(uint32_t key) {
