@@ -48,22 +48,20 @@ static void CALLBACK library_loaded(ULONG reason, const LoadedLibrary* loaded, v
     } catch (const std::exception& error) { OutputDebugStringA(error.what()); }
 }
 
-// ModHost.exe -windhawk-tool-mod <id> -tool-mod <id> <state directory> <mod library> [<host window> <items to add to its tray menu>]
-BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, void*) {
+// ModHost.exe -windhawk-tool-mod <id> -tool-mod <id> <state directory> <mod library> <engine library> [<host window> <items to add to its tray menu>]
+BOOL WINAPI DllMain(HINSTANCE, DWORD reason, void*) {
     if (reason != DLL_PROCESS_ATTACH) return TRUE;
     int count = 0;
     auto arguments = CommandLineToArgvW(GetCommandLineW(), &count);
-    if (!arguments || count < 7) return TRUE;
+    if (!arguments || count < 8) return TRUE;
     state = arguments[5];
     library = arguments[6];
-    if (count == 9) {
-        host = reinterpret_cast<HWND>(std::stoull(arguments[7]));
-        menu = Json::parse(utf8(arguments[8]));
+    engine = arguments[7];
+    if (count == 10) {
+        host = reinterpret_cast<HWND>(std::stoull(arguments[8]));
+        menu = Json::parse(utf8(arguments[9]));
     }
     LocalFree(arguments);
-    wchar_t path[32768];
-    GetModuleFileNameW(self, path, ARRAYSIZE(path));
-    engine = (fs::path(path).parent_path().parent_path() / engine_folder / L"64/windhawk.dll").make_preferred();
     using Register = NTSTATUS(NTAPI*)(ULONG, decltype(&library_loaded), void*, void**);
     static void* cookie;
     if (auto watch = reinterpret_cast<Register>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "LdrRegisterDllNotification"))) {

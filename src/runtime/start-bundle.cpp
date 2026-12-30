@@ -261,9 +261,11 @@ struct TrayHost {
             try {
                 const auto all = builds(folder, app_id);
                 const auto current = std::ranges::find(all, build, &Build::name);
-                if (current != all.end()) for (auto earlier = all.begin(); earlier != current; ++earlier) {
-                    remove_files(folder, earlier->catalog.at("inventory"), current->catalog.at("inventory"));
-                }
+                if (current == all.end()) return;
+                auto kept = current->catalog.at("inventory");
+                // Builds without a folder of their own had ModHost.exe where this one has its copy.
+                for (auto name : {"ModHost.exe", "ModHost.dll", "ModHost.exe.manifest"}) kept.push_back(std::string("app/runtime/") + name);
+                for (auto earlier = all.begin(); earlier != current; ++earlier) remove_files(folder, earlier->catalog.at("inventory"), kept);
             } catch (const std::exception&) {}
         }).detach();
     }

@@ -524,8 +524,85 @@ def verify_upgrade(kit, artifacts):
 
     shutil.copytree(before, bundle, dirs_exist_ok=True)
     run(lambda app: time.sleep(1))
-    assert {entry.name for entry in (bundle / "app").iterdir()} == {first.name, second.name}, "An earlier build must not remove a later one"
+    assert {entry.name for entry in (bundle / "app").iterdir()} == {"runtime", first.name, second.name}, "An earlier build must not remove a later one"
     passed("a new version copied over the app replaced it, with a library of the old one in use")
+
+
+def verify_icon_records(kit, artifacts, first_kit=None):
+    """Windows remembers a tray icon by its program's path, so a module's icon keeps its place only if that path survives updates."""
+    folder, module = artifacts / "icon-records", "icon-record-probe"
+    folder.mkdir()
+    bundle, name, source = folder / "app", "Icon Record Test", folder / f"{module}.wh.cpp"
+    # A tool mod runs only once for each user, and another app of this test has the same one.
+    source.write_text((ROOT / "tests/fixtures/tray-menu.wh.cpp").read_text(encoding="utf-8").replace("tray-menu", module), encoding="utf-8")
+    project = {"version": 1, "appId": str(uuid.uuid4()), "name": name, "modules": [{"source": str(source)}]}
+    pipeline.build(first_kit or kit, folder, project | {"output": str(bundle)})
+    for update in ("second", "third"):
+        pipeline.build(kit, folder, project | {"output": str(folder / update)})
+    (bundle / "data" / module).mkdir(parents=True)
+    pipeline.write_json(bundle / "data" / module / "preferences.json", {"logging": "mod"})
+    shared = bundle / "app/runtime"
+
+    def records():
+        found = {}
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Control Panel\NotifyIconSettings") as icons:
+            for index in range(winreg.QueryInfoKey(icons)[0]):
+                with winreg.OpenKey(icons, winreg.EnumKey(icons, index)) as icon:
+                    values = {value[0]: value[1] for value in (winreg.EnumValue(icon, number) for number in range(winreg.QueryInfoKey(icon)[1]))}
+                path = pathlib.Path(values.get("ExecutablePath", ""))
+                if path.name == "ModHost.exe" and bundle in path.parents:
+                    found[winreg.EnumKey(icons, index)] = values.get("IsPromoted", 0)
+        return found
+
+    def promote(record, shown):
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, rf"Control Panel\NotifyIconSettings\{record}", 0, winreg.KEY_SET_VALUE) as icon:
+            winreg.SetValueEx(icon, "IsPromoted", 0, winreg.REG_DWORD, shown)
+
+    def run():
+        shown = (bundle / "data/log.txt").read_text(encoding="utf-8").count("icon 1: 1") if (bundle / "data/log.txt").exists() else 0
+        app = App(bundle, name, "-tray-only")
+        try:
+            until("the module's icon", lambda: app.state(module) == "running" and app.log(module).count("icon 1: 1") > shown)
+            until("a record of the icon", records)
+            time.sleep(2)  # Explorer adds a record shortly after the icon.
+            assert app.ask(QUIT) == 1 and app.process.wait(15) == 0
+        finally:
+            if app.process.poll() is None:
+                app.process.kill()
+        return records()
+
+    def is_current(build):
+        brought = {file.name: file.read_bytes() for file in (bundle / "app" / build / "runtime").iterdir()}
+        return brought == {file.name: file.read_bytes() for file in shared.iterdir()}
+
+    record, = run()
+    promote(record, 1)  # As if the user had chosen to show it in the taskbar
+    try:
+        second, third = (pipeline.app_folder(folder / update).name for update in ("second", "third"))
+        shutil.copytree(folder / "second", bundle, dirs_exist_ok=True)
+        assert run() == {record: 1}, f"An update gave the icon another record: {records()}"
+        until("only what the build brings", lambda: is_current(second))
+        until("the first build to be gone", lambda: {entry.name for entry in (bundle / "app").iterdir()} == {"runtime", second})
+        files = lambda: {file.name: file.stat().st_ino for file in shared.iterdir()}
+        before = files()
+        assert run() == {record: 1} and files() == before, "The same files were copied again"
+
+        # Another version of the program, which still runs. It can't be replaced then.
+        program = shared / "ModHost.exe"
+        program.write_bytes(program.read_bytes() + b"other")
+        earlier = subprocess.Popen([program], creationflags=4)  # Suspended
+        try:
+            shutil.copytree(folder / "third", bundle, dirs_exist_ok=True)
+            assert run() == {record: 1}, f"An update gave the icon another record: {records()}"
+            assert program.read_bytes() == (bundle / "app" / third / "runtime/ModHost.exe").read_bytes() and earlier.poll() is None
+        finally:
+            earlier.kill()
+            earlier.wait()
+        assert run() == {record: 1}
+        until("the program that was moved aside to be gone", lambda: is_current(third))
+    finally:
+        promote(record, 0)
+    passed("a module's tray icon kept its record through updates, also with its earlier program still running")
 
 
 def verify_two_apps(kit, artifacts):
@@ -1443,6 +1520,7 @@ def main():
     two_apps = concurrent.futures.ThreadPoolExecutor().submit(verify_two_apps, kit, artifacts)
     symbols = concurrent.futures.ThreadPoolExecutor().submit(verify_symbols, kit, artifacts)
     upgrade = concurrent.futures.ThreadPoolExecutor().submit(verify_upgrade, kit, artifacts)
+    icons = concurrent.futures.ThreadPoolExecutor().submit(verify_icon_records, kit, artifacts)
     bundle = pipeline.build(kit, artifacts, project)
     catalog = json.loads((pipeline.app_folder(bundle) / "resources/app-catalog.json").read_text(encoding="utf-8"))
     kinds = {module["id"]: (module["ownProcess"], bool(module["targets"])) for module in catalog["modules"]}
@@ -1511,7 +1589,7 @@ def main():
         running = {"tray-menu", "injected-probe", "legacy-tool", "hybrid-probe"}
         until("status", lambda: app.reported() == running)
         own = {"windhawk.exe", "Windhawk-Mod.exe", "windhawk-ui.exe", "other.exe", str(bundle / "Runtime Test.exe"), str(pipeline.app_folder(bundle) / "ui/Runtime Test.exe")}
-        for module, programs in (("injected-probe", own | {str(pipeline.app_folder(bundle) / "runtime/ModHost.exe")}), ("hybrid-probe", own)):
+        for module, programs in (("injected-probe", own | {str(bundle / "app/runtime/ModHost.exe")}), ("hybrid-probe", own)):
             ini = (bundle / "data/engine/Mods" / f"{module}.ini").read_text(encoding="utf-16")
             excluded = next(line for line in ini.splitlines() if line.startswith("Exclude=")).removeprefix("Exclude=")
             assert set(excluded.split("|")) == programs, excluded
@@ -1579,6 +1657,7 @@ def main():
     two_apps.result()
     symbols.result()
     upgrade.result()
+    icons.result()
     verify_timing_unseen(kit, artifacts / "timing")  # Not at the same time, because only one program can read the debug output.
     print("All runtime checks passed")
 

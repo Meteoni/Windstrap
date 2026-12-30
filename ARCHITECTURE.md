@@ -24,6 +24,7 @@ The generated portable bundle places the Win32 tray host beside its self-contain
 ```text
 Desktop Tools.exe              [names its build]
 app/
+  runtime/                     [a copy of the build's runtime folder, which the app makes and runs]
   20261229-153012/             [the build: its time in UTC]
     ui/
       Desktop Tools.exe
@@ -47,13 +48,13 @@ app/
       app-catalog.json
 ```
 
-Each build has a folder of its own because an update can't replace files that are in use, and a program that a mod has loaded into can keep the engine's DLL after the app has quit. The app and the Bundler remove the files of lower builds, as their catalogs list them. What is still in use goes at a later start. The Bundler always gives a build a higher name than the ones in the output folder. The app's program keeps its path, which Windows uses to remember its tray icon and the startup task to start it.
+Each build has a folder of its own because an update can't replace files that are in use, and a program that a mod has loaded into can keep the engine's DLL after the app has quit. The app and the Bundler remove the files of lower builds, as their catalogs list them. What is still in use goes at a later start. The Bundler always gives a build a higher name than the ones in the output folder. The app's program keeps its path, which Windows uses to remember its tray icon and the startup task to start it. `ModHost.exe` needs that too, for the tray icons of mods. At each start, the app therefore copies its build's `runtime` folder to `app/runtime`, unless the same files are already there, and runs it from that path. If it can't, it runs the build's own.
 
 Use the project’s immutable app ID to identify its published files when rebundling. Keep mutable state in `data/` beside the EXE and scope each module’s files by its source ID. The launcher’s single-instance identity follows the bundle directory so copies can run independently. Author overrides and packaged defaults stay in the catalog. The output's EXE name, Explorer icon, window title, and tray branding are intended features. Validate executable renaming and resource changes against the chosen self-contained WinUI template. If signing is used, finish branding and manifest selection before signing; prebuilt Standard and Administrator variants are suitable templates. Package the actual non-system runtime dependencies found during preflight.
 
 ## Tool mods
 
-- The tray host owns the icon, menu, and process job. It starts one `ModHost.exe` for each active tool mod, suspended and with the arguments that Windhawk gives its own tool mod hosts. It lets the engine enter the process before resuming it, so the mod loads first and takes over the entry point. If that didn't happen, the process ends with a code that the host reports.
+- The tray host owns the icon, menu, and process job. It starts one `ModHost.exe` for each active tool mod, suspended and with the arguments that Windhawk gives its own tool mod hosts, followed by some for `ModHost.dll`, such as the path of the engine. It lets the engine enter the process before resuming it, so the mod loads first and takes over the entry point. If that didn't happen, the process ends with a code that the host reports.
 - `ModHost.exe` isn't named like Windhawk's hosts, so an installed Windhawk doesn't load its own mods there. The host adds its full path to the inclusion list of each tool mod, and leaves out the names of Windhawk's hosts so that the engine never enters them.
 - `ModHost.dll` starts before the engine enters. It redirects the engine's debug output to the app's log, and connects the mod's tray menu to Settings. Neither the engine nor the mod is changed.
 - Turning a tool mod off unloads it, which ends its process, as in Windhawk. A process that doesn't end within 6.5 seconds is terminated. A mod that asks to be reloaded for new settings also ends its process, and the host starts it again. The job ends the remaining processes if the host exits unexpectedly.

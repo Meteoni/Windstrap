@@ -71,6 +71,31 @@ class EngineSession {
         }
     }
 
+    // Copy a file unless the same one is already there.
+    static void place(const fs::path& source, const fs::path& destination) {
+        if (fs::exists(destination) && read_file(destination) == read_file(source)) return;
+        fs::create_directories(destination.parent_path());
+        auto temporary = destination;
+        temporary += L".tmp";
+        if (temporary.native().size() >= MAX_PATH) throw PathTooLong();
+        fs::copy_file(source, temporary, fs::copy_options::overwrite_existing);
+        for (int attempt = 0; !MoveFileExW(temporary.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING); ++attempt) {
+            DWORD error = GetLastError();
+            if (attempt == 40 || (error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED)) win_error("Install the module", error);
+            // A program that is loaded can't be replaced, but it can be renamed. `clean` removes it once it's free.
+            if (attempt == 4) MoveFileExW(destination.c_str(), (destination.wstring() + L'.' + std::to_wstring(GetTickCount64())).c_str(), 0);
+            Sleep(50); // An antivirus may be reading the new file.
+        }
+    }
+    // Windows remembers a mod's tray icon by the path of its program, so every build runs ModHost.exe from the same one.
+    static fs::path place_mod_host(const fs::path& app) {
+        const auto brought = app / L"runtime", shared = app.parent_path() / L"runtime";
+        try {
+            for (const auto& file : fs::directory_iterator(brought)) place(file.path(), shared / file.path().filename());
+            return shared / L"ModHost.exe";
+        } catch (const std::exception&) { return brought / L"ModHost.exe"; } // Only the place of the icons is lost.
+    }
+
     static std::vector<std::wstring> strings(const Json& list) {
         std::vector<std::wstring> result;
         if (list.is_array()) for (const auto& item : list) if (item.is_string()) result.push_back(wide(item.get<std::string>()));
@@ -97,7 +122,7 @@ public:
 
     // The callback runs on another thread whenever a mod reports what it is doing, such as loading symbols.
     EngineSession(const fs::path& app, const fs::path& state, const std::wstring& name, std::function<void()> on_task)
-        : binaries(app / engine_folder / L"64"), data(state / L"engine"), mod_host(app / L"runtime" / L"ModHost.exe"),
+        : binaries(app / engine_folder / L"64"), data(state / L"engine"), mod_host(place_mod_host(app)),
           host(fs::canonical(executable_path())), ui(app / L"ui" / (name + L".exe")), on_task(std::move(on_task)) {
         fs::create_directories(data / L"Mods/64");
         enable_debug_privilege();
@@ -122,20 +147,7 @@ public:
             const auto folder = wide(item.key());
             const auto source = folder == L"64" ? modules : modules / folder;
             auto copy = [&](const std::wstring& from, const std::wstring& to) {
-                auto destination = data / L"Mods" / folder / to;
-                if (fs::exists(destination) && read_file(destination) == read_file(source / from)) return;
-                fs::create_directories(destination.parent_path());
-                auto temporary = destination;
-                temporary += L".tmp";
-                if (temporary.native().size() >= MAX_PATH) throw PathTooLong();
-                fs::copy_file(source / from, temporary, fs::copy_options::overwrite_existing);
-                for (int attempt = 0; !MoveFileExW(temporary.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING); ++attempt) {
-                    DWORD error = GetLastError();
-                    if (attempt == 40 || (error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED)) win_error("Install the module", error);
-                    // A DLL that a program still has loaded can't be replaced, but it can be renamed. `clean` removes it once it's free.
-                    if (attempt == 4) MoveFileExW(destination.c_str(), (destination.wstring() + L'.' + std::to_wstring(GetTickCount64())).c_str(), 0);
-                    Sleep(50); // An antivirus may be reading the new file.
-                }
+                place(source / from, data / L"Mods" / folder / to);
             };
             copy(wide(id) + L".dll", target.library);
             // Mods find the DLLs they bring beside them, as in Windhawk.
@@ -156,6 +168,11 @@ public:
         };
         clean_folder(data / L"Mods");
         for (auto architecture : architectures) clean_folder(data / L"Mods" / architecture);
+        // What `place` renamed ends with a number.
+        for (const auto& file : fs::directory_iterator(mod_host.parent_path(), ignored)) {
+            const auto name = file.path().filename().wstring(), end = file.path().extension().wstring();
+            if (name.starts_with(L"ModHost.") && end.size() > 1 && end.find_first_not_of(L"0123456789", 1) == end.npos) fs::remove(file.path(), ignored);
+        }
     }
 
     // The engine doesn't load symbols again for a while after it failed. Let it try when the user turns the module on.
@@ -264,7 +281,7 @@ public:
     // Start a tool mod's process. It stays suspended until the engine is in it, because the mod has to load first.
     PROCESS_INFORMATION launch_mod(const std::string& id, const Target& target, const fs::path& state, const std::vector<std::wstring>& menu) const {
         auto command = quote(mod_host.wstring());
-        for (const auto& argument : {std::wstring(L"-windhawk-tool-mod"), wide(id), std::wstring(L"-tool-mod"), wide(id), state.wstring(), target.library}) command += L' ' + quote(argument);
+        for (const auto& argument : {std::wstring(L"-windhawk-tool-mod"), wide(id), std::wstring(L"-tool-mod"), wide(id), state.wstring(), target.library, (binaries / L"windhawk.dll").make_preferred().wstring()}) command += L' ' + quote(argument);
         for (const auto& argument : menu) command += L' ' + quote(argument);
         STARTUPINFOW startup{sizeof(startup)};
         startup.dwFlags = STARTF_FORCEOFFFEEDBACK;

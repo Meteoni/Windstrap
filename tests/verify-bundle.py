@@ -47,8 +47,8 @@ def build(kit, artifacts, project, expected_failure=None, **environment):
 
 
 def app_folder(bundle):
-    """The folder of the app's only build."""
-    folder, = (bundle / "app").iterdir()
+    """The folder of the app's only build. An app that has run also has the copy of ModHost.exe that it runs."""
+    folder, = (entry for entry in (bundle / "app").iterdir() if entry.name != "runtime")
     return folder
 
 
@@ -259,7 +259,7 @@ def verify_combined(kit, artifacts):
     catalog["inventory"] = [file.replace(f"{current.name}/", "") for file in catalog["inventory"]]
     write_json(catalog_file, catalog)
     build(kit, artifacts, project)
-    assert app_folder(bundle).name < current.name and program.is_file()
+    assert app_folder(bundle).name < current.name and program.is_file() and not (bundle / "app/runtime").exists()
     print("An app with the earlier layout was replaced")
 
 
