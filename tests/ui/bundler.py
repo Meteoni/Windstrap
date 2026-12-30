@@ -789,7 +789,7 @@ def files_in_use(run):
 @scenario(limit=120)
 def damaged_icon_of_a_module(run):
     """If the icon of a module can't be read any more, the build stops and names it, and the app from before is unchanged."""
-    folder = run.folder / "module-icons"
+    folder = run.folder / "damaged-icons"
     pictures(folder)
     bundler = run.bundler(run.project("Damaged", modules=[{"source": str(TRAY), "icon": str(folder / "green.png")}]))
     output = bundler.file.parent / "out"
