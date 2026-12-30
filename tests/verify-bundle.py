@@ -393,6 +393,52 @@ def verify_failed_publish(kit, artifacts, fixture):
     print("A build that couldn't put a file of the export back named it, and the next one went on from there")
 
 
+def verify_long_paths(kit, artifacts, fixture):
+    """Every file of an app has a path that programs can open, up to the longest output folder that the Bundler accepts."""
+    folder, longest = artifacts / "paths", 259
+    folder.mkdir()
+    ui = len("/app/20261229-153012/ui/")
+
+    def inside(parent, length):
+        return parent / "o".ljust(length - len(str(parent)) - 1, "-")
+
+    def check(case):
+        index, (name, source, output) = case
+        place = artifacts / f"paths-{index}"
+        place.mkdir()
+        project = {"version": 1, "appId": str(uuid.uuid4()), "name": name, "modules": [{"source": str(source)}], "zip": True, "exportWindhawk": True}
+        build(kit, place, project | {"output": str(output(1))}, "with a shorter path")
+        assert not output(1).exists()
+        for _ in range(2):  # The second one has to remove the first.
+            bundle = build(kit, place, project | {"output": str(output(0))})
+        app = app_folder(bundle)
+        inventory = json.loads((app / "resources/app-catalog.json").read_text(encoding="utf-8"))["inventory"]
+        assert {str(file.relative_to(bundle).as_posix()) for file in bundle.rglob("*") if file.is_file()} == set(inventory)
+        with zipfile.ZipFile(bundle / f"{name}.zip") as archive:
+            assert {entry for entry in archive.namelist() if not entry.endswith("/")} == {*inventory} - {f"{name}.zip"}
+        return max(len(str(bundle / file)) for file in inventory)
+
+    long_id = "m" * 60
+    text = fixture.read_text(encoding="utf-8")
+    module, = (line.split()[-1] for line in text.splitlines() if line.startswith("// @id"))
+    long_module = folder / "long.wh.cpp"
+    long_module.write_text(text.replace(module, long_id), encoding="utf-8")
+    fixed = ui + len("Microsoft.UI.Xaml/Assets/NoiseAsset_256x256_PNG.png")
+    work = len("/.windstrap-/portable/app/ui/") + 36 + fixed - ui
+    installed = len(f"/data/engine/Mods/64/{long_id}_0123456789ab.dll.tmp")
+
+    def beside(more):  # A short name in a folder with a long path. The build works beside the output.
+        return folder / "p".ljust(longest - work + more - len(str(folder)) - 1, "-") / "app"
+    cases = (("Long", fixture, lambda more: inside(folder, longest - fixed + more)),
+             ("N" * 90, fixture, lambda more: inside(folder, longest - ui - 94 + more)),
+             ("Long", fixture, beside),
+             ("Long", long_module, lambda more: inside(folder, longest - installed + more)))
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        lengths = list(pool.map(check, enumerate(cases)))
+    assert lengths[:2] == [longest] * 2 and max(lengths) == longest, lengths
+    print("Apps in the longest folders that the Bundler accepts had all their files, and longer ones were refused")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kit", nargs="?", type=pathlib.Path, default=ROOT / "dist" / "Windstrap")
@@ -468,7 +514,7 @@ def main():
     print("Malformed settings, an incompatible architecture, and code that doesn't compile were rejected; last bundle stayed usable")
     with concurrent.futures.ThreadPoolExecutor() as pool:
         zipped = pool.submit(verify_zip, kit, artifacts, fixture)
-        others = [pool.submit(check, kit, artifacts, fixture) for check in (verify_failed_publish,)]
+        others = [pool.submit(check, kit, artifacts, fixture) for check in (verify_failed_publish, verify_long_paths)]
         verify_source_encoding(kit, artifacts, example, fixture)
         verify_combined(kit, artifacts)
         verify_architectures(kit, artifacts)

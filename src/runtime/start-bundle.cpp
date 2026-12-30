@@ -521,6 +521,7 @@ struct TrayHost {
     // Start the program that has the windows, with the same lifetime as this one. Returns its process and process ID.
     std::pair<Handle, DWORD> start_ui(const std::wstring& arguments) {
         auto exe = app / L"ui" / (name + L".exe");
+        if (exe.native().size() >= MAX_PATH) throw PathTooLong();
         auto command = quote(exe.wstring()) + L' ' + arguments;
         STARTUPINFOW startup{sizeof(startup)};
         PROCESS_INFORMATION child{};
@@ -928,8 +929,12 @@ struct TrayHost {
             if (event == settings_exited_message && host->settings_wait) {
                 UnregisterWaitEx(std::exchange(host->settings_wait, nullptr), INVALID_HANDLE_VALUE);
                 KillTimer(hwnd, settings_timer);
+                DWORD code = 0;
+                GetExitCodeProcess(host->settings.get(), &code);
                 host->settings.reset();
                 host->settings_closing = false;
+                constexpr DWORD name_too_long = 0xC0000106; // Windows can't load the libraries of Settings from there (STATUS_NAME_TOO_LONG).
+                if (code == name_too_long) throw PathTooLong();
                 if (!host->quitting && std::exchange(host->reopen_settings, false)) host->open_settings(host->requested_page);
                 return 0;
             }

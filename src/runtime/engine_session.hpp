@@ -12,6 +12,9 @@
 
 namespace kit {
 struct UnusableSettings : std::runtime_error { using std::runtime_error::runtime_error; };
+struct PathTooLong : std::runtime_error {
+    PathTooLong() : std::runtime_error("The path of the app's folder is too long. Quit the app and move it to a folder with a shorter path.") {}
+};
 
 // Hosts the bundled Windhawk engine, which loads modules into their own processes and the programs they target.
 // The engine reads its portable INI files from data/engine and watches them for changes.
@@ -110,14 +113,10 @@ public:
     }
     ~EngineSession() { stop(); }
 
-    // Loaded libraries can't be replaced, so each build of a module gets its own file name.
-    // The builds for different processor architectures share the name.
     Target install(const fs::path& modules, const Json& definition) const {
         const auto id = definition.at("id").get<std::string>();
         const auto& libraries = definition.at("libraries");
-        auto name = id;
-        for (const auto& hash : libraries) name += '_' + hash.get<std::string>().substr(0, 12);
-        Target target{definition.at("metadata"), definition.at("ownProcess").get<bool>(), strings(definition.at("targets")), wide(name) + L".dll"};
+        Target target{definition.at("metadata"), definition.at("ownProcess").get<bool>(), strings(definition.at("targets")), installed_library(id, libraries)};
         target.files = {target.library, wide(id) + L".ini"};
         for (const auto& item : libraries.items()) {
             const auto folder = wide(item.key());
@@ -128,7 +127,7 @@ public:
                 fs::create_directories(destination.parent_path());
                 auto temporary = destination;
                 temporary += L".tmp";
-                if (temporary.native().size() >= MAX_PATH) throw std::runtime_error("The path of the app's folder is too long. Quit the app and move it to a folder with a shorter path.");
+                if (temporary.native().size() >= MAX_PATH) throw PathTooLong();
                 fs::copy_file(source / from, temporary, fs::copy_options::overwrite_existing);
                 for (int attempt = 0; !MoveFileExW(temporary.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING); ++attempt) {
                     DWORD error = GetLastError();

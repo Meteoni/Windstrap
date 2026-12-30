@@ -516,6 +516,12 @@ static std::string checked_app_id(const Json& project) {
 
 // The name only depends on the app and its output, so a later build finds what an interrupted one left behind.
 static fs::path work_folder(const fs::path& output, const std::string& app_id) { return output.parent_path() / (L".windstrap-" + wide(app_id)); }
+static fs::path staged_app(const fs::path& work) { return work / L"portable/app"; }
+
+// Windows only opens longer paths for programs that are made for them, which neither Settings nor the tools here are.
+static void check_length(const fs::path& path) {
+    if (path.native().size() >= MAX_PATH) throw std::runtime_error("Choose a folder with a shorter path. The app wouldn't work there.");
+}
 
 static fs::path output_folder(const Json& project, const fs::path& project_directory) {
     auto output = fs::absolute(project_directory / wide(project.at("output").get<std::string>())).lexically_normal();
@@ -523,7 +529,11 @@ static fs::path output_folder(const Json& project, const fs::path& project_direc
     if (output == output.root_path()) throw std::runtime_error("Choose a folder below the drive root.");
     // The linker replaces each % in the folder that it works in with a random character.
     if (output.parent_path().native().find(L'%') != std::wstring::npos) throw std::runtime_error("Choose a folder that isn't inside one with % in its name. The compiler can't write there.");
-    if (output.native().size() > 198) throw std::runtime_error("Choose a folder with a shorter path. The app wouldn't work there.");
+    // The longest files of every app. `bundle` checks those of the modules.
+    for (const auto& file : {fs::path(L"ui/Microsoft.UI.Xaml/Assets/NoiseAsset_256x256_PNG.png"), L"ui" / fs::path(wide(project.value("name", "")) + L".exe")}) {
+        check_length(output / L"app/00000000-000000" / file);
+        check_length(staged_app(work_folder(output, project.value("appId", ""))) / file);
+    }
     return output;
 }
 static fs::path export_folder(const fs::path& output) { return output.parent_path() / (output.filename().wstring() + L" Windhawk"); }
@@ -679,7 +689,7 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
     const auto support = kit_directory / L"authoring";
     const auto scratch = work_folder(output, app_id);
     const auto stage = scratch / L"portable";
-    const auto payload = stage / L"app", ui = payload / L"ui";
+    const auto payload = staged_app(scratch), ui = payload / L"ui";
     const auto snapshots = scratch / L"snapshots";
     const auto export_stage = scratch / L"windhawk";
     const bool export_windhawk = project.value("exportWindhawk", false);
@@ -825,6 +835,7 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
                     checkpoint();
                     progress(L"Compiling " + wide(metadata.value("name", id)) + (first ? L"" : L" for " + std::wstring(arch.exported)) + L"…");
                     const auto dll = arch.in(payload / L"modules") / (wide(id) + L".dll");
+                    check_length(dll);
                     const auto export_dll = export_stage / arch.exported / dll.filename();
                     fs::create_directories(dll.parent_path());
                     if (export_windhawk) fs::create_directories(export_dll.parent_path());
@@ -896,6 +907,8 @@ void kit::bundle(const Json& project, const fs::path& project_directory, const f
                     libraries[utf8(arch.folder)] = sha256(dll_bytes);
                     engine_folders.insert(arch.folder);
                 }
+                // The app installs each module for the engine when it starts.
+                for (const auto& library : libraries.items()) check_length(output / L"data/engine/Mods" / wide(library.key()) / (installed_library(id, libraries) + L".tmp"));
                 if (export_windhawk) fs::copy_file(snapshot, export_stage / snapshot.filename());
                 Json module = {{"id", id}, {"name", definition.value("name", metadata.value("name", id))},
                     {"metadata", metadata}, {"schema", parsed["initialSettings"]}, {"glyph", definition.value("glyph", default_module_glyph)},

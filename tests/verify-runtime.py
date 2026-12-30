@@ -1229,7 +1229,24 @@ def timing_long_path(app):
     until("the DLLs unloaded", lambda: bundle.rename(distant))
     app.__init__(distant, target)
     until("the reason", lambda: "path of the app's folder is too long" in app.read(INJECTED, "controller.json")["detail"])
+
+    def refused_settings(what):
+        user32.PostMessageW(app.host, user32.RegisterWindowMessageW("Windstrap.OpenSettings"), 0, 0)
+        box = until(f"the reason why Settings doesn't open {what}", lambda: windows(app.process.pid, "#32770"))[0]
+        text = until("its text", lambda: message_of(box))
+        user32.PostMessageW(box, 0x10, 0, 0)
+        assert "path of the app's folder is too long" in text, text
+        until("the message closed", lambda: not windows(app.process.pid, "#32770"))
+    for _ in range(2):
+        refused_settings("because of its libraries")
     app.quit()
+    catalog = pipeline.app_folder(distant) / "resources/app-catalog.json"
+    contents = catalog.read_bytes()
+    pipeline.write_json(catalog, json.loads(contents) | {"name": "Timing Test".ljust(60, "-")})
+    app.start_again()
+    refused_settings("because of the app's name")
+    app.quit()
+    catalog.write_bytes(contents)
     until("the app at its place", lambda: distant.rename(bundle))
     app.__init__(bundle, target)
     for module in (INJECTED, TOOL, HYBRID):

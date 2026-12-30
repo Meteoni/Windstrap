@@ -33,6 +33,14 @@ inline std::vector<std::string> target_programs(const Json& metadata, bool own_p
 // A mod that names no program at all loads into the ones that the user adds.
 inline bool loads_into_programs(const Json& module) { return !module.at("ownProcess").get<bool>() || !module.at("targets").empty(); }
 
+// The file that the engine loads a module from. Loaded libraries can't be replaced, so each build of a module gets its own file name.
+// The builds for different processor architectures share the name.
+inline std::wstring installed_library(const std::string& id, const Json& libraries) {
+    auto name = id;
+    for (const auto& hash : libraries) name += '_' + hash.get<std::string>().substr(0, 12);
+    return wide(name) + L".dll";
+}
+
 inline bool lists_id(const Json& ids, std::string_view id) {
     return std::ranges::any_of(ids, [&](const Json& item) { return item.get_ref<const std::string&>() == id; });
 }
