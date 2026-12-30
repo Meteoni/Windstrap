@@ -53,12 +53,13 @@ inline void write_file(const fs::path& path, std::string_view contents) {
     output.close();
 }
 
-inline void save_json(const fs::path& path, const Json& value) {
+// Waits until the file is on the disk, so that a power cut can't lose it. That can take a second while the disk is busy.
+inline void save_json(const fs::path& path, const Json& value, bool wait_for_disk = true) {
     auto temporary = path;
     temporary += L".tmp";
     write_file(temporary, value.dump(2));
     for (int attempt = 0;; ++attempt) {
-        if (MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return;
+        if (MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | (wait_for_disk ? MOVEFILE_WRITE_THROUGH : 0))) return;
         DWORD error = GetLastError();
         if (attempt == 4 || (error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED)) {
             DeleteFileW(temporary.c_str());

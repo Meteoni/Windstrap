@@ -912,7 +912,7 @@ def timing_lost_report(app):
 
 
 def timing_needless_reports(app):
-    """Saving a report waits for the disk, so one change mustn't save those of all modules again."""
+    """Saving a report takes long while the disk is busy, so one change mustn't save those of all modules again."""
     saved = lambda: {module: (app.data / module / "controller.json").stat().st_mtime_ns for module in (HYBRID, TOOL, INJECTED, OTHER)}
     before = saved()
     assert app.apply(INJECTED, Answer=3) == 5 and app.ask(LOGGING, f"{TOOL} mod") == 1 and app.ask(LOGGING, f"{TOOL} off") == 1

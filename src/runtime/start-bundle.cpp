@@ -55,12 +55,12 @@ struct TrayHost {
         bool unsaved = false;    // It could not be saved.
         void report(std::string_view status, std::string_view detail = {}) {
             const auto earlier = std::exchange(reported, {{"state", status}, {"pid", pid}, {"enabled", enabled}, {"detail", detail}});
-            if (reported != earlier) save_report(); // Each file waits for the disk.
+            if (reported != earlier) save_report(); // Writing a file takes long while the disk is busy.
         }
         void save_report() {
             // This is only what Settings shows, so go on without it and try again later, for example when the file is in use.
             try {
-                save_json(state / L"controller.json", reported);
+                save_json(state / L"controller.json", reported, false); // Every start writes it again, so a power cut may lose it.
                 unsaved = false;
             } catch (const std::exception&) {
                 unsaved = true;
