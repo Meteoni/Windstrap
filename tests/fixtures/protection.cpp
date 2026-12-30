@@ -28,8 +28,7 @@ int wmain(int count, wchar_t** arguments) {
     if (count != 3) return 2;
     try {
         const auto rights = std::wstring_view(arguments[1]) == L"others" ? others() : ordinary_rights();
-        std::puts(unprotected(arguments[2], rights.get()) ? "unprotected" : "protected");
-        return 0;
+        return unprotected(arguments[2], rights.get()) ? 11 : 10; // Text was lost a few times as the program ended.
     } catch (const std::exception& error) {
         std::puts(error.what());
         return 1;

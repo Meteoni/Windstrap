@@ -442,7 +442,9 @@ def verify_long_paths(kit, artifacts, fixture):
 def verify_protection(artifacts):
     """Settings asks before an app starts as administrator if others can change anything of it that runs."""
     def answer(program, rights="others"):
-        return subprocess.run([ROOT / "build/native/Protection.exe", rights, program], check=True, capture_output=True, text=True).stdout.strip()
+        done = subprocess.run([ROOT / "build/native/Protection.exe", rights, program], capture_output=True, text=True)
+        assert done.returncode in (10, 11), f"It ended with {done.returncode}: {done.stdout}"
+        return "unprotected" if done.returncode == 11 else "protected"
 
     def permit(path, *arguments):
         subprocess.run(["icacls", path, *arguments], check=True, capture_output=True)
