@@ -909,7 +909,11 @@ def timing_start_while_quitting(app):
     assert app.ask(QUIT) == 1
     app.process = subprocess.Popen([app.data.parent / "Timing Test.exe"])
     assert first.wait(15) == 0
-    app.host = until("the app that was started last", lambda: windows(app.process.pid, "Windstrap.TrayHost"))[0]
+    try:
+        app.host = until("the app that was started last", lambda: windows(app.process.pid, "Windstrap.TrayHost"))[0]
+    except AssertionError as error:  # Seen once on a busy PC.
+        said, code = [message_of(box) for box in windows(app.process.pid, "#32770")], app.process.poll()
+        raise AssertionError(f"{error}. Exit code: {code}. Message boxes: {said}") from None
     for module in (INJECTED, TOOL, HYBRID):
         app.wait("running after the new start", app.runs, module)
     until("Settings, because it has no icon", app.settings_window)
