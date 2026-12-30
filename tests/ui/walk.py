@@ -179,6 +179,12 @@ def place(window, size):
     user32.SetWindowPos(C.c_void_p(window.handle), None, 10, 10, *size, 0x4014)
 
 
+def put_away(window):
+    """Minimize a window and wait until another one is active. Windows does that a moment later, and it would close a menu that opens meanwhile."""
+    window.minimize()
+    until("another active window", lambda: user32.GetForegroundWindow() not in (None, 0, window.handle))
+
+
 def image(pid):
     path, size = C.create_unicode_buffer(1024), W.DWORD(1024)
     if process := kernel32.OpenProcess(0x1000, False, pid):

@@ -6,7 +6,7 @@ import re
 
 from .apps import TARGET
 from .driver import C, Window, contextlib, kernel32, pathlib, process_of, runtime, subprocess, until, user32
-from .walk import Actions, Broken, Page, in_sidebar, left_over, place, settle
+from .walk import Actions, Broken, Page, in_sidebar, left_over, place, put_away, settle
 
 name = "settings"
 apps = ("walk",)
@@ -512,6 +512,7 @@ def set_value(ui, model, choice):
     elif isinstance(DEFAULTS[module][key], int) and key not in ("Size", "Slide"):
         ui.find("Button", called).turn(bool(value))
     elif key in ("Size", "Slide", "Ratio"):
+        ui.find("Edit", "Color").focus()  # The box only takes over what was typed in it before once it is left.
         ui.find("Spinner", called).set(float(value))
     elif key == "Face":
         ui.window.replace(ui.find("Edit", called), value)
@@ -882,7 +883,7 @@ def maximize(ui, model, _):
 
 @add("minimize", 1, lambda model: ["minimize"] if model.usable else [], lambda model, _: setattr(model, "minimized", True))
 def minimize(ui, model, _):
-    ui.window.minimize()
+    put_away(ui.window)
 
 
 @add("restore", 8, lambda model: ["restore"] if model.open and model.minimized else [], lambda model, _: setattr(model, "minimized", False))

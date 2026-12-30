@@ -10,7 +10,7 @@ import tempfile
 
 from .apps import FIXTURES, MENU, groups, mod
 from .driver import C, pipeline, until, user32
-from .walk import Actions, Broken, Page, in_sidebar, left_over, place
+from .walk import Actions, Broken, Page, in_sidebar, left_over, place, put_away
 
 name = "bundler"
 apps = ()
@@ -241,7 +241,11 @@ class Driver:
             if item(page).exists or not (group := model.group_of(page)):
                 item(page).select()
                 return
-            item(group["key"]).click()  # As a user does it
+            left, _, right, _ = item(group["key"]).area
+            if right - left < 100:  # Only an icon. Its flyout must open with one real click.
+                item(group["key"]).click()
+            else:  # The items still move after another combined module closed or the sidebar opened, so a click could miss.
+                item(group["key"]).expand()
             flyout = self.find(id="ChildrenFlyout")  # Beside a sidebar that only shows icons
             until("the members", lambda: item(page).exists or flyout.exists)
             item(page, flyout if flyout.exists else pages).select()
@@ -249,7 +253,7 @@ class Driver:
 
     def outside(self, change):
         """Change files while the window is out of the way. It looks at them when it becomes active again."""
-        self.window.minimize()
+        put_away(self.window)
         change()
         self.window.restore()
 
@@ -828,7 +832,7 @@ def maximize(ui, model, _):
 
 @add("minimize", 1, lambda model: ["minimize"] if model.usable else [], lambda model, _: setattr(model, "minimized", True))
 def minimize(ui, model, _):
-    ui.window.minimize()
+    put_away(ui.window)
 
 
 @add("restore", 8, lambda model: ["restore"] if model.open and model.minimized else [], lambda model, _: setattr(model, "minimized", False))
