@@ -2,6 +2,7 @@
 #include "ui.hpp"
 #include "window_state.hpp"
 #include "progress_window.hpp"
+#include "protection.hpp"
 #include "startup_task.hpp"
 #include "../settings_model.hpp"
 #include "../worker_preferences.hpp"
@@ -2151,7 +2152,8 @@ int32_t SettingsWindow::startup_mode() const {
 }
 
 fire_and_forget SettingsWindow::set_startup(Startup mode, std::function<void()> done) {
-    const bool ask = mode == Startup::administrator && StartupTask::for_administrator() && StartupTask::unprotected(app_folder());
+    const bool ask = mode == Startup::administrator && StartupTask::for_administrator()
+        && unprotected(app_folder() / (wide(catalog.at("name").get<std::string>()) + L".exe"), ordinary_rights().get());
     if (!ask || co_await show(dialog_with(view.XamlRoot(), L"Other programs can change this app",
             L"Any program can change the files in this app's folder. The changed app would then run as administrator each time you sign in.",
             L"Turn on anyway", L"Cancel"))) {

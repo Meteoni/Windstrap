@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 #include "ui.hpp"
-#include <aclapi.h>
 #include <comdef.h>
 #include <taskschd.h>
 
@@ -67,31 +66,6 @@ public:
         TOKEN_ELEVATION_TYPE type{};
         DWORD size = 0;
         return IsUserAnAdmin() || (GetTokenInformation(GetCurrentProcessToken(), TokenElevationType, &type, sizeof(type), &size) && type == TokenElevationTypeLimited);
-    }
-
-    // Whether programs without administrator rights can change the app's folder, and so what the task runs.
-    static bool unprotected(const fs::path& folder) {
-        HANDLE token = nullptr;
-        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &token);
-        Handle user(token);
-        TOKEN_ELEVATION_TYPE type{};
-        TOKEN_LINKED_TOKEN linked{};
-        DWORD size = 0;
-        // This process may have more rights than the others.
-        if (GetTokenInformation(user.get(), TokenElevationType, &type, sizeof(type), &size) && type == TokenElevationTypeFull
-            && GetTokenInformation(user.get(), TokenLinkedToken, &linked, sizeof(linked), &size)) user.reset(linked.LinkedToken);
-        DuplicateToken(user.get(), SecurityIdentification, &token);
-        user.reset(token);
-        PSECURITY_DESCRIPTOR rights = nullptr;
-        if (GetNamedSecurityInfoW(folder.c_str(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                nullptr, nullptr, nullptr, nullptr, &rights)) return true;
-        GENERIC_MAPPING mapping{FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS};
-        PRIVILEGE_SET privileges{};
-        DWORD granted = 0, privileges_size = sizeof(privileges);
-        BOOL allowed = TRUE;
-        const bool checked = AccessCheck(rights, user.get(), FILE_ADD_FILE, &mapping, &privileges, &privileges_size, &granted, &allowed);
-        LocalFree(rights);
-        return !checked || allowed;
     }
 
     // How the task starts this copy of the app.

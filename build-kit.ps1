@@ -171,6 +171,7 @@ if ($Target -in 'All','Runtime') {
     Copy-Item -LiteralPath "$root/src/ui/kit.ico" -Destination "$support/default.ico" -Force
 
     Invoke-Checked $clang ($flags + @('-municode',"$root/src/cli.cpp","$root/src/authoring.cpp",'-lbcrypt','-lole32','-o',"$app/Bundle.exe"))
+    Invoke-Checked $clang ($flags + @('-municode',"$root/tests/fixtures/protection.cpp",'-o',"$build/native/Protection.exe")) # Only for verify-bundle.py
 }
 
 if ($Target -ne 'Runtime') {

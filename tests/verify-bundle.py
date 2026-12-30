@@ -439,6 +439,54 @@ def verify_long_paths(kit, artifacts, fixture):
     print("Apps in the longest folders that the Bundler accepts had all their files, and longer ones were refused")
 
 
+def verify_protection(artifacts):
+    """Settings asks before an app starts as administrator if others can change anything of it that runs."""
+    def answer(program, rights="others"):
+        return subprocess.run([ROOT / "build/native/Protection.exe", rights, program], check=True, capture_output=True, text=True).stdout.strip()
+
+    def permit(path, *arguments):
+        subprocess.run(["icacls", path, *arguments], check=True, capture_output=True)
+    folder = artifacts / "protection"
+    folder.mkdir()
+    permit(folder, "/inheritance:r", "/grant", rf"{os.environ['USERDOMAIN']}\{os.environ['USERNAME']}:(OI)(CI)F", "/grant", "*S-1-1-0:(OI)(CI)RX")
+    program = folder / "Tool.exe"
+    assert answer(program) == "unprotected", "Without its program"
+    files = ["Tool.exe", "notes.txt", "app/20261230-120000/ui/Tool.exe", "app/20261230-120000/engine/1/64/windhawk.dll", "app/runtime/ModHost.exe"]
+    stored = ["data/window.json", "data/engine/settings.ini", "data/engine/Mods/64/tool.dll"]
+    for name in files:
+        (folder / name).parent.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_text("")
+    assert answer(program) == "protected", "Before its first start"
+    for name in stored:
+        (folder / name).parent.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_text("")
+    assert answer(program) == "protected" and answer(program, "ordinary") == "unprotected"
+    system = pathlib.Path(os.environ["SystemRoot"]) / "System32/cmd.exe"
+    assert answer(system, "ordinary") == "protected", "A program of Windows"
+
+    change = ("WD", "AD", "DE", "WDAC", "WO")  # Write or add a file, append or add a folder, delete, and change the permissions or the owner
+    wrong = []
+    for name, rights, expected in (
+        (".", (*change, "DC"), "unprotected"), ("Tool.exe", change, "unprotected"),
+        ("app", (*change, "DC"), "unprotected"), ("app/20261230-120000/ui", ("WD", "DC"), "unprotected"),
+        ("app/20261230-120000/ui/Tool.exe", change, "unprotected"), ("app/20261230-120000/engine/1/64/windhawk.dll", ("WD",), "unprotected"),
+        ("app/runtime", ("WD",), "unprotected"), ("app/runtime/ModHost.exe", ("WD", "DE"), "unprotected"),
+        ("data", ("DE", "DC", "WDAC", "WO"), "unprotected"), ("data/engine", ("DE", "DC", "WDAC", "WO"), "unprotected"),
+        ("data/engine/Mods", ("WD", "DC"), "unprotected"), ("data/engine/Mods/64", ("WD",), "unprotected"), ("data/engine/Mods/64/tool.dll", change, "unprotected"),
+        ("notes.txt", change, "protected"), ("data/window.json", change, "protected"), ("data", ("WD",), "protected"),
+    ):
+        for right in rights:
+            permit(folder / name, "/grant", f"*S-1-1-0:({right})")
+            if (found := answer(program)) != expected:
+                wrong.append(f"{name} with {right}: {found}")
+            permit(folder / name, "/remove:g", "*S-1-1-0")
+            if name == ".":  # The others inherit this.
+                permit(folder, "/grant", "*S-1-1-0:(OI)(CI)RX")
+            assert answer(program) == "protected", f"{name} after {right}"
+    assert not wrong, wrong
+    print("Changeable programs, libraries, and folders of an app were found, whichever right allows it")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kit", nargs="?", type=pathlib.Path, default=ROOT / "dist" / "Windstrap")
@@ -451,6 +499,7 @@ def main():
     artifacts = pathlib.Path(tempfile.mkdtemp(prefix="windstrap-tests-")).resolve()
     print(f"Test output: {artifacts}")
 
+    verify_protection(artifacts)
     verify_list_items(kit, artifacts)
     example = ROOT / "examples" / "settings-demo.json"
     app, catalog = verify_variants(kit, artifacts, example, "fixture")
