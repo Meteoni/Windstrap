@@ -94,7 +94,9 @@ if ($Target -in 'All','Runtime') {
     # Build the pinned engine with the two changes that let it share a process with another copy.
     $engineSource = "build/deps/windhawk-$upstream"
     $patch = "$root/src/engine/windhawk-engine.patch"
+    $ErrorActionPreference = 'Continue' # Windows PowerShell would stop at what git says here.
     & git -C $root apply "--directory=$engineSource" --reverse --check $patch 2>$null
+    $ErrorActionPreference = 'Stop'
     if ($LASTEXITCODE -ne 0) { Invoke-Checked git @('-C', $root, 'apply', "--directory=$engineSource", $patch) }
     $engineSolution = [IO.Path]::GetFullPath("$root/$engineSource/src/windhawk") + '\'
     $architectures = [ordered]@{'64'='x64'; '32'='Win32'; 'arm64'='ARM64'} # Windhawk's folder names and MSBuild's platforms.
